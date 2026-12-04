@@ -1,7 +1,7 @@
-version=1.7.9
-notes=Tidier look: the Undo and Windows defaults buttons only show on pages where they do something, drop-down boxes have clean rounded edges, and greyed-out sliders are easier to read. The Profiles page tells you how to make your first profile.
-GearDeck.cs=2eff73f17c1a6fde2b21e6517e713162f51cc9ca16760f3d933508fabc128437
+version=1.8.0
+notes=Keychron and Lemokey keyboards: change the polling rate (up to 8000 Hz) on the Keyboard page. Nintendo Switch Pro Controller and Joy-Cons: live button test, rumble, battery, and player and Home lights. New gaming look: deeper blacks, tabs with a glowing underline, a sidebar with an accent bar, sliders filled with your app color, and your controller's battery in the sidebar.
+GearDeck.cs=40e0c977f611106a0429d30c282fd83f7081322100bf35d9d9595994eea6e69d
 GearDeck.ps1=d69bb4c7594c86a55bd431c52c9f4a122c1e7c0d736657f768800214be4cbf18
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=2eff73f17c1a6fde2b21e6517e713162f51cc9ca16760f3d933508fabc128437
+MouseSettings.cs=40e0c977f611106a0429d30c282fd83f7081322100bf35d9d9595994eea6e69d
 MouseSettings.ps1=d69bb4c7594c86a55bd431c52c9f4a122c1e7c0d736657f768800214be4cbf18
