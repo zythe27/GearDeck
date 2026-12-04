@@ -1574,6 +1574,20 @@ namespace MouseSettingsApp
             { "045E", new[] { "Microsoft", "Microsoft Mouse and Keyboard Center" } },
             { "3367", new[] { "Endgame Gear", "Endgame Gear software" } },
             { "258A", new[] { "Glorious / other", "your mouse maker's software" } },
+            { "31E3", new[] { "Wooting", "Wootility" } },
+            { "3434", new[] { "Keychron", "Keychron Launcher" } },
+        };
+
+        // Official pages for the makers' own apps (polling rate, 8K and so on). Other brands get a web search.
+        public static readonly Dictionary<string, string> AppPages = new Dictionary<string, string>
+        {
+            { "Logitech", "https://www.logitechg.com/innovation/g-hub.html" },
+            { "Razer", "https://www.razer.com/synapse-4" },
+            { "Corsair", "https://www.corsair.com/us/en/s/downloads" },
+            { "SteelSeries", "https://steelseries.com/gg" },
+            { "Wooting", "https://wooting.io/wootility" },
+            { "ASUS", "https://rog.asus.com/armoury-crate/" },
+            { "Keychron", "https://launcher.keychron.com" },
         };
 
         // type 0 = mice, 1 = keyboards
@@ -3737,7 +3751,7 @@ namespace MouseSettingsApp
         Button[] dpiBtns;
         NumberBox dpiBox;
         Button dpiSetBtn, kbSoftwareBtn;
-        string kbName;
+        string kbName, kbBrand, kbApp;
         SliderRow keyDelay, keyRate;
         CheckBox chkSticky, chkFilter, chkToggleKeys;
         Button[] rateBtns;
@@ -4140,7 +4154,9 @@ namespace MouseSettingsApp
             kbSoftwareBtn.Font = Ui.Small;
             kbSoftwareBtn.Click += delegate
             {
-                OpenUri("https://www.bing.com/search?q=" + Uri.EscapeDataString((kbName ?? "keyboard") + " software download"));
+                string page;
+                if (kbBrand != null && MouseDevice.AppPages.TryGetValue(kbBrand, out page)) OpenUri(page);
+                else OpenUri("https://www.bing.com/search?q=" + Uri.EscapeDataString((kbName ?? "keyboard") + " software download"));
             };
             p.Controls.Add(kbLabel);
             p.Controls.Add(new Label { Text = "Polling rate:", Font = Ui.Bold, Location = new Point(0, 92), Size = new Size(200, 26) });
@@ -4223,7 +4239,7 @@ namespace MouseSettingsApp
             }, () =>
             {
                 kbHasRate = found && rate > 0;
-                if (!kbHasRate) kbRateNow.Text = found ? "No answer" : "GravaStar keyboards only";
+                if (!kbHasRate) kbRateNow.Text = found ? "No answer" : (kbApp != null ? "Change it in " + kbApp : "Change it in your keyboard's app");
                 UpdateKeyboardRateButtons(rate);
                 if (done != null) done(rate);
             });
@@ -4283,13 +4299,15 @@ namespace MouseSettingsApp
             if (named == null && kbs.Count == 0)
             {
                 kbLabel.Text = "Your keyboard: not found";
-                kbName = null;
+                kbName = kbBrand = kbApp = null;
                 return;
             }
             var best = named ?? kbs[0];
             kbName = best.Product ?? best.Brand;
+            kbBrand = best.Brand;
+            kbApp = MouseDevice.AppPages.ContainsKey(best.Brand) ? best.Software : null;
             kbLabel.Text = "Your keyboard: " + (best.Product ?? best.Brand);
-            kbSoftwareBtn.Text = "Get " + Trim(kbName, 22).TrimEnd() + " app";
+            kbSoftwareBtn.Text = kbApp != null ? "Open " + kbApp : "Get " + Trim(kbName, 22).TrimEnd() + " app";
         }
 
         // ---------------- Controller polling rate test
@@ -7590,9 +7608,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.6";
+        public const string Version = "1.6.1";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Switch profiles from anywhere, even in games: Ctrl+Alt+1 to 9 (Profiles page).\n\nBack up all your GearDeck settings to one file and restore them on any PC (Profiles page).\n\nNew Check stick drift button on the controller Test tab: hands off for 3 seconds and it tells you if a stick drifts and what to do.";
+        public const string WhatsNew = "Keyboard page: GearDeck now recognises Wooting, Razer, Corsair, SteelSeries, Logitech, ASUS ROG and Keychron keyboards, and its button opens that maker's official app, where 8K polling is set. GravaStar keyboards still change polling right inside GearDeck.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
