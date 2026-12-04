@@ -1,7 +1,7 @@
-﻿# Starts the GearDeck app. The app itself is in MouseSettings.cs next to this file.
+﻿# Starts the GearDeck app. The app itself is in GearDeck.cs next to this file (same name as this script, ending in .cs).
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$code = Join-Path $here 'MouseSettings.cs'
+$code = Join-Path $here ([IO.Path]::GetFileNameWithoutExtension($MyInvocation.MyCommand.Path) + '.cs')
 try {
     Add-Type -Path $code -ReferencedAssemblies System.Windows.Forms, System.Drawing -WarningAction SilentlyContinue -ErrorAction Stop
 } catch {
