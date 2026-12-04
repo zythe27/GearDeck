@@ -33,6 +33,8 @@ namespace MouseSettingsApp
         [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
         public static extern bool SpiArr(uint action, uint param, int[] value, uint flags);
         [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+        [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk);
+        [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
         [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
@@ -2637,6 +2639,66 @@ namespace MouseSettingsApp
 
         public static bool TrayMode { get { return GetFlag("tray"); } set { SetFlag("tray", value); } }
         public static bool AutoSwitch { get { return GetFlag("auto"); } set { SetFlag("auto", value); } }
+        // Ctrl+Alt is AltGr on many non-US keyboards (Ctrl+Alt+2 types @ in German), so the hotkeys start on only for US-style layouts.
+        public static bool Hotkeys
+        {
+            get
+            {
+                string v;
+                if (ReadOptions().TryGetValue("hotkeys", out v)) return v == "1";
+                try { string c = InputLanguage.CurrentInputLanguage.Culture.Name; return c == "en-US" || c == "en-CA" || c == "en-AU"; } catch { return false; }
+            }
+            set { SetFlag("hotkeys", value); }
+        }
+
+        // One text file with every GearDeck setting, to keep or to move to another PC.
+        const string BackupHeader = "GearDeck settings backup";
+        static readonly string[] PcOnly = { "publishdir=", "seenversion=" };
+
+        public static string MakeBackup()
+        {
+            var sb = new StringBuilder(BackupHeader + "\n");
+            if (Directory.Exists(DataDir))
+                foreach (var f in Directory.GetFiles(DataDir, "*.txt"))
+                {
+                    string name = Path.GetFileName(f);
+                    var lines = File.ReadAllLines(f);
+                    if (name == "options.txt") lines = lines.Where(l => !PcOnly.Any(p => l.StartsWith(p))).ToArray();
+                    sb.Append("=== " + name + "\n");
+                    foreach (var l in lines) sb.Append(l + "\n");
+                }
+            return sb.ToString();
+        }
+
+        // Returns how many settings files were restored.
+        public static int RestoreBackup(string text)
+        {
+            var lines = text.Replace("\r\n", "\n").TrimStart((char)0xFEFF).Split('\n');
+            if (lines.Length == 0 || lines[0].Trim() != BackupHeader) throw new InvalidDataException("This file isn't a GearDeck settings backup.");
+            var files = new Dictionary<string, List<string>>();
+            List<string> cur = null;
+            foreach (var l in lines.Skip(1))
+            {
+                if (l.StartsWith("=== "))
+                {
+                    string n = Path.GetFileName(l.Substring(4).Trim());
+                    cur = n.Length > 4 && n.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) ? new List<string>() : null;
+                    if (cur != null) files[n] = cur;
+                }
+                else if (cur != null) cur.Add(l);
+            }
+            if (files.Count == 0) throw new InvalidDataException("The backup is empty.");
+            var own = File.Exists(OptionsFile) ? File.ReadAllLines(OptionsFile).Where(l => PcOnly.Any(p => l.StartsWith(p))).ToList() : new List<string>();
+            Directory.CreateDirectory(DataDir);
+            foreach (var kv in files)
+            {
+                var content = kv.Value;
+                while (content.Count > 0 && content[content.Count - 1].Length == 0) content.RemoveAt(content.Count - 1);
+                if (kv.Key == "options.txt") content = content.Where(l => !PcOnly.Any(p => l.StartsWith(p))).Concat(own).ToList();
+                File.WriteAllLines(Path.Combine(DataDir, kv.Key), content.ToArray());
+            }
+            return files.Count;
+        }
 
         static int GetInt(string key)
         {
@@ -3759,6 +3821,8 @@ namespace MouseSettingsApp
                 : "Tip: open the \"App\" page and click \"Install on this PC\" to add it to your Start menu.");
 
             try { if (File.Exists(Path.Combine(Store.AppDir, "Publish-GearDeck.ps1"))) Store.PublishDir = Store.AppDir; } catch { }
+            HandleCreated += delegate { RegisterProfileHotkeys(); };
+            RegisterProfileHotkeys();
             CheckWhatsNew();
             batteryTimer = new System.Windows.Forms.Timer { Interval = 60000 };
             batteryTimer.Tick += delegate { CheckLowBattery(); };
@@ -5022,14 +5086,54 @@ namespace MouseSettingsApp
             p.Controls.Add(padReadout);
             p.Controls.Add(new Label
             {
-                Text = "Stick drift check: let go of both sticks. More than 0.10 at rest means that stick is drifting.",
+                Text = "Stick drift: let go of both sticks and click Check stick drift. Over 10% at rest means that stick is drifting.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 424), Size = new Size(650, 22)
             });
             var joy = Ui.MakeButton("Windows controller settings...", new Rectangle(0, 462, 290, 42), false);
             joy.Click += delegate { try { Process.Start("joy.cpl"); } catch { } };
             p.Controls.Add(joy);
+            driftBtn = Ui.MakeButton("Check stick drift", new Rectangle(302, 462, 220, 42), true);
+            driftBtn.Click += delegate { StartDriftCheck(); };
+            p.Controls.Add(driftBtn);
+            driftResult = new Label { Font = Ui.Small, ForeColor = Ui.Text, Location = new Point(0, 512), Size = new Size(650, 66), UseMnemonic = false };
+            p.Controls.Add(driftResult);
             padTimer = new System.Windows.Forms.Timer { Interval = 30 };
             padTimer.Tick += delegate { PollPad(); };
+        }
+
+        // Stick drift check: three seconds with hands off, then the furthest each stick moved by itself.
+        Button driftBtn;
+        Label driftResult;
+        bool driftOn;
+        DateTime driftUntil;
+        double driftL, driftR;
+
+        void StartDriftCheck()
+        {
+            driftOn = true;
+            driftL = driftR = 0;
+            driftUntil = DateTime.Now.AddSeconds(3);
+            driftBtn.Enabled = false;
+            driftResult.ForeColor = Ui.Text;
+            driftResult.Text = "Let go of both sticks and don't touch the controller... checking for 3 seconds.";
+        }
+
+        static string DriftVerdict(string name, double v)
+        {
+            int pct = (int)Math.Round(v * 100);
+            if (v < 0.06) return name + ": " + pct + "% at rest. No drift.";
+            if (v < 0.10) return name + ": " + pct + "% at rest. Fine; a game deadzone of 10% hides it.";
+            if (v < 0.20) return name + ": " + pct + "% at rest. Slight drift: set the game's deadzone to about " + (pct + 3) + "%, or recalibrate (Calibrate tab).";
+            return name + ": " + pct + "% at rest. This stick is drifting: recalibrate it (Calibrate tab). If that doesn't help, the stick may need repair.";
+        }
+
+        void FinishDriftCheck(string error)
+        {
+            driftOn = false;
+            driftBtn.Enabled = true;
+            if (error != null) { driftResult.ForeColor = Ui.Danger; driftResult.Text = error; return; }
+            driftResult.ForeColor = driftL >= 0.10 || driftR >= 0.10 ? Ui.Danger : Ui.Green;
+            driftResult.Text = DriftVerdict("Left stick", driftL) + "\n" + DriftVerdict("Right stick", driftR);
         }
 
         void BuildVibrationPage(Panel p)
@@ -5138,6 +5242,7 @@ namespace MouseSettingsApp
                 padInfo.Text = devs != null && devs.PadOther ? devs.Controller + " is connected, but its buttons can't be read here. Plug it in with a USB cable." : "No controller found";
                 padReadout.Text = "";
                 batteryInfo.Text = "No controller found";
+                if (driftOn) FinishDriftCheck("No controller found. Plug it in with a USB cable and try again.");
                 return;
             }
             if (sony)
@@ -5172,6 +5277,11 @@ namespace MouseSettingsApp
             string[] names = { "Up", "Down", "Left", "Right", "Menu", "View", "LS", "RS", "LB", "RB", "", "", "A", "B", "X", "Y" };
             for (int i = 0; i < 16; i++) if ((p.Buttons & (1 << i)) != 0 && names[i].Length > 0) pressed.Add(names[i]);
             double ld = Math.Sqrt((double)p.LX * p.LX + (double)p.LY * p.LY) / 32767, rd = Math.Sqrt((double)p.RX * p.RX + (double)p.RY * p.RY) / 32767;
+            if (driftOn)
+            {
+                driftL = Math.Max(driftL, ld); driftR = Math.Max(driftR, rd);
+                if (DateTime.Now >= driftUntil) FinishDriftCheck(null);
+            }
             padReadout.Text = "Left stick  " + Stick(p.LX, p.LY) + "   ·   Right stick  " + Stick(p.RX, p.RY) + "\n" +
                 "Triggers  LT " + (p.LT * 100 / 255) + "%  RT " + (p.RT * 100 / 255) + "%   ·   Pressed: " + (pressed.Count > 0 ? string.Join(" ", pressed.ToArray()) : "nothing") +
                 (pressed.Count == 0 && p.LT == 0 && p.RT == 0 ? "   ·   Rest: " + ld.ToString("0.00") + " / " + rd.ToString("0.00") : "");
@@ -6180,6 +6290,11 @@ namespace MouseSettingsApp
         {
             if (m.Msg == 0x00FF) OnRawInput(m.LParam); // WM_INPUT
             if (m.Msg == 0x0219 && pages != null) CheckDevicesSoon();   // WM_DEVICECHANGE: something was plugged in or out
+            if (m.Msg == 0x0312 && profiles != null)                    // WM_HOTKEY
+            {
+                int i = (int)m.WParam - HotkeyBase;
+                if (i >= 0 && i < 9) OnProfileHotkey(i);
+            }
             base.WndProc(ref m);
         }
 
@@ -6385,7 +6500,7 @@ namespace MouseSettingsApp
             p.Controls.Add(new Label { Text = "My profiles", Font = Ui.Bold, Location = new Point(0, 136), Size = new Size(300, 26) });
             profileList = new ListBox
             {
-                Bounds = new Rectangle(0, 166, 430, 290), DrawMode = DrawMode.OwnerDrawFixed,
+                Bounds = new Rectangle(0, 166, 430, 244), DrawMode = DrawMode.OwnerDrawFixed,
                 ItemHeight = Ui.Bold.Height + Ui.Small.Height + 16, IntegralHeight = false, Cursor = Cursors.Hand
             };
             profileList.DrawItem += DrawProfile;
@@ -6400,7 +6515,21 @@ namespace MouseSettingsApp
             deleteBtn = Ui.MakeButton("Delete", new Rectangle(446, 366, 196, 44), false);
             deleteBtn.ForeColor = Ui.Danger;
             p.Controls.AddRange(new Control[] { useBtn, saveNewBtn, updateBtn, renameBtn, deleteBtn });
-            p.Controls.Add(new Label { Text = "Double-click a profile to use it. Profiles are also in the tray icon menu, next to the clock.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 462), Size = new Size(650, 40) });
+            p.Controls.Add(new Label { Text = "Double-click a profile to use it. Profiles are also in the tray icon menu, next to the clock.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 414), Size = new Size(650, 22) });
+            chkHotkeys = MakeToggle(p, "Switch profiles with Ctrl+Alt+1 to 9", "Works anywhere, even in games: Ctrl+Alt+1 is your first profile, Ctrl+Alt+2 the second, and so on.", 440);
+            chkHotkeys.Checked = Store.Hotkeys;
+            chkHotkeys.CheckedChanged += delegate
+            {
+                if (loading) return;
+                try { Store.Hotkeys = chkHotkeys.Checked; } catch { }
+                RegisterProfileHotkeys();
+                profileList.Invalidate();
+            };
+            var backup = Ui.MakeButton("Back up all settings...", new Rectangle(0, 504, 220, 40), false);
+            var restore = Ui.MakeButton("Restore from backup...", new Rectangle(232, 504, 220, 40), false);
+            backup.Click += delegate { BackupSettings(); };
+            restore.Click += delegate { RestoreSettings(); };
+            p.Controls.Add(backup); p.Controls.Add(restore);
 
             useBtn.Click += delegate { UseSelectedProfile(); };
             saveNewBtn.Click += delegate { SaveNewProfile(); };
@@ -7142,11 +7271,24 @@ namespace MouseSettingsApp
             try { Store.SeenVersion = Updater.Version; } catch { }
             if (!usedBefore || string.IsNullOrEmpty(Updater.WhatsNew)) return;
             string title = "GearDeck updated to " + Updater.Version;
-            Shown += delegate
-            {
-                BeginInvoke((Action)(() => MessageBox.Show(this, Updater.WhatsNew, title + " - what's new", MessageBoxButtons.OK, MessageBoxIcon.Information)));
-            };
+            ShowWhatsNewBox(title);
             try { tray.ShowBalloonTip(6000, title, Updater.WhatsNew.Split('\n')[0], ToolTipIcon.Info); } catch { }
+        }
+
+        Panel whatsNewBox;
+
+        // A box at the top of the window (no pop-up) with what changed in this version.
+        void ShowWhatsNewBox(string title)
+        {
+            var box = new Panel { Bounds = new Rectangle(238, 64, 662, 250), BackColor = Ui.Surface, BorderStyle = BorderStyle.FixedSingle };
+            var head = new Label { Text = title + " - what's new", Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(16, 12), Size = new Size(626, 28), UseMnemonic = false };
+            var body = new Label { Text = Updater.WhatsNew, Font = Ui.Small, ForeColor = Ui.BodyText, Location = new Point(16, 46), Size = new Size(626, 146), UseMnemonic = false };
+            var ok = Ui.MakeButton("Got it", new Rectangle(16, 198, 140, 38), true);
+            ok.Click += delegate { box.Visible = false; Controls.Remove(box); box.Dispose(); whatsNewBox = null; };
+            box.Controls.AddRange(new Control[] { head, body, ok });
+            Controls.Add(box);
+            box.BringToFront();
+            whatsNewBox = box;
         }
 
         // ---------------- low controller battery warning
@@ -7215,6 +7357,8 @@ namespace MouseSettingsApp
             using (var b = new SolidBrush(sel ? Ui.AccentLight : Ui.Input)) e.Graphics.FillRectangle(b, e.Bounds);
             using (var pen = new Pen(Ui.Gray)) e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
             TextRenderer.DrawText(e.Graphics, p.Name, Ui.Bold, new Point(e.Bounds.X + 10, e.Bounds.Y + 6), Ui.Text);
+            if (e.Index < 9 && hotkeysOn)
+                TextRenderer.DrawText(e.Graphics, "Ctrl+Alt+" + (e.Index + 1), Ui.Small, new Rectangle(e.Bounds.X, e.Bounds.Y + 8, e.Bounds.Width - 10, Ui.Small.Height + 4), Ui.Muted, TextFormatFlags.Right);
             TextRenderer.DrawText(e.Graphics, p.State.Summary(), Ui.Small, new Point(e.Bounds.X + 10, e.Bounds.Y + 8 + Ui.Bold.Height), Ui.Muted);
         }
 
@@ -7233,6 +7377,61 @@ namespace MouseSettingsApp
             SaveProfiles();
             profileList.SelectedItem = p;
             SetStatus("Saved as \"" + p.Name + "\". Click Rename to give it your own name.");
+        }
+
+        // ---------------- profile hotkeys and settings backup
+
+        CheckBox chkHotkeys;
+        bool hotkeysOn;
+        const int HotkeyBase = 0x4744;
+
+        void RegisterProfileHotkeys()
+        {
+            if (!IsHandleCreated) return;
+            for (int i = 0; i < 9; i++) Native.UnregisterHotKey(Handle, HotkeyBase + i);
+            hotkeysOn = false;
+            bool on;
+            try { on = Store.Hotkeys; } catch { on = false; }
+            if (!on) return;
+            int ok = 0;
+            for (int i = 0; i < 9; i++)
+                if (Native.RegisterHotKey(Handle, HotkeyBase + i, 0x0001 | 0x0002 | 0x4000, (uint)('1' + i))) ok++;   // Alt + Ctrl, no auto-repeat
+            hotkeysOn = ok > 0;
+        }
+
+        void OnProfileHotkey(int index)
+        {
+            if (index < profiles.Count) { UseProfileFromTray(profiles[index]); return; }
+            try { tray.ShowBalloonTip(2000, "GearDeck", "There's no profile " + (index + 1) + " yet. Save one on the Profiles page.", ToolTipIcon.Info); } catch { }
+        }
+
+        void BackupSettings()
+        {
+            if (saveTimer != null && saveTimer.Enabled) SaveNow();
+            using (var d = new SaveFileDialog { Filter = "GearDeck backup (*.txt)|*.txt", FileName = "GearDeck settings backup " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt" })
+            {
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                try { File.WriteAllText(d.FileName, Store.MakeBackup(), new UTF8Encoding(false)); SetStatus("Settings backed up to " + d.FileName); }
+                catch (Exception ex) { MessageBox.Show(this, "Couldn't save the backup: " + ex.Message, "GearDeck"); }
+            }
+        }
+
+        void RestoreSettings()
+        {
+            using (var d = new OpenFileDialog { Filter = "GearDeck backup (*.txt)|*.txt|All files (*.*)|*.*" })
+            {
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    if (new FileInfo(d.FileName).Length > 4 * 1024 * 1024) throw new InvalidDataException("That file is too big to be a GearDeck backup.");
+                    Store.RestoreBackup(File.ReadAllText(d.FileName));
+                }
+                catch (Exception ex) { MessageBox.Show(this, "Couldn't restore: " + ex.Message, "GearDeck"); return; }
+                if (saveTimer != null) saveTimer.Stop();
+                SetStatus("Settings restored. GearDeck is restarting to load them...");
+                RestartAfterExit = true;
+                QuitApp();
+            }
         }
 
         void UseProfileFromTray(Profile p)
@@ -7391,9 +7590,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.5.2";
+        public const string Version = "1.6";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Small fixes.";
+        public const string WhatsNew = "Switch profiles from anywhere, even in games: Ctrl+Alt+1 to 9 (Profiles page).\n\nBack up all your GearDeck settings to one file and restore them on any PC (Profiles page).\n\nNew Check stick drift button on the controller Test tab: hands off for 3 seconds and it tells you if a stick drifts and what to do.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
