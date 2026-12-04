@@ -1,7 +1,7 @@
-version=1.7.8
-notes=New: GearDeck changes DPI and polling rate on SteelSeries and Corsair mice too, and on Logitech Bluetooth and MX mice. The Keyboard page sets the polling rate on Razer and Corsair keyboards. Easier download: a tidy folder, and GearDeck offers to install itself the first time it opens.
-GearDeck.cs=4517ac57e97a3330d757c1ee2a1e1996a4139a7918251bc11897efc349bf4b75
+version=1.7.9
+notes=Tidier look: the Undo and Windows defaults buttons only show on pages where they do something, drop-down boxes have clean rounded edges, and greyed-out sliders are easier to read. The Profiles page tells you how to make your first profile.
+GearDeck.cs=2eff73f17c1a6fde2b21e6517e713162f51cc9ca16760f3d933508fabc128437
 GearDeck.ps1=d69bb4c7594c86a55bd431c52c9f4a122c1e7c0d736657f768800214be4cbf18
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=4517ac57e97a3330d757c1ee2a1e1996a4139a7918251bc11897efc349bf4b75
+MouseSettings.cs=2eff73f17c1a6fde2b21e6517e713162f51cc9ca16760f3d933508fabc128437
 MouseSettings.ps1=d69bb4c7594c86a55bd431c52c9f4a122c1e7c0d736657f768800214be4cbf18
