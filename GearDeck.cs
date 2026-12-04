@@ -1160,6 +1160,195 @@ namespace MouseSettingsApp
         public void Dispose() { if (h != null) h.Dispose(); }
     }
 
+    // What the DPI & Hz page needs from a mouse, whatever the brand.
+    interface IMouseCtl
+    {
+        List<int> Rates { get; }
+        int DpiMin { get; }
+        int DpiMax { get; }
+        bool HasDpi { get; }
+        bool HasOnboardMemory { get; }
+        bool InOnboardMode { get; }
+        string Vendor { get; }          // USB vendor id, lower case ("046d", "1532")
+        void UseOnboardMemory();
+        int SnapDpi(int dpi);
+        int GetDpi();
+        void SetDpi(int dpi);
+        int GetRate();
+        void SetRate(int hz);
+    }
+
+    // Razer mice, wired or wireless: the 90-byte command reports Razer Synapse uses (as documented by OpenRazer).
+    // Works on any Razer mouse that answers them; the model list only adds its top DPI.
+    class RazerMouse : IMouseCtl, IDisposable
+    {
+        [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_SetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
+        [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
+
+        // Top DPI by product id (others: 20000, the mouse refuses what it can't do and the page says so).
+        static readonly Dictionary<string, int> MaxDpi = new Dictionary<string, int>
+        {
+            { "00c0", 35000 }, { "00c1", 35000 },                    // Viper V3 Pro
+            { "00b6", 30000 }, { "00b7", 30000 },                    // DeathAdder V3 Pro
+            { "00c2", 30000 }, { "00c3", 30000 },                    // DeathAdder V3 Pro (2024) / HyperSpeed
+            { "00b8", 30000 }, { "00b9", 30000 },                    // Viper V3 HyperSpeed / DeathAdder V3
+            { "00aa", 30000 }, { "00ab", 30000 }, { "00cb", 30000 }, { "00cc", 30000 }, // Basilisk V3 Pro / 35K
+            { "00a5", 30000 }, { "00a6", 30000 },                    // Viper V2 Pro
+            { "00af", 30000 }, { "00b0", 30000 },                    // Cobra Pro
+            { "0099", 26000 }, { "00a3", 26000 }, { "00a4", 26000 }, // Basilisk V3 / Mini
+            { "007a", 20000 }, { "007b", 20000 }, { "0078", 20000 }, // Viper Ultimate / Viper
+            { "0083", 20000 }, { "0084", 20000 }, { "0085", 20000 }, { "0086", 20000 }, // Basilisk X / V2 / DeathAdder V2
+        };
+        static readonly int[] FastRates = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+        static readonly int[] FastCodes = { 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01 };
+
+        Microsoft.Win32.SafeHandles.SafeFileHandle h;
+        byte tid;
+        bool fast;              // HyperPolling style command (up to 8000 Hz)
+        string name, pid;
+        List<int> rates = new List<int>();
+        int dpiMax = 20000;
+
+        public List<int> Rates { get { return rates; } }
+        public int DpiMin { get { return 100; } }
+        public int DpiMax { get { return dpiMax; } }
+        public bool HasDpi { get { return true; } }
+        public bool HasOnboardMemory { get { return false; } }
+        public bool InOnboardMode { get { return false; } }
+        public string Vendor { get { return "1532"; } }
+        public void UseOnboardMemory() { }
+
+        public static bool Present() { return Hid.Paths().Any(p => p.ToLowerInvariant().Contains("vid_1532")); }
+
+        // The first Razer mouse that answers (or the one at this device path, when given).
+        public static RazerMouse Open(string onlyPath = null)
+        {
+            foreach (var path in Hid.Paths())
+            {
+                string l = path.ToLowerInvariant();
+                if (!l.Contains("vid_1532")) continue;
+                if (onlyPath != null && !SameDevice(l, onlyPath.ToLowerInvariant())) continue;
+                Hid.HIDP_CAPS caps;
+                try { if (!Hid.GetCaps(path, out caps) || caps.FeatureReportByteLength < 91) continue; } catch { continue; }
+                var handle = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                if (handle.IsInvalid) { handle.Dispose(); handle = Native.CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); }
+                if (handle.IsInvalid) { handle.Dispose(); continue; }
+                var m = Regex.Match(l, "pid_([0-9a-f]{4})");
+                var r = new RazerMouse { h = handle, pid = m.Success ? m.Groups[1].Value : "" };
+                // Different Razer models listen on different transaction ids.
+                foreach (byte t in new byte[] { 0x1F, 0x3F, 0xFF })
+                {
+                    r.tid = t;
+                    if (r.GetDpi() > 0) { r.Setup(path); return r; }
+                }
+                r.Dispose();
+            }
+            return null;
+        }
+
+        // Same physical device: compare the vid/pid part of two device paths.
+        static bool SameDevice(string a, string b)
+        {
+            var ma = Regex.Match(a, "vid_[0-9a-f]{4}&pid_[0-9a-f]{4}");
+            var mb = Regex.Match(b, "vid_[0-9a-f]{4}&pid_[0-9a-f]{4}");
+            return ma.Success && mb.Success && ma.Value == mb.Value;
+        }
+
+        void Setup(string path)
+        {
+            int top;
+            if (MaxDpi.TryGetValue(pid, out top)) dpiMax = top;
+            var r = Ask(0x00, 0xC0, 1, null);
+            if (r != null && r[1] == 0x02 && Array.IndexOf(FastCodes, (int)r[10]) >= 0) { fast = true; rates = FastRates.ToList(); }
+            else rates = new List<int> { 125, 500, 1000 };
+            try
+            {
+                using (var hh = Native.CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                {
+                    var sb = new StringBuilder(256);
+                    if (!hh.IsInvalid && Native.HidD_GetProductString(hh, sb, 512)) name = sb.ToString().Trim();
+                }
+            }
+            catch { }
+        }
+
+        // One 90-byte command; returns the answer when the mouse says "done" (or busy), else null.
+        byte[] Ask(byte cls, byte id, byte size, byte[] args)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                var b = new byte[91];
+                b[2] = tid; b[6] = size; b[7] = cls; b[8] = id;
+                if (args != null) Array.Copy(args, 0, b, 9, Math.Min(args.Length, 80));
+                byte crc = 0;
+                for (int i = 3; i < 89; i++) crc ^= b[i];
+                b[89] = crc;
+                if (!HidD_SetFeature(h, b, b.Length)) return null;
+                // Status: 0 = not looked at yet, 1 = busy, 2 = done, 3 = failed, 4 = no answer (asleep), 5 = not supported.
+                for (int wait = 0; wait < 15; wait++)
+                {
+                    Thread.Sleep(wait == 0 ? 20 : 15);
+                    var r = new byte[91];
+                    if (!HidD_GetFeature(h, r, r.Length)) return null;
+                    if (r[7] != cls || r[8] != id) continue;
+                    if (r[1] == 0x02) return r;
+                    if (r[1] == 0x00 || r[1] == 0x01) continue;
+                    if (r[1] == 0x04) break;           // wireless mouse didn't answer: send again
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        public int SnapDpi(int dpi) { return Math.Max(DpiMin, Math.Min(DpiMax, dpi)); }   // any value, like Synapse
+
+        public int GetDpi()
+        {
+            var r = Ask(0x04, 0x85, 7, new byte[] { 0x01 });
+            if (r == null) return 0;
+            return (r[10] << 8) | r[11];
+        }
+
+        public void SetDpi(int dpi)
+        {
+            dpi = SnapDpi(dpi);
+            byte hi = (byte)(dpi >> 8), lo = (byte)(dpi & 0xFF);
+            if (Ask(0x04, 0x05, 7, new byte[] { 0x01, hi, lo, hi, lo, 0, 0 }) == null)
+                throw new TimeoutException("The mouse didn't take it. If Razer Synapse is open, close it and try again.");
+        }
+
+        public int GetRate()
+        {
+            if (fast)
+            {
+                var r = Ask(0x00, 0xC0, 1, null);
+                int i = r == null ? -1 : Array.IndexOf(FastCodes, (int)r[10]);
+                return i < 0 ? 0 : FastRates[i];
+            }
+            var o = Ask(0x00, 0x85, 1, null);
+            if (o == null) return 0;
+            return o[9] == 1 ? 1000 : o[9] == 2 ? 500 : o[9] == 8 ? 125 : 0;
+        }
+
+        public void SetRate(int hz)
+        {
+            if (!rates.Contains(hz)) throw new ArgumentException("This mouse doesn't do " + hz + " Hz.");
+            bool ok;
+            if (fast)
+            {
+                byte code = (byte)FastCodes[Array.IndexOf(FastRates, hz)];
+                // Wireless ones keep the rate in the receiver (0) and the mouse (1): set both.
+                ok = Ask(0x00, 0x40, 2, new byte[] { 0x00, code }) != null;
+                Ask(0x00, 0x40, 2, new byte[] { 0x01, code });
+            }
+            else ok = Ask(0x00, 0x05, 1, new byte[] { (byte)(hz == 1000 ? 1 : hz == 500 ? 2 : 8) }) != null;
+            if (!ok) throw new TimeoutException("The mouse didn't take it. If Razer Synapse is open, close it and try again.");
+        }
+
+        public override string ToString() { return string.IsNullOrEmpty(name) ? "Razer mouse" : (name.StartsWith("Razer", StringComparison.OrdinalIgnoreCase) ? name : "Razer " + name); }
+        public void Dispose() { if (h != null) h.Dispose(); }
+    }
+
     // GravaStar keyboards (Mercury V75 and similar): talks the same way GravaStar's web software does.
     // Messages: [0x5C, length, 0, checksum, data...] padded to 64 bytes on the 0xFFA0 channel.
     class GravaKeyboard : IDisposable
@@ -1498,8 +1687,12 @@ namespace MouseSettingsApp
     }
 
     // A Logitech mouse that lets us read and change its polling rate.
-    class LogiMouse
+    class LogiMouse : IMouseCtl
     {
+        List<int> IMouseCtl.Rates { get { return Rates; } }
+        int IMouseCtl.DpiMin { get { return DpiMin; } }
+        int IMouseCtl.DpiMax { get { return DpiMax; } }
+        public string Vendor { get { return "046d"; } }
         public HidppPort Port;
         public byte Dev;
         public string Name;
@@ -2015,6 +2208,29 @@ namespace MouseSettingsApp
             }
             catch { }
             return found;
+        }
+
+        public static MouseDevice FromPath(string path)
+        {
+            var dev = new MouseDevice { Brand = "Unknown brand" };
+            var m = Regex.Match(path ?? "", @"VID_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
+            string v;
+            if (m.Success && Vendors.TryGetValue(m.Groups[1].Value.ToUpperInvariant(), out v)) dev.Brand = v;
+            dev.Product = ProductName(path);
+            return dev;
+        }
+
+        // A short name for the sidebar: "Razer Viper V3 Pro", "Logitech mouse"...
+        public string Short
+        {
+            get
+            {
+                string brand = Brand == "Unknown brand" ? "" : Brand;
+                string p = Product;
+                if (string.IsNullOrEmpty(p) || p.IndexOf("Receiver", StringComparison.OrdinalIgnoreCase) >= 0 || p.IndexOf("Controller", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return brand.Length > 0 ? brand + " mouse" : "Mouse";
+                return brand.Length == 0 || p.IndexOf(brand, StringComparison.OrdinalIgnoreCase) >= 0 ? p : brand + " " + p;
+            }
         }
 
         static string ProductName(string path)
@@ -3366,8 +3582,10 @@ namespace MouseSettingsApp
             File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray());
         }
 
-        public static int PollRate { get { return GetInt("pollrate"); } set { SetInt("pollrate", value); } }
-        public static int MouseDpi { get { return GetInt("dpi"); } set { SetInt("dpi", value); } }
+        // Saved separately for each mouse brand, so one mouse's choice isn't pushed onto another. "" = Logitech.
+        public static string MouseKey = "";
+        public static int PollRate { get { return GetInt("pollrate" + MouseKey); } set { SetInt("pollrate" + MouseKey, value); } }
+        public static int MouseDpi { get { return GetInt("dpi" + MouseKey); } set { SetInt("dpi" + MouseKey, value); } }
         public static int Theme { get { return GetInt("theme"); } set { SetInt("theme", value); } }
         public static int Mode { get { return GetInt("mode"); } set { SetInt("mode", value); } }
         // Color picked on the color wheel, as RGB (0 = none yet).
@@ -5214,7 +5432,12 @@ namespace MouseSettingsApp
         SliderRow keyDelay, keyRate;
         CheckBox chkSticky, chkFilter, chkToggleKeys;
         Button[] rateBtns;
-        LogiMouse logi;
+        IMouseCtl logi;              // the mouse the DPI & Hz page talks to (Logitech or Razer)
+        string activeVid;            // vendor of the mouse you are moving ("046d", "1532", ...), null = not known yet
+        string activeMouseName;      // its name, for the sidebar
+        IntPtr activeHandle, otherHandle;
+        int otherMoves, otherSince;
+        readonly Dictionary<IntPtr, string> rawPaths = new Dictionary<IntPtr, string>();
         List<HidppPort> logiPorts;
         bool logiSearching, rateBusy;
         readonly object logiLock = new object();
@@ -5409,7 +5632,7 @@ namespace MouseSettingsApp
         {
             var old = devs;
             devs = d;
-            navButtons[0].Sub = logi != null ? logi.ToString() : d.Mouse ?? "No mouse found";
+            navButtons[0].Sub = logi != null ? logi.ToString() : activeMouseName ?? d.Mouse ?? "No mouse found";
             navButtons[1].Sub = d.Keyboard ?? "No keyboard found";
             navButtons[2].Sub = d.Controller ?? "Not connected";
             for (int i = 0; i < 3; i++) navButtons[i].Invalidate();
@@ -5543,7 +5766,7 @@ namespace MouseSettingsApp
             AddTitle(p, "Mouse DPI & polling rate");
             p.Controls.Add(new Label
             {
-                Text = "These are stored inside your mouse. Works with Logitech mice.",
+                Text = "These are stored inside your mouse. Works with Logitech and Razer mice: GearDeck uses the one you are moving.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
             });
 
@@ -5597,8 +5820,8 @@ namespace MouseSettingsApp
 
             p.Controls.Add(new Label
             {
-                Text = "Changing these switches your mouse from its onboard memory to software mode, which GearDeck runs by itself. " +
-                       "GearDeck puts your choices back if the mouse resets. \"Back to onboard memory\" (top right) undoes everything.",
+                Text = "Logitech: changing these switches the mouse from its onboard memory to software mode, and \"Back to onboard memory\" (top right) undoes it. " +
+                       "Razer: saved in the mouse. GearDeck puts your choices back if the mouse resets. Close G HUB or Synapse while changing them.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 404), Size = new Size(650, 64)
             });
         }
@@ -7706,16 +7929,25 @@ namespace MouseSettingsApp
             if (logiPorts != null) { foreach (var port in logiPorts) port.Dispose(); logiPorts = null; }
             rateLabel.Text = "Polling rate: ...";
             List<HidppPort> ports = null;
-            LogiMouse found = null;
+            IMouseCtl found = null;
             int current = 0;
             bool onboard = false;
             int dpi = 0;
+            string want = activeVid;
             RunInBackground(() =>
             {
                 lock (logiLock)
                 {
-                    ports = HidppPort.OpenAll();
-                    found = LogiMouse.FindAll(ports, null, true).FirstOrDefault();
+                    // Talk to the mouse you are using: Logitech or Razer. Not known yet: Logitech first, then Razer.
+                    if (want != "1532")
+                    {
+                        ports = HidppPort.OpenAll();
+                        found = LogiMouse.FindAll(ports, null, true).FirstOrDefault();
+                    }
+                    if (found == null && want != "046d")
+                    {
+                        try { found = RazerMouse.Open(); } catch { }
+                    }
                     if (found != null)
                     {
                         current = found.GetRate();
@@ -7726,18 +7958,33 @@ namespace MouseSettingsApp
             }, () =>
             {
                 logiSearching = false;
+                if (logiPorts != null && logiPorts != ports) foreach (var port in logiPorts) port.Dispose();
                 logiPorts = ports;
+                var oldRazer = logi as RazerMouse;
+                if (oldRazer != null && oldRazer != found) oldRazer.Dispose();
+                if (want != activeVid)
+                {
+                    // You switched mice while it was looking: look again for the new one.
+                    var r = found as RazerMouse; if (r != null) r.Dispose();
+                    logi = null; lastSearchTick = int.MinValue / 2; StartLogiSearch(); return;
+                }
                 logi = found;
                 if (logi == null)
                 {
                     rateLabel.Text = "Polling rate:";
                     foreach (var b in rateBtns) { b.Enabled = false; b.BackColor = Ui.Gray; }
+                    foreach (var b in dpiBtns) { b.Enabled = false; b.BackColor = Ui.Gray; }
+                    dpiBox.Enabled = dpiSetBtn.Enabled = false;
+                    softwareBtn.Visible = false;
+                    if (activeMouseName != null) mouseLabel.Text = "Your mouse: " + activeMouseName;
                     bool logitech = ports != null && ports.Count > 0;
-                    SetStatus(logitech
-                        ? "Your Logitech mouse didn't answer - it may be asleep. Move it over the box below and the buttons will turn on."
-                        : "This app can change the polling rate on Logitech mice.");
+                    SetStatus(want == "1532" ? "Your Razer mouse didn't answer. Move it, and close Razer Synapse if it is open."
+                        : logitech && want != null ? "Your Logitech mouse didn't answer - it may be asleep. Move it over the box below and the buttons will turn on."
+                        : want != null && want != "046d" ? "GearDeck can change DPI and polling rate on Logitech and Razer mice. This mouse is a different brand."
+                        : "GearDeck can change DPI and polling rate on Logitech and Razer mice.");
                     return;
                 }
+                Store.MouseKey = logi.Vendor == "046d" ? "" : "_" + logi.Vendor;
                 mouseLabel.Text = "Your mouse: " + logi;
                 navButtons[0].Sub = logi.ToString(); navButtons[0].Invalidate();
                 rateLabel.Text = "Polling rate:";
@@ -7893,6 +8140,7 @@ namespace MouseSettingsApp
         void UpdateOnboardButton(bool onboard)
         {
             if (logi == null || !logi.HasOnboardMemory) { softwareBtn.Visible = false; return; }
+            // (Razer: nothing to switch back to)
             softwareBtn.Visible = true;
             softwareBtn.Text = onboard ? "Using onboard memory" : "Back to onboard memory";
             softwareBtn.Enabled = !onboard && !rateBusy;
@@ -7994,7 +8242,7 @@ namespace MouseSettingsApp
                 return;
             }
             var best = mice.FirstOrDefault(m => m.Brand != "Unknown brand") ?? mice[0];
-            mouseLabel.Text = "Your mouse: " + best;
+            mouseLabel.Text = "Your mouse: " + (activeMouseName ?? best.ToString());
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -8048,6 +8296,62 @@ namespace MouseSettingsApp
             base.WndProc(ref m);
         }
 
+        // Which mouse is in use: after a short stretch of movement from another mouse, that one becomes
+        // the mouse shown in the sidebar and changed on the DPI & Hz page.
+        void NoteMouse(IntPtr dev)
+        {
+            if (dev == activeHandle || dev == IntPtr.Zero) return;
+            int now = Environment.TickCount;
+            if (activeHandle != IntPtr.Zero)
+            {
+                if (dev != otherHandle || now - otherSince > 1500) { otherHandle = dev; otherMoves = 0; otherSince = now; }
+                if (++otherMoves < 25) return;      // a real move, not a bump of the desk
+            }
+            activeHandle = dev;
+            otherHandle = IntPtr.Zero;
+            string path;
+            if (!rawPaths.TryGetValue(dev, out path))
+            {
+                path = "";
+                try
+                {
+                    uint len = 0;
+                    Native.GetRawInputDeviceInfo(dev, 0x20000007, null, ref len);
+                    if (len > 0)
+                    {
+                        var sb = new StringBuilder((int)len + 1);
+                        Native.GetRawInputDeviceInfo(dev, 0x20000007, sb, ref len);
+                        path = sb.ToString();
+                    }
+                }
+                catch { }
+                rawPaths[dev] = path;
+            }
+            var m = Regex.Match(path, "vid_([0-9a-f]{4})", RegexOptions.IgnoreCase);
+            if (!m.Success) return;
+            string vid = m.Groups[1].Value.ToLowerInvariant();
+            string name = null;
+            try { name = MouseDevice.FromPath(path).Short; } catch { }
+            bool changed = vid != activeVid;
+            activeVid = vid;
+            activeMouseName = name;
+            if (!changed || navButtons == null) return;
+            // Another brand of mouse: drop the old one and find the new one.
+            if (logi != null && logi.Vendor != vid && !rateBusy)
+            {
+                var r = logi as RazerMouse; logi = null;
+                if (r != null) { var rr = r; RunInBackground(() => { lock (logiLock) rr.Dispose(); }, () => { }); }
+                lastSearchTick = int.MinValue / 2;
+            }
+            navButtons[0].Sub = logi != null ? logi.ToString() : (name ?? "Mouse");
+            navButtons[0].Invalidate();
+            if (logi == null)
+            {
+                if (pages[PageHw].Visible) { mouseLabel.Text = "Your mouse: " + (name ?? "Mouse"); StartLogiSearch(); }
+                else if (vid == "046d" || vid == "1532") StartLogiSearch();
+            }
+        }
+
         void OnRawInput(IntPtr hRaw)
         {
             uint headerSize = (uint)(8 + 2 * IntPtr.Size);
@@ -8059,11 +8363,12 @@ namespace MouseSettingsApp
             int dx = Marshal.ReadInt32(rawBuffer, off + 12);
             int dy = Marshal.ReadInt32(rawBuffer, off + 16);
             if (dx == 0 && dy == 0) return;
+            NoteMouse(Marshal.ReadIntPtr(rawBuffer, 8));
 
             if (measuring) { sumX += dx; sumY += dy; }
 
             if (pages == null) return;
-            if ((pages[PageHw].Visible || pages[PageDpi].Visible) && logi == null && !logiSearching && logiPorts != null && logiPorts.Count > 0)
+            if ((pages[PageHw].Visible || pages[PageDpi].Visible) && logi == null && !logiSearching && (activeVid == "046d" || activeVid == "1532"))
                 StartLogiSearch(); // the mouse is moving, so it's awake now: try again
             if (!pages[PageDpi].Visible) return;
             double now = clock.Elapsed.TotalMilliseconds;
@@ -9814,9 +10119,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.7.5";
+        public const string Version = "1.7.6";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "\"Check for updates\" is now at the top of the App page, where \"Update installed copy\" used to be.";
+        public const string WhatsNew = "Razer mice: change DPI and polling rate (up to 8000 Hz) on the Mouse > DPI & Hz tab, wired or wireless.\n\nWith more than one mouse plugged in, GearDeck now uses the one you are moving: the sidebar and the DPI & Hz tab follow it.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
