@@ -1,7 +1,7 @@
-version=1.8.0
-notes=Keychron and Lemokey keyboards: change the polling rate (up to 8000 Hz) on the Keyboard page. Nintendo Switch Pro Controller and Joy-Cons: live button test, rumble, battery, and player and Home lights. New gaming look: deeper blacks, tabs with a glowing underline, a sidebar with an accent bar, sliders filled with your app color, and your controller's battery in the sidebar.
-GearDeck.cs=40e0c977f611106a0429d30c282fd83f7081322100bf35d9d9595994eea6e69d
+version=1.8.1
+notes=Make the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar. New look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected. Controller test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse. GameSir: a new Sticks tab with start, full-at, lowest and highest output for both sticks and triggers, and a graph of what the game gets. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.
+GearDeck.cs=32a1b866b361da06e094bc4be0356c4f3bc6fd9891f5ca2ac22f829edaced2cd
 GearDeck.ps1=d69bb4c7594c86a55bd431c52c9f4a122c1e7c0d736657f768800214be4cbf18
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=40e0c977f611106a0429d30c282fd83f7081322100bf35d9d9595994eea6e69d
+MouseSettings.cs=32a1b866b361da06e094bc4be0356c4f3bc6fd9891f5ca2ac22f829edaced2cd
 MouseSettings.ps1=d69bb4c7594c86a55bd431c52c9f4a122c1e7c0d736657f768800214be4cbf18
