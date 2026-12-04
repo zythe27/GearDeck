@@ -1,7 +1,7 @@
-version=1.7.1
-notes=GearDeck no longer sends you to other companies' apps. If your keyboard's polling rate can't be changed here, it now just says so. Logitech mice: the "Back to onboard memory" button is back on the DPI & Hz page.
-GearDeck.cs=2057951fb31f632e2ab41d4fa517fd8f707bce0c621484c0e3e5dafa5694a967
+version=1.7.3
+notes=A fresh look: icons in the sidebar, new drop-down menus, rounded lists and dark scroll bars. New Buttons tab for controllers: see your controller's buttons, and on a DualSense Edge change what every button does (back buttons too), saved inside the controller for each profile. Stick calibration fixed for PlayStation controllers (3 laps per stick with a counter). No more pop-ups when changing a polling rate: click Confirm at the bottom right.
+GearDeck.cs=954eadbf3a9b3cbe67a6f91706f24e0e16849e41f72cb16d4f9f23612af0e1dd
 GearDeck.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=2057951fb31f632e2ab41d4fa517fd8f707bce0c621484c0e3e5dafa5694a967
+MouseSettings.cs=954eadbf3a9b3cbe67a6f91706f24e0e16849e41f72cb16d4f9f23612af0e1dd
 MouseSettings.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
