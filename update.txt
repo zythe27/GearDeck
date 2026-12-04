@@ -1,7 +1,7 @@
-version=1.5
-notes=GearDeck's files are now called GearDeck instead of MouseSettings. New Key test tab under Keyboard: check every key on any keyboard, see how many keys work together, and catch keys that double-type. GearDeck now warns you next to the clock when your controller's battery gets low. After each update, this message tells you what changed.
-GearDeck.cs=706a82c22c6f9cdc1cfb94605a32d3e4787471e0da1fc18dbe3e61b1d9e41005
+version=1.5.1
+notes=Updates arrive faster: GearDeck now checks every hour, and "Check for updates" finds a new version the moment it is published.
+GearDeck.cs=df9e3535aa28cd98816b924d8497f82d839780365328523bb6089035a4c3d953
 GearDeck.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=706a82c22c6f9cdc1cfb94605a32d3e4787471e0da1fc18dbe3e61b1d9e41005
+MouseSettings.cs=df9e3535aa28cd98816b924d8497f82d839780365328523bb6089035a4c3d953
 MouseSettings.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
