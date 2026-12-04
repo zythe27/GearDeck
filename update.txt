@@ -1,7 +1,7 @@
-version=1.7.6
-notes=Razer mice: change DPI and polling rate (up to 8000 Hz) on the Mouse > DPI & Hz tab, wired or wireless. With more than one mouse plugged in, GearDeck now uses the one you are moving: the sidebar and the DPI & Hz tab follow it.
-GearDeck.cs=0e8aaeb182cbf1f6809f8f5532fd7606b6971a4edb57dd50c69b52c4ed2629da
-GearDeck.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
+version=1.7.7
+notes=New: Find the best settings (Mouse > DPI & Hz). It tests the fastest polling rate your PC keeps up with, then sets 1600 DPI and Windows speed 10 without acceleration. Works with any mouse, with Undo. When an update is found, a bar at the top tells you, with a Restart button. GearDeck knows 120 Razer mice and their top DPI. GearDeck now runs as its own GearDeck.exe, so Task Manager and the startup apps list show GearDeck with its icon instead of Windows PowerShell, and it starts faster.
+GearDeck.cs=2498dc68f2911f8584f8b51f364e4b90744ec0d24f2e2529837583b95c17f408
+GearDeck.ps1=d69bb4c7594c86a55bd431c52c9f4a122c1e7c0d736657f768800214be4cbf18
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=0e8aaeb182cbf1f6809f8f5532fd7606b6971a4edb57dd50c69b52c4ed2629da
-MouseSettings.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
+MouseSettings.cs=2498dc68f2911f8584f8b51f364e4b90744ec0d24f2e2529837583b95c17f408
+MouseSettings.ps1=d69bb4c7594c86a55bd431c52c9f4a122c1e7c0d736657f768800214be4cbf18
