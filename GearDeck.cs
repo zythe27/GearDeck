@@ -1185,19 +1185,132 @@ namespace MouseSettingsApp
         [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_SetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
         [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
 
-        // Top DPI by product id (others: 20000, the mouse refuses what it can't do and the page says so).
-        static readonly Dictionary<string, int> MaxDpi = new Dictionary<string, int>
+        // Every Razer mouse by product id: top DPI and name. From OpenRazer's device list
+        // (github.com/openrazer/openrazer, daemon/openrazer_daemon/hardware/mouse.py), 120 models.
+        // A mouse that isn't listed still works, with a top of 30000 DPI (it refuses what it can't do).
+        class Model { public int Dpi; public string Name; public Model(int dpi, string name) { Dpi = dpi; Name = name; } }
+        static readonly Dictionary<string, Model> Models = new Dictionary<string, Model>
         {
-            { "00c0", 35000 }, { "00c1", 35000 },                    // Viper V3 Pro
-            { "00b6", 30000 }, { "00b7", 30000 },                    // DeathAdder V3 Pro
-            { "00c2", 30000 }, { "00c3", 30000 },                    // DeathAdder V3 Pro (2024) / HyperSpeed
-            { "00b8", 30000 }, { "00b9", 30000 },                    // Viper V3 HyperSpeed / DeathAdder V3
-            { "00aa", 30000 }, { "00ab", 30000 }, { "00cb", 30000 }, { "00cc", 30000 }, // Basilisk V3 Pro / 35K
-            { "00a5", 30000 }, { "00a6", 30000 },                    // Viper V2 Pro
-            { "00af", 30000 }, { "00b0", 30000 },                    // Cobra Pro
-            { "0099", 26000 }, { "00a3", 26000 }, { "00a4", 26000 }, // Basilisk V3 / Mini
-            { "007a", 20000 }, { "007b", 20000 }, { "0078", 20000 }, // Viper Ultimate / Viper
-            { "0083", 20000 }, { "0084", 20000 }, { "0085", 20000 }, { "0086", 20000 }, // Basilisk X / V2 / DeathAdder V2
+            { "008a", new Model(8500, "Viper Mini") },
+            { "0070", new Model(16000, "Lancehead Wireless") },
+            { "006f", new Model(16000, "Lancehead Wireless") },
+            { "0059", new Model(16000, "Lancehead") },
+            { "005a", new Model(16000, "Lancehead Wireless") },
+            { "0071", new Model(6400, "DeathAdder Essential White Edition") },
+            { "006a", new Model(7200, "Abyssus Elite D.Va Edition") },
+            { "006b", new Model(7200, "Abyssus Essential") },
+            { "0060", new Model(16000, "Lancehead Tournament Edition") },
+            { "0045", new Model(16000, "Mamba Chroma Wireless") },
+            { "0044", new Model(16000, "Mamba Chroma") },
+            { "0046", new Model(16000, "Mamba Tournament Edition") },
+            { "002f", new Model(6400, "Imperator") },
+            { "0032", new Model(8200, "Ouroboros") },
+            { "0039", new Model(6400, "Orochi 2013") },
+            { "0048", new Model(8200, "Orochi") },
+            { "0043", new Model(10000, "DeathAdder Chroma") },
+            { "004f", new Model(2000, "DeathAdder 2000") },
+            { "005f", new Model(2000, "DeathAdder 2000") },
+            { "0037", new Model(6400, "DeathAdder 2013") },
+            { "0050", new Model(16000, "Naga Hex V2") },
+            { "0015", new Model(5600, "Naga") },
+            { "002e", new Model(5600, "Naga 2012") },
+            { "0053", new Model(16000, "Naga Chroma") },
+            { "0067", new Model(16000, "Naga Trinity") },
+            { "0041", new Model(5600, "Naga Hex") },
+            { "0036", new Model(5600, "Naga Hex Red") },
+            { "0034", new Model(8200, "Taipan") },
+            { "005c", new Model(16000, "DeathAdder Elite") },
+            { "004c", new Model(16000, "Diamondback Chroma") },
+            { "0016", new Model(3500, "DeathAdder 3.5G") },
+            { "0029", new Model(3500, "DeathAdder 3.5G Black") },
+            { "0025", new Model(6400, "Mamba 2012 Wireless") },
+            { "0024", new Model(6400, "Mamba 2012") },
+            { "0073", new Model(16000, "Mamba Wireless") },
+            { "0072", new Model(16000, "Mamba Wireless") },
+            { "0040", new Model(8200, "Naga 2014") },
+            { "0013", new Model(4000, "Orochi 2011") },
+            { "005b", new Model(5000, "Abyssus V2") },
+            { "0020", new Model(1800, "Abyssus 1800") },
+            { "005e", new Model(2000, "Abyssus 2000") },
+            { "0054", new Model(3500, "DeathAdder 3500") },
+            { "007a", new Model(20000, "Viper Ultimate") },
+            { "007b", new Model(20000, "Viper Ultimate Wireless") },
+            { "0078", new Model(16000, "Viper") },
+            { "006e", new Model(6400, "DeathAdder Essential") },
+            { "0098", new Model(6400, "DeathAdder Essential 2021") },
+            { "006c", new Model(16000, "Mamba Elite") },
+            { "008d", new Model(20000, "Naga Left-Handed 2020") },
+            { "008f", new Model(20000, "Naga Pro") },
+            { "0090", new Model(20000, "Naga Pro Wireless") },
+            { "00a7", new Model(30000, "Naga V2 Pro") },
+            { "00a8", new Model(30000, "Naga V2 Pro Wireless") },
+            { "0038", new Model(1800, "DeathAdder 1800") },
+            { "0064", new Model(16000, "Basilisk") },
+            { "0065", new Model(6400, "Basilisk Essential") },
+            { "0086", new Model(20000, "Basilisk Ultimate") },
+            { "0088", new Model(20000, "Basilisk Ultimate Wireless") },
+            { "0085", new Model(20000, "Basilisk V2") },
+            { "0099", new Model(26000, "Basilisk V3") },
+            { "0084", new Model(20000, "DeathAdder V2") },
+            { "007c", new Model(20000, "DeathAdder V2 Pro") },
+            { "007d", new Model(20000, "DeathAdder V2 Pro Wireless") },
+            { "0062", new Model(7200, "Atheris") },
+            { "0083", new Model(16000, "Basilisk X HyperSpeed") },
+            { "0094", new Model(18000, "Orochi V2") },
+            { "0095", new Model(18000, "Orochi V2 Bluetooth") },
+            { "00e0", new Model(18000, "Orochi V2 (2026)") },
+            { "0096", new Model(18000, "Naga X") },
+            { "008c", new Model(8500, "DeathAdder V2 Mini") },
+            { "0091", new Model(20000, "Viper 8KHz") },
+            { "009e", new Model(30000, "Viper Mini Signature Edition") },
+            { "009f", new Model(30000, "Viper Mini Signature Edition Wireless") },
+            { "003e", new Model(8200, "Naga Epic Chroma") },
+            { "003f", new Model(8200, "Naga Epic Chroma Wireless") },
+            { "0077", new Model(16000, "Pro Click Wireless") },
+            { "0080", new Model(16000, "Pro Click") },
+            { "009c", new Model(14000, "DeathAdder V2 X HyperSpeed") },
+            { "001f", new Model(5600, "Naga Epic") },
+            { "00a5", new Model(30000, "Viper V2 Pro") },
+            { "00a6", new Model(30000, "Viper V2 Pro Wireless") },
+            { "00af", new Model(30000, "Cobra Pro") },
+            { "00b0", new Model(30000, "Cobra Pro Wireless") },
+            { "00da", new Model(26000, "Cobra HyperSpeed") },
+            { "00db", new Model(26000, "Cobra HyperSpeed Wireless") },
+            { "00b2", new Model(30000, "DeathAdder V3") },
+            { "00b6", new Model(35000, "DeathAdder V3 Pro") },
+            { "00b7", new Model(35000, "DeathAdder V3 Pro Wireless") },
+            { "00c2", new Model(35000, "DeathAdder V3 Pro") },
+            { "00c3", new Model(35000, "DeathAdder V3 Pro Wireless") },
+            { "00aa", new Model(30000, "Basilisk V3 Pro") },
+            { "00ab", new Model(30000, "Basilisk V3 Pro Wireless") },
+            { "00cc", new Model(35000, "Basilisk V3 Pro 35K") },
+            { "00cd", new Model(35000, "Basilisk V3 Pro 35K Wireless") },
+            { "00d6", new Model(35000, "Basilisk V3 Pro 35K Phantom Green") },
+            { "00d7", new Model(35000, "Basilisk V3 Pro 35K Phantom Green Wireless") },
+            { "00cb", new Model(35000, "Basilisk V3 35K") },
+            { "00b3", new Model(30000, "HyperPolling Wireless Dongle") },
+            { "009a", new Model(12000, "Pro Click Mini") },
+            { "00a1", new Model(8500, "DeathAdder V2 Lite") },
+            { "00a3", new Model(8500, "Cobra") },
+            { "00b4", new Model(30000, "Naga V2 HyperSpeed") },
+            { "00b8", new Model(30000, "Viper V3 HyperSpeed") },
+            { "00b9", new Model(18000, "Basilisk V3 X HyperSpeed") },
+            { "00d3", new Model(18000, "Basilisk Mobile") },
+            { "00d4", new Model(18000, "Basilisk Mobile Wireless") },
+            { "00be", new Model(45000, "DeathAdder V4 Pro") },
+            { "00bf", new Model(45000, "DeathAdder V4 Pro Wireless") },
+            { "00c0", new Model(35000, "Viper V3 Pro") },
+            { "00c1", new Model(35000, "Viper V3 Pro Wireless") },
+            { "00de", new Model(35000, "Viper V3 Pro SE") },
+            { "00df", new Model(35000, "Viper V3 Pro SE Wireless") },
+            { "00c4", new Model(26000, "DeathAdder V3 HyperSpeed") },
+            { "00c5", new Model(26000, "DeathAdder V3 HyperSpeed Wireless") },
+            { "00c7", new Model(30000, "Pro Click V2 Vertical Edition") },
+            { "00c8", new Model(30000, "Pro Click V2 Vertical Edition Wireless") },
+            { "00d0", new Model(30000, "Pro Click V2") },
+            { "00d1", new Model(30000, "Pro Click V2 Wireless") },
+            { "00e5", new Model(50000, "Viper V4 Pro") },
+            { "00e6", new Model(50000, "Viper V4 Pro Wireless") },
         };
         static readonly int[] FastRates = { 125, 250, 500, 1000, 2000, 4000, 8000 };
         static readonly int[] FastCodes = { 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01 };
@@ -1207,7 +1320,7 @@ namespace MouseSettingsApp
         bool fast;              // HyperPolling style command (up to 8000 Hz)
         string name, pid;
         List<int> rates = new List<int>();
-        int dpiMax = 20000;
+        int dpiMax = 30000;
 
         public List<int> Rates { get { return rates; } }
         public int DpiMin { get { return 100; } }
@@ -1256,8 +1369,8 @@ namespace MouseSettingsApp
 
         void Setup(string path)
         {
-            int top;
-            if (MaxDpi.TryGetValue(pid, out top)) dpiMax = top;
+            Model model;
+            if (Models.TryGetValue(pid, out model)) dpiMax = model.Dpi;
             var r = Ask(0x00, 0xC0, 1, null);
             if (r != null && r[1] == 0x02 && Array.IndexOf(FastCodes, (int)r[10]) >= 0) { fast = true; rates = FastRates.ToList(); }
             else rates = new List<int> { 125, 500, 1000 };
@@ -1270,6 +1383,9 @@ namespace MouseSettingsApp
                 }
             }
             catch { }
+            // Receivers and docks often call themselves "Receiver" / "Dongle": use the model name instead.
+            if (model != null && (string.IsNullOrEmpty(name) || Regex.IsMatch(name, "receiver|dongle|dock", RegexOptions.IgnoreCase)))
+                name = "Razer " + model.Name;
         }
 
         // One 90-byte command; returns the answer when the mouse says "done" (or busy), else null.
@@ -3642,19 +3758,24 @@ namespace MouseSettingsApp
             File.WriteAllLines(RulesFile, rules.Select(r => r.Exe + "\t" + r.ProfileName.Replace("\t", " ")).ToArray());
         }
 
+        // A GearDeck shortcut in the Startup folder, so Task Manager and Settings > Startup show GearDeck with its own
+        // name and icon (a Run entry showed up as "Windows PowerShell"). Older versions used the Run entry: it's removed.
+        public static string StartupLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "GearDeck.lnk"); } }
         public static bool StartWithWindows
         {
             get
             {
+                if (File.Exists(StartupLink)) return true;
                 using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
                     return k != null && (k.GetValue("GearDeck") != null || k.GetValue("MouseSettings") != null);
             }
             set
             {
+                if (value) Installer.MakeShortcut(StartupLink, "tray");
+                else if (File.Exists(StartupLink)) File.Delete(StartupLink);
                 using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
                 {
-                    if (value) k.SetValue("GearDeck", "\"" + PowerShellExe + "\" " + LauncherArgs(InstalledLauncher, "tray"));
-                    else k.DeleteValue("GearDeck", false);
+                    k.DeleteValue("GearDeck", false);
                     k.DeleteValue("MouseSettings", false);
                 }
             }
@@ -3698,14 +3819,15 @@ namespace MouseSettingsApp
             foreach (var old in OldLinks) try { File.Delete(old); } catch { }
         }
 
-        static void MakeShortcut(string lnk)
+        static void MakeShortcut(string lnk) { MakeShortcut(lnk, null); }
+        public static void MakeShortcut(string lnk, string extra)
         {
             var t = Type.GetTypeFromProgID("WScript.Shell");
             object shell = Activator.CreateInstance(t);
             object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
             var st = sc.GetType();
             st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { Store.PowerShellExe });
-            st.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { Store.LauncherArgs(Store.InstalledLauncher, null) });
+            st.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { Store.LauncherArgs(Store.InstalledLauncher, extra) });
             st.InvokeMember("WindowStyle", BindingFlags.SetProperty, null, sc, new object[] { 7 }); // minimized
             st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { Store.InstallDir });
             st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { "Change and save your mouse, keyboard and controller settings" });
@@ -3720,7 +3842,7 @@ namespace MouseSettingsApp
         // fix both where needed (does nothing when they are right).
         public static void TagShortcuts()
         {
-            foreach (var lnk in new[] { StartMenuLink, DesktopLink })
+            foreach (var lnk in new[] { StartMenuLink, DesktopLink, Store.StartupLink })
             {
                 try { SetShortcutIcon(lnk, ThemeIcon.PathOrDefault + ",0"); } catch { }
                 AppId.ForShortcut(lnk);
@@ -5823,6 +5945,270 @@ namespace MouseSettingsApp
                 Text = "Logitech: changing these switches the mouse from its onboard memory to software mode, and \"Back to onboard memory\" (top right) undoes it. " +
                        "Razer: saved in the mouse. GearDeck puts your choices back if the mouse resets. Close G HUB or Synapse while changing them.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 404), Size = new Size(650, 64)
+            });
+            BuildBestCard(p);
+        }
+
+        // ---------------- Find best settings: polling rate, DPI and Windows pointer speed for this mouse
+        Panel bestCard;
+        Label bestInfo;
+        Button bestBtn, bestUndoBtn;
+        bool bestRunning, bestMeasuring;
+        double bestStart;
+        readonly int[] bestBuckets = new int[40];      // readings per tenth of a second while measuring
+        System.Windows.Forms.Timer bestTimer;
+        IEnumerator<int> bestSteps;
+        IMouseCtl bestMouse;
+        // What to put back with Undo
+        int undoRate, undoDpi, undoSpeed, undoSavedRate, undoSavedDpi;
+        bool undoPrecision, undoOnboard;
+        string undoKey;
+
+        void BuildBestCard(Panel p)
+        {
+            bestCard = new Panel { Bounds = new Rectangle(0, 472, 642, 104), BackColor = Ui.Surface };
+            bestCard.Controls.Add(new Label { Text = "Find the best settings", Font = Ui.Bold, ForeColor = Ui.Text, BackColor = Ui.Surface, Location = new Point(14, 10), Size = new Size(420, 26) });
+            bestInfo = new Label
+            {
+                Text = "Tests the fastest polling rate your PC keeps up with, then sets 1600 DPI and Windows speed 10 without acceleration. Works with any mouse.",
+                Font = Ui.Small, ForeColor = Ui.Muted, BackColor = Ui.Surface, Location = new Point(14, 38), Size = new Size(424, 66), UseMnemonic = false
+            };
+            bestBtn = Ui.MakeButton("Find best settings", new Rectangle(452, 14, 176, 40), true);
+            bestBtn.Click += delegate { if (bestRunning) StopBest("Stopped. Your mouse is back how it was."); else StartBest(); };
+            bestUndoBtn = Ui.MakeButton("Undo", new Rectangle(452, 60, 176, 36), false);
+            bestUndoBtn.Visible = false;
+            bestUndoBtn.Click += delegate { UndoBest(); };
+            bestCard.Controls.AddRange(new Control[] { bestInfo, bestBtn, bestUndoBtn });
+            p.Controls.Add(bestCard);
+        }
+
+        void StartBest()
+        {
+            if (rateBusy || logiSearching) { SetStatus("Wait a moment: GearDeck is talking to your mouse."); return; }
+            bestMouse = logi;
+            undoSpeed = speed.Value; undoPrecision = chkPrecision.Checked;
+            undoRate = 0; undoDpi = 0; undoOnboard = false;
+            undoKey = Store.MouseKey; undoSavedRate = Store.PollRate; undoSavedDpi = Store.MouseDpi;
+            bestRunning = true;
+            rateBusy = true;                      // keeps the rate buttons and the "put it back" check out of the way
+            bestBtn.Text = "Stop";
+            bestUndoBtn.Visible = false;
+            UpdateRateButtons(0); UpdateDpiButtons(0);
+            if (bestTimer == null)
+            {
+                bestTimer = new System.Windows.Forms.Timer();
+                bestTimer.Tick += delegate { bestTimer.Stop(); BestNext(); };
+            }
+            bestSteps = BestSteps();
+            BestNext();
+        }
+
+        void BestNext()
+        {
+            if (!bestRunning) return;
+            bool more;
+            try { more = bestSteps.MoveNext(); }
+            catch (Exception ex) { StopBest("Something went wrong: " + ex.Message); return; }
+            if (!more) return;
+            bestTimer.Interval = Math.Max(1, bestSteps.Current);
+            bestTimer.Start();
+        }
+
+        // A measured rate shown as the nearest usual one (990 -> 1000).
+        static int RoundHz(int hz)
+        {
+            int best = hz;
+            foreach (int r in new[] { 125, 250, 500, 1000, 2000, 4000, 8000 }) if (Math.Abs(hz - r) <= r / 8) best = r;
+            return best;
+        }
+
+        // Readings per second while you moved: the busiest tenths of a second (moving slowly sends fewer).
+        int BestMeasuredHz()
+        {
+            var busy = bestBuckets.Where(c => c > 0).OrderBy(c => c).ToList();
+            if (busy.Count < 8) return 0;           // the mouse hardly moved
+            return busy[Math.Min(busy.Count - 1, (int)(busy.Count * 0.9))] * 10;
+        }
+
+        // The steps, one after another; each number is how long to wait (ms) before the next step.
+        IEnumerator<int> BestSteps()
+        {
+            var m = bestMouse;
+            int chosenRate = 0, chosenDpi = 0, topRate = 0, missedAt = 0, missedGot = 0, otherHz = 0;
+            string problem = null;
+            if (m == null)
+            {
+                // A brand GearDeck can't change: measure what it runs at, so the advice fits.
+                bestInfo.ForeColor = Ui.Accent;
+                bestInfo.Text = "Measuring your mouse: move it in fast circles and keep going...";
+                for (int attempt = 0; attempt < 3 && otherHz == 0; attempt++)
+                {
+                    Array.Clear(bestBuckets, 0, bestBuckets.Length);
+                    bestStart = clock.Elapsed.TotalMilliseconds;
+                    bestMeasuring = true;
+                    yield return 2500;
+                    bestMeasuring = false;
+                    otherHz = BestMeasuredHz();
+                    if (otherHz == 0) bestInfo.Text = "Keep moving your mouse in fast circles...";
+                }
+            }
+            if (m != null)
+            {
+                lock (logiLock)
+                {
+                    try { undoOnboard = m.HasOnboardMemory && m.InOnboardMode; } catch { }
+                    try { undoRate = m.GetRate(); } catch { }
+                    try { if (m.HasDpi) undoDpi = m.GetDpi(); } catch { }
+                }
+                // Fastest first; 1000 Hz and below every PC handles, so those aren't tested.
+                var tries = m.Rates.Where(r => r >= 1000).OrderByDescending(r => r).ToList();
+                if (tries.Count == 0 && m.Rates.Count > 0) tries.Add(m.Rates.Max());
+                if (tries.Count > 0) topRate = tries[0];
+                for (int i = 0; i < tries.Count && chosenRate == 0; i++)
+                {
+                    int hz = tries[i];
+                    bool last = i == tries.Count - 1 || hz <= 1000;
+                    string err = null;
+                    lock (logiLock) { try { m.SetRate(hz); } catch (Exception ex) { err = ex.Message; } }
+                    if (err != null) { problem = err; continue; }      // the mouse refused this one: try the next
+                    if (last) { chosenRate = hz; break; }
+                    bestInfo.ForeColor = Ui.Accent;
+                    bestInfo.Text = "Testing " + hz + " Hz: move your mouse in fast circles and keep going...";
+                    yield return 700;                                   // let the mouse settle on the new rate
+                    int got = 0;
+                    for (int attempt = 0; attempt < 3 && got == 0; attempt++)
+                    {
+                        Array.Clear(bestBuckets, 0, bestBuckets.Length);
+                        bestStart = clock.Elapsed.TotalMilliseconds;
+                        bestMeasuring = true;
+                        yield return 2500;
+                        bestMeasuring = false;
+                        got = BestMeasuredHz();
+                        if (got == 0) bestInfo.Text = "Testing " + hz + " Hz: keep moving your mouse in fast circles...";
+                    }
+                    if (got == 0)
+                    {
+                        StopBest("Your mouse wasn't moving, so nothing could be measured. Click the button again and move the mouse in fast circles until it finishes.");
+                        yield break;
+                    }
+                    if (got >= hz * 3 / 4) chosenRate = hz;            // the PC got (nearly) every reading
+                    else if (missedAt == 0) { missedAt = hz; missedGot = got; }
+                }
+                if (m.HasDpi)
+                {
+                    chosenDpi = m.SnapDpi(m.DpiMax >= 1600 ? 1600 : 800);
+                    string err = null;
+                    lock (logiLock) { try { m.SetDpi(chosenDpi); } catch (Exception ex) { err = ex.Message; } }
+                    if (err != null) { problem = err; chosenDpi = 0; }
+                }
+            }
+
+            // Windows: middle speed (one mouse count = one pixel), no acceleration.
+            speed.Value = 10;
+            chkPrecision.Checked = false;
+
+            bestRunning = false;
+            bestMeasuring = false;
+            rateBusy = false;
+            bestBtn.Text = "Find best settings";
+            try { if (chosenRate > 0) Store.PollRate = chosenRate; if (chosenDpi > 0) Store.MouseDpi = chosenDpi; } catch { }
+            int nowRate = 0, nowDpi = 0;
+            if (m != null) lock (logiLock) { try { nowRate = m.GetRate(); } catch { } try { if (m.HasDpi) nowDpi = m.GetDpi(); } catch { } }
+            UpdateRateButtons(nowRate);
+            UpdateDpiButtons(nowDpi);
+            if (m != null) UpdateOnboardButton(false);
+            if (nowDpi > 0) { measuredDpi = nowDpi; dpiValue.Text = nowDpi + " DPI (set here)"; UpdateDpiInfo(); }
+
+            var sb = new StringBuilder();
+            if (m == null)
+            {
+                string who = activeMouseName ?? "this mouse";
+                sb.Append("Windows pointer set to speed 10 with acceleration off. ");
+                if (otherHz > 0) sb.Append("Your mouse sends about " + RoundHz(otherHz) + " readings a second. ");
+                sb.Append("GearDeck can't change DPI or polling rate on " + who + " (only Logitech and Razer), so set them in its own app: ");
+                sb.Append(otherHz > 0 && otherHz < 900 ? "raise the polling rate to 1000 Hz or more, " : "polling rate 1000 Hz or more, ");
+                sb.Append("and 1600 DPI (or 800 if it can't do 1600).");
+            }
+            else
+            {
+                sb.Append("Done: ");
+                if (chosenRate > 0)
+                {
+                    sb.Append(chosenRate + " Hz");
+                    if (missedAt > 0) sb.Append(" (at " + missedAt + " Hz your PC only got about " + missedGot + " readings a second)");
+                    else if (chosenRate == topRate && topRate > 1000) sb.Append(" (the fastest your mouse can do, and your PC keeps up)");
+                }
+                else sb.Append("polling rate unchanged");
+                sb.Append(", " + (chosenDpi > 0 ? chosenDpi + " DPI" : "DPI unchanged") + ", Windows speed 10 with acceleration off.");
+                if (problem != null && (chosenRate == 0 || chosenDpi == 0)) sb.Append(" The mouse said: " + problem);
+                sb.Append(" Aim may feel different in games: set the game's sensitivity to taste.");
+            }
+            bestInfo.ForeColor = Ui.Text;
+            bestInfo.Text = sb.ToString();
+            bestUndoBtn.Visible = true;
+            SetStatus(m == null ? "Windows pointer settings changed." : "Best settings found and saved. \"Undo\" puts back what you had.");
+        }
+
+        // Stopped (or failed) during the test: put the mouse back how it was.
+        void StopBest(string message)
+        {
+            bool wasRunning = bestRunning;
+            bestRunning = false;
+            bestMeasuring = false;
+            if (bestTimer != null) bestTimer.Stop();
+            bestBtn.Text = "Find best settings";
+            bestInfo.ForeColor = Ui.Text;
+            bestInfo.Text = message;
+            if (!wasRunning) { rateBusy = false; return; }
+            RestoreMouse(false);
+        }
+
+        void UndoBest()
+        {
+            if (rateBusy) return;
+            speed.Value = undoSpeed;
+            chkPrecision.Checked = undoPrecision;
+            bestUndoBtn.Visible = false;
+            rateBusy = true;
+            RestoreMouse(true);
+        }
+
+        // Puts back the rate and DPI from before the test (or the onboard memory, if the Logitech mouse was using it).
+        void RestoreMouse(bool undo)
+        {
+            var m = bestMouse;
+            if (m == null) { rateBusy = false; if (undo) { bestInfo.Text = "Undone: your Windows pointer settings are back."; SetStatus(bestInfo.Text); } return; }
+            int rate = undoRate, dpi = undoDpi, nowRate = 0, nowDpi = 0;
+            bool onboard = undoOnboard;
+            RunInBackground(() =>
+            {
+                lock (logiLock)
+                {
+                    try
+                    {
+                        if (onboard) m.UseOnboardMemory();
+                        else
+                        {
+                            if (rate > 0) m.SetRate(rate);
+                            if (dpi > 0 && m.HasDpi) m.SetDpi(dpi);
+                        }
+                    }
+                    catch { }
+                    Thread.Sleep(150);
+                    try { nowRate = m.GetRate(); } catch { }
+                    try { if (m.HasDpi) nowDpi = m.GetDpi(); } catch { }
+                }
+            }, () =>
+            {
+                rateBusy = false;
+                if (Store.MouseKey == undoKey) try { Store.PollRate = undoSavedRate; Store.MouseDpi = undoSavedDpi; } catch { }
+                if (m == logi)
+                {
+                    UpdateRateButtons(nowRate);
+                    UpdateDpiButtons(nowDpi);
+                    UpdateOnboardButton(onboard);
+                }
+                if (undo) { bestInfo.Text = "Undone: your mouse and Windows pointer settings are back how they were."; SetStatus(bestInfo.Text); }
             });
         }
 
@@ -8363,7 +8749,13 @@ namespace MouseSettingsApp
             int dx = Marshal.ReadInt32(rawBuffer, off + 12);
             int dy = Marshal.ReadInt32(rawBuffer, off + 16);
             if (dx == 0 && dy == 0) return;
-            NoteMouse(Marshal.ReadIntPtr(rawBuffer, 8));
+            var rawDev = Marshal.ReadIntPtr(rawBuffer, 8);
+            NoteMouse(rawDev);
+            if (bestMeasuring && rawDev == activeHandle)
+            {
+                int b = (int)((clock.Elapsed.TotalMilliseconds - bestStart) / 100);
+                if (b >= 0 && b < bestBuckets.Length) bestBuckets[b]++;
+            }
 
             if (measuring) { sumX += dx; sumY += dy; }
 
@@ -8879,7 +9271,13 @@ namespace MouseSettingsApp
                     appUpdateBtn.BackColor = Ui.Accent; appUpdateBtn.ForeColor = Color.White; appUpdateBtn.FlatAppearance.BorderColor = Ui.Accent;
                     versionLabel.Text = "Version " + Updater.Version + " → " + r.NewVersion + " ready";
                     SetStatus("GearDeck " + r.NewVersion + " is downloaded" + (string.IsNullOrEmpty(r.Notes) ? "" : " (" + r.Notes + ")") + ". Click \"Restart to update\" on the App page.");
-                    try { tray.ShowBalloonTip(4000, "GearDeck update ready", "Version " + r.NewVersion + " is downloaded. Open GearDeck → App → Restart to update.", ToolTipIcon.Info); } catch { }
+                    // Tell the user: a bar on every page, and a Windows notice once per new version (click it to open GearDeck).
+                    ShowUpdateBar(r.NewVersion, r.Notes);
+                    if (r.NewVersion != updateTold)
+                    {
+                        updateTold = r.NewVersion;
+                        try { tray.ShowBalloonTip(6000, "GearDeck " + r.NewVersion + " is ready", "Click here, then \"Restart to update\".", ToolTipIcon.Info); } catch { }
+                    }
                 }
                 else if (r.Error != null) { if (manual) SetStatus(r.Error); }
                 else if (manual) SetStatus("You have the newest version (" + Updater.Version + ").");
@@ -9116,6 +9514,7 @@ namespace MouseSettingsApp
         void BuildTray()
         {
             tray = new NotifyIcon { Icon = Icon ?? SystemIcons.Application, Text = "GearDeck", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
+            tray.BalloonTipClicked += delegate { ShowFromTray(); };
             tray.ContextMenuStrip.Font = Ui.Base;
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
         }
@@ -9395,6 +9794,36 @@ namespace MouseSettingsApp
                 else c.Location = new Point(r.X + dx, r.Y + dh / 2);
             }
             ResumeLayout();
+        }
+
+        // A bar at the top of the window (no pop-up) when an update has been downloaded.
+        Panel updateBar;
+        Label updateBarText;
+        string updateTold;
+
+        void ShowUpdateBar(string version, string notes)
+        {
+            string text = "GearDeck " + version + " is ready to install";
+            if (updateBar != null)
+            {
+                bool newer = updateBarText.Text != text;
+                updateBarText.Text = text;
+                if (newer) updateBar.Visible = true;   // "Later" hides it until the next version
+                if (updateBar.Visible) updateBar.BringToFront();
+                return;
+            }
+            var bar = new Panel { Bounds = new Rectangle(238, 64, 662, 66), BackColor = Ui.Surface, BorderStyle = BorderStyle.FixedSingle };
+            updateBarText = new Label { Text = text, Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(14, 8), Size = new Size(370, 26), UseMnemonic = false, AutoEllipsis = true };
+            var sub = new Label { Text = "It's downloaded. Restart GearDeck to start using it.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 34), Size = new Size(370, 24), UseMnemonic = false };
+            var go = Ui.MakeButton("Restart to update", new Rectangle(392, 13, 170, 38), true);
+            go.Click += delegate { RestartAfterExit = true; QuitApp(); };
+            var later = Ui.MakeButton("Later", new Rectangle(570, 13, 78, 38), false);
+            later.Click += delegate { bar.Visible = false; };
+            bar.Controls.AddRange(new Control[] { updateBarText, sub, go, later });
+            Controls.Add(bar);
+            bar.BringToFront();
+            updateBar = bar;
+            ApplyLayout();
         }
 
         // A box at the top of the window (no pop-up) with what changed in this version.
@@ -10119,9 +10548,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.7.6";
+        public const string Version = "1.7.7";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Razer mice: change DPI and polling rate (up to 8000 Hz) on the Mouse > DPI & Hz tab, wired or wireless.\n\nWith more than one mouse plugged in, GearDeck now uses the one you are moving: the sidebar and the DPI & Hz tab follow it.";
+        public const string WhatsNew = "New: Find the best settings (Mouse > DPI & Hz). It tests the fastest polling rate your PC keeps up with, then sets 1600 DPI and Windows speed 10 without acceleration. Works with any mouse, with Undo.\n\nWhen an update is found, a bar at the top tells you, with a Restart button. GearDeck knows 120 Razer mice and their top DPI.\n\nGearDeck now runs as its own GearDeck.exe, so Task Manager and the startup apps list show GearDeck with its icon instead of Windows PowerShell, and it starts faster.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -10415,6 +10844,7 @@ namespace MouseSettingsApp
                 Application.EnableVisualStyles();
                 try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
                 ThemeIcon.Ensure();
+                try { if (Installer.IsInstalled && Store.StartWithWindows && !File.Exists(Store.StartupLink)) Store.StartWithWindows = true; } catch { }
                 try { if (Installer.IsInstalled) Installer.TagShortcuts(); } catch { }
                 bool hidden = hiddenStart;
                 try
