@@ -6299,6 +6299,10 @@ namespace MouseSettingsApp
         public decimal Minimum { get { return min; } set { min = value; if (max < min) max = min; Value = val; } }
         public decimal Maximum { get { return max; } set { max = value; if (min > max) min = max; Value = val; } }
         public decimal Increment { get { return step; } set { step = value; } }
+        int decimals;
+        string suffix = "";
+        public int Decimals { get { return decimals; } set { decimals = value; ShowValue(); } }
+        public string Suffix { get { return suffix; } set { suffix = value ?? ""; ShowValue(); } }
         public decimal Value
         {
             get { return val; }
@@ -6315,11 +6319,13 @@ namespace MouseSettingsApp
         void Commit()
         {
             decimal v;
-            if (decimal.TryParse(box.Text.Trim(), out v)) Value = Math.Round(v);
+            string s = box.Text;
+            if (suffix.Trim().Length > 0) s = s.Replace(suffix.Trim(), "");
+            if (decimal.TryParse(s.Trim(), out v)) Value = Math.Round(v, decimals);
             else ShowValue();
         }
 
-        void ShowValue() { if (box != null) box.Text = val.ToString("0"); }
+        void ShowValue() { if (box != null) box.Text = val.ToString(decimals > 0 ? "0." + new string('0', decimals) : "0") + suffix; }
 
         protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
 
@@ -6718,6 +6724,7 @@ namespace MouseSettingsApp
     {
         public GsDeadzones Data;
         public int Highlight = -1;
+        public bool Single;   // only the highlighted line
         public static readonly Color[] LineColors = { Color.FromArgb(244, 63, 94), Color.FromArgb(56, 189, 248), Color.FromArgb(250, 204, 21), Color.FromArgb(52, 211, 153) };
         public DzGraph() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); }
         protected override void OnPaint(PaintEventArgs e)
@@ -6754,10 +6761,712 @@ namespace MouseSettingsApp
                     pts[s] = new PointF(plot.X + (float)inp * plot.Width, plot.Bottom - (float)outp * plot.Height);
                 }
                 bool hi = Highlight < 0 || Highlight == i;
+                if (Single && !hi) continue;
+                if (Single)
+                {
+                    using (var glow = new Pen(Color.FromArgb(55, LineColors[i]), 8f)) { glow.LineJoin = System.Drawing.Drawing2D.LineJoin.Round; g.DrawLines(glow, pts); }
+                    using (var pen = new Pen(LineColors[i], 3f)) { pen.LineJoin = System.Drawing.Drawing2D.LineJoin.Round; g.DrawLines(pen, pts); }
+                    double st = Data.Start[i] < 0 ? 0 : Data.Start[i] / 1000.0;
+                    var dot = new PointF(plot.X + (float)st * plot.Width, plot.Bottom - (float)Data.Output(i, Math.Min(1, st + 0.0005)) * plot.Height);
+                    using (var b = new SolidBrush(Color.White)) g.FillEllipse(b, dot.X - 5, dot.Y - 5, 10, 10);
+                    using (var pen = new Pen(LineColors[i], 2.4f)) g.DrawEllipse(pen, dot.X - 5, dot.Y - 5, 10, 10);
+                    continue;
+                }
                 using (var pen = new Pen(Color.FromArgb(hi ? 255 : 70, LineColors[i]), hi ? 2.4f : 1.4f)) g.DrawLines(pen, pts);
             }
             if (Data == null)
                 Ui.DrawText(g, "Read your controller to see its curves", Ui.Zf(Ui.Small), Rectangle.Round(plot), Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    // Displays: what each one runs at, and changing resolution, refresh rate, orientation, main display and HDR
+    // with Windows' own display APIs (ChangeDisplaySettingsEx and DisplayConfig).
+    static class Displays
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        internal struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+            public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+            public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+            public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DISPLAY_DEVICE
+        {
+            public int cb;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+            public int StateFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string dev, int mode, ref DEVMODE dm);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string dev, int i, ref DISPLAY_DEVICE dd, int flags);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string dev, ref DEVMODE dm, IntPtr hwnd, int flags, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "ChangeDisplaySettingsExW")] static extern int ApplyPending(string dev, IntPtr dm, IntPtr hwnd, int flags, IntPtr lParam);
+
+        // DisplayConfig: monitor names and HDR
+        [StructLayout(LayoutKind.Sequential)] internal struct LUID { public uint Low; public int High; }
+        [StructLayout(LayoutKind.Sequential)] struct PATH_SOURCE { public LUID adapterId; public uint id, modeInfoIdx, statusFlags; }
+        [StructLayout(LayoutKind.Sequential)] struct PATH_TARGET { public LUID adapterId; public uint id, modeInfoIdx; public int outputTechnology, rotation, scaling; public uint refreshNum, refreshDen; public int scanLineOrdering, targetAvailable; public uint statusFlags; }
+        [StructLayout(LayoutKind.Sequential)] struct PATH_INFO { public PATH_SOURCE source; public PATH_TARGET target; public uint flags; }
+        [StructLayout(LayoutKind.Sequential, Size = 64)] struct MODE_INFO { public int infoType; }
+        [StructLayout(LayoutKind.Sequential)] struct HEADER { public int type, size; public LUID adapterId; public uint id; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SOURCE_NAME { public HEADER header; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct TARGET_NAME
+        {
+            public HEADER header; public uint flags; public int outputTechnology; public ushort edidManufactureId, edidProductCodeId; public uint connectorInstance;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string friendly;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string path;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct COLOR_INFO { public HEADER header; public uint value; public int encoding; public uint bits; }
+        [StructLayout(LayoutKind.Sequential)] struct COLOR_SET { public HEADER header; public uint value; }
+        [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+        [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint numPaths, [Out] PATH_INFO[] paths, ref uint numModes, [Out] MODE_INFO[] modes, IntPtr topo);
+        [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")] static extern int GetSourceName(ref SOURCE_NAME r);
+        [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")] static extern int GetTargetName(ref TARGET_NAME r);
+        [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")] static extern int GetColorInfo(ref COLOR_INFO r);
+        [DllImport("user32.dll", EntryPoint = "DisplayConfigSetDeviceInfo")] static extern int SetColorState(ref COLOR_SET r);
+
+        const int DM_POSITION = 0x20, DM_ORIENTATION = 0x80, DM_PELSWIDTH = 0x80000, DM_PELSHEIGHT = 0x100000, DM_FREQ = 0x400000;
+        const int CDS_UPDATEREGISTRY = 0x01, CDS_TEST = 0x02, CDS_SET_PRIMARY = 0x10, CDS_NORESET = 0x10000000;
+
+        public class Info
+        {
+            public Screen Screen;
+            public string Device;
+            public int Number, Width, Height, Hz, MaxHz, Bits, Orientation, PosX, PosY;
+            public string Monitor;
+            public bool HdrSupported, HdrOn;
+            public List<int[]> Modes = new List<int[]>();     // width, height, Hz, in the screen's normal (landscape) way round
+            internal LUID Adapter; internal uint TargetId; internal bool HasTarget;
+            public int NativeW { get { return Orientation % 2 == 1 ? Height : Width; } }
+            public int NativeH { get { return Orientation % 2 == 1 ? Width : Height; } }
+            public List<int> Rates { get { return Modes.Where(m => m[0] == NativeW && m[1] == NativeH).Select(m => m[2]).Distinct().OrderBy(h => h).ToList(); } }
+            public List<Size> Resolutions { get { return Modes.Select(m => new Size(m[0], m[1])).Distinct().OrderByDescending(s => s.Width * s.Height).ThenByDescending(s => s.Width).ToList(); } }
+            public string Short { get { return Width + " × " + Height + (Hz > 0 ? "  ·  " + Hz + " Hz" : ""); } }
+        }
+
+        static DEVMODE NewMode() { return new DEVMODE { dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)) }; }
+
+        public static List<Info> All()
+        {
+            var targets = ReadTargets();
+            var list = new List<Info>();
+            foreach (var s in Screen.AllScreens)
+            {
+                var info = new Info { Screen = s, Device = s.DeviceName, Width = s.Bounds.Width, Height = s.Bounds.Height, Bits = s.BitsPerPixel };
+                var m = Regex.Match(s.DeviceName, @"(\d+)\s*$");
+                info.Number = m.Success ? int.Parse(m.Groups[1].Value) : list.Count + 1;
+                try
+                {
+                    var dm = NewMode();
+                    if (EnumDisplaySettings(s.DeviceName, -1, ref dm))   // -1 = the current mode
+                    {
+                        info.Width = dm.dmPelsWidth; info.Height = dm.dmPelsHeight; info.Hz = dm.dmDisplayFrequency;
+                        info.Orientation = dm.dmDisplayOrientation; info.PosX = dm.dmPositionX; info.PosY = dm.dmPositionY;
+                        if (dm.dmBitsPerPel > 0) info.Bits = dm.dmBitsPerPel;
+                    }
+                    info.MaxHz = info.Hz;
+                    for (int i = 0; i < 3000; i++)
+                    {
+                        var mode = NewMode();
+                        if (!EnumDisplaySettings(s.DeviceName, i, ref mode)) break;
+                        if (mode.dmDisplayFrequency <= 1 || mode.dmBitsPerPel < 24) continue;
+                        int w = mode.dmPelsWidth, h = mode.dmPelsHeight;
+                        if (mode.dmDisplayOrientation % 2 == 1) { int t = w; w = h; h = t; }
+                        if (!info.Modes.Any(x => x[0] == w && x[1] == h && x[2] == mode.dmDisplayFrequency)) info.Modes.Add(new[] { w, h, mode.dmDisplayFrequency });
+                    }
+                    if (info.Hz > 1 && !info.Modes.Any(x => x[0] == info.NativeW && x[1] == info.NativeH && x[2] == info.Hz)) info.Modes.Add(new[] { info.NativeW, info.NativeH, info.Hz });
+                    foreach (int r in info.Rates) if (r > info.MaxHz) info.MaxHz = r;
+                    var dd = new DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE)) };
+                    if (EnumDisplayDevices(s.DeviceName, 0, ref dd, 0) && !string.IsNullOrWhiteSpace(dd.DeviceString)) info.Monitor = dd.DeviceString.Trim();
+                }
+                catch { }
+                object[] t2;
+                if (targets.TryGetValue(s.DeviceName, out t2))
+                {
+                    info.Adapter = (LUID)t2[0]; info.TargetId = (uint)t2[1]; info.HasTarget = true;
+                    if (!string.IsNullOrWhiteSpace((string)t2[2])) info.Monitor = ((string)t2[2]).Trim();
+                    info.HdrSupported = (bool)t2[3]; info.HdrOn = (bool)t2[4];
+                }
+                list.Add(info);
+            }
+            return list.OrderBy(i => i.Number).ToList();
+        }
+
+        // GDI name -> { adapter, target id, monitor name, HDR supported, HDR on }
+        static Dictionary<string, object[]> ReadTargets()
+        {
+            var map = new Dictionary<string, object[]>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                uint np, nm;
+                if (GetDisplayConfigBufferSizes(2, out np, out nm) != 0) return map;   // 2 = active paths only
+                var paths = new PATH_INFO[np];
+                var modes = new MODE_INFO[nm];
+                if (QueryDisplayConfig(2, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return map;
+                for (int i = 0; i < np; i++)
+                {
+                    var p = paths[i];
+                    var sn = new SOURCE_NAME();
+                    sn.header.type = 1; sn.header.size = Marshal.SizeOf(typeof(SOURCE_NAME)); sn.header.adapterId = p.source.adapterId; sn.header.id = p.source.id;
+                    if (GetSourceName(ref sn) != 0 || string.IsNullOrEmpty(sn.name) || map.ContainsKey(sn.name)) continue;
+                    var tn = new TARGET_NAME();
+                    tn.header.type = 2; tn.header.size = Marshal.SizeOf(typeof(TARGET_NAME)); tn.header.adapterId = p.target.adapterId; tn.header.id = p.target.id;
+                    string friendly = GetTargetName(ref tn) == 0 ? tn.friendly : null;
+                    var ci = new COLOR_INFO();
+                    ci.header.type = 9; ci.header.size = Marshal.SizeOf(typeof(COLOR_INFO)); ci.header.adapterId = p.target.adapterId; ci.header.id = p.target.id;
+                    bool sup = false, on = false;
+                    if (GetColorInfo(ref ci) == 0) { sup = (ci.value & 1) != 0 && (ci.value & 8) == 0; on = (ci.value & 2) != 0; }
+                    map[sn.name] = new object[] { p.target.adapterId, p.target.id, friendly, sup, on };
+                }
+            }
+            catch { }
+            return map;
+        }
+
+        public static bool SetHdr(Info info, bool on)
+        {
+            if (!info.HasTarget) return false;
+            var cs = new COLOR_SET();
+            cs.header.type = 10; cs.header.size = Marshal.SizeOf(typeof(COLOR_SET)); cs.header.adapterId = info.Adapter; cs.header.id = info.TargetId;
+            cs.value = on ? 1u : 0u;
+            return SetColorState(ref cs) == 0;
+        }
+
+        // ---- everything Windows needs to put the displays back the way they were
+        public class Snapshot { internal List<KeyValuePair<string, DEVMODE>> Items = new List<KeyValuePair<string, DEVMODE>>(); }
+
+        public static Snapshot Save()
+        {
+            var s = new Snapshot();
+            foreach (var scr in Screen.AllScreens)
+            {
+                var dm = NewMode();
+                if (EnumDisplaySettings(scr.DeviceName, -1, ref dm)) s.Items.Add(new KeyValuePair<string, DEVMODE>(scr.DeviceName, dm));
+            }
+            return s;
+        }
+
+        public static int Restore(Snapshot s)
+        {
+            int res = 0;
+            foreach (var kv in s.Items.OrderByDescending(k => k.Value.dmPositionX == 0 && k.Value.dmPositionY == 0))
+            {
+                var dm = kv.Value;
+                dm.dmFields = DM_POSITION | DM_ORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_FREQ;
+                bool primary = dm.dmPositionX == 0 && dm.dmPositionY == 0;
+                int r = ChangeDisplaySettingsEx(kv.Key, ref dm, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET | (primary ? CDS_SET_PRIMARY : 0), IntPtr.Zero);
+                if (r != 0) res = r;
+            }
+            ApplyPending(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+            return res;
+        }
+
+        static int Apply(string dev, DEVMODE dm)
+        {
+            int r = ChangeDisplaySettingsEx(dev, ref dm, IntPtr.Zero, CDS_TEST, IntPtr.Zero);
+            if (r != 0) return r;
+            return ChangeDisplaySettingsEx(dev, ref dm, IntPtr.Zero, CDS_UPDATEREGISTRY, IntPtr.Zero);
+        }
+
+        // Resolution (given the normal, landscape way round) and refresh rate. 0 = done.
+        public static int SetMode(string dev, int nativeW, int nativeH, int hz)
+        {
+            var dm = NewMode();
+            if (!EnumDisplaySettings(dev, -1, ref dm)) return -1;
+            bool portrait = dm.dmDisplayOrientation % 2 == 1;
+            dm.dmPelsWidth = portrait ? nativeH : nativeW;
+            dm.dmPelsHeight = portrait ? nativeW : nativeH;
+            dm.dmDisplayFrequency = hz;
+            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_FREQ;
+            return Apply(dev, dm);
+        }
+
+        // 0 landscape, 1 portrait, 2 landscape flipped, 3 portrait flipped
+        public static int SetOrientation(string dev, int o)
+        {
+            var dm = NewMode();
+            if (!EnumDisplaySettings(dev, -1, ref dm)) return -1;
+            if (dm.dmDisplayOrientation % 2 != o % 2) { int t = dm.dmPelsWidth; dm.dmPelsWidth = dm.dmPelsHeight; dm.dmPelsHeight = t; }
+            dm.dmDisplayOrientation = o;
+            dm.dmFields = DM_ORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+            return Apply(dev, dm);
+        }
+
+        // Makes a display the main one: it moves to 0,0 and the others move with it.
+        public static int SetPrimary(string dev)
+        {
+            var target = NewMode();
+            if (!EnumDisplaySettings(dev, -1, ref target)) return -1;
+            int dx = target.dmPositionX, dy = target.dmPositionY, res = 0;
+            var order = Screen.AllScreens.Select(s => s.DeviceName).OrderByDescending(n => n == dev).ToList();
+            foreach (var name in order)
+            {
+                var dm = NewMode();
+                if (!EnumDisplaySettings(name, -1, ref dm)) continue;
+                dm.dmPositionX -= dx; dm.dmPositionY -= dy;
+                dm.dmFields = DM_POSITION;
+                int r = ChangeDisplaySettingsEx(name, ref dm, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET | (name == dev ? CDS_SET_PRIMARY : 0), IntPtr.Zero);
+                if (r != 0) res = r;
+            }
+            int a = ApplyPending(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+            return res != 0 ? res : a;
+        }
+    }
+
+    // The monitor's own picture settings (brightness, contrast, ...) over DDC/CI, the way the monitor's buttons change them.
+    static class Ddc
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct PHYSICAL_MONITOR { public IntPtr h; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string desc; }
+        [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+        [DllImport("dxva2.dll")] static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hmon, out uint n);
+        [DllImport("dxva2.dll")] static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hmon, uint n, [Out] PHYSICAL_MONITOR[] arr);
+        [DllImport("dxva2.dll")] static extern bool DestroyPhysicalMonitors(uint n, PHYSICAL_MONITOR[] arr);
+        [DllImport("dxva2.dll")] static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr h, byte code, IntPtr type, out uint cur, out uint max);
+        [DllImport("dxva2.dll")] static extern bool SetVCPFeature(IntPtr h, byte code, uint value);
+        [DllImport("dxva2.dll")] static extern bool SaveCurrentMonitorSettings(IntPtr h);
+
+        // Asks the monitor to keep its current settings after it's turned off (most do anyway; this makes sure).
+        public static bool Save(Rectangle bounds)
+        {
+            return With(bounds, h => SaveCurrentMonitorSettings(h), false);
+        }
+
+        public static readonly byte[] Codes = { 0x10, 0x12, 0x87, 0x62, 0x16, 0x18, 0x1A };
+        public static readonly string[] Names = { "Brightness", "Contrast", "Sharpness", "Volume", "Red", "Green", "Blue" };
+
+        // One request at a time: two threads talking to a monitor at once garble each other's answers.
+        static readonly object Bus = new object();
+
+        static T With<T>(Rectangle bounds, Func<IntPtr, T> f, T fail)
+        {
+            lock (Bus) return WithNoLock(bounds, f, fail);
+        }
+
+        static T WithNoLock<T>(Rectangle bounds, Func<IntPtr, T> f, T fail)
+        {
+            var hmon = MonitorFromPoint(new POINT { X = bounds.X + bounds.Width / 2, Y = bounds.Y + bounds.Height / 2 }, 2);
+            uint n;
+            if (hmon == IntPtr.Zero || !GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, out n) || n == 0) return fail;
+            var arr = new PHYSICAL_MONITOR[n];
+            if (!GetPhysicalMonitorsFromHMONITOR(hmon, n, arr)) return fail;
+            try { return f(arr[0].h); }
+            finally { DestroyPhysicalMonitors(n, arr); }
+        }
+
+        // For each setting: { current, max }, or null if the monitor doesn't have it.
+        public static int[][] ReadAll(Rectangle bounds)
+        {
+            return With(bounds, h =>
+            {
+                var res = new int[Codes.Length][];
+                for (int i = 0; i < Codes.Length; i++)
+                {
+                    uint cur, max;
+                    if (GetVCPFeatureAndVCPFeatureReply(h, Codes[i], IntPtr.Zero, out cur, out max) && max > 0 && max <= 10000)
+                        res[i] = new[] { (int)Math.Min(cur, max), (int)max };
+                }
+                return res;
+            }, null);
+        }
+
+        public static bool Set(Rectangle bounds, byte code, int value)
+        {
+            return With(bounds, h => SetVCPFeature(h, code, (uint)Math.Max(0, value)), false);
+        }
+
+        // Sends a value and reads back what the monitor says. Monitors can take a while to report a new value,
+        // so it asks again for up to 3 seconds before deciding the monitor kept the old one (-1 if it didn't answer).
+        public static int SetAndCheck(Rectangle bounds, byte code, int value, bool list)
+        {
+            return With(bounds, h =>
+            {
+                if (!SetVCPFeature(h, code, (uint)Math.Max(0, value))) return -2;
+                var sw = Stopwatch.StartNew();
+                int last = -1;
+                do
+                {
+                    Thread.Sleep(200);
+                    uint cur, max;
+                    if (!GetVCPFeatureAndVCPFeatureReply(h, code, IntPtr.Zero, out cur, out max)) continue;
+                    last = (int)(list ? cur & 0xFF : cur);
+                    if (last == value) return last;
+                } while (sw.ElapsedMilliseconds < 3000);
+                return last;
+            }, -2);
+        }
+        // ---- the monitor's whole menu: which settings it says it has (its capabilities string), with names from the DDC/CI standard (MCCS)
+        [DllImport("dxva2.dll")] static extern bool GetCapabilitiesStringLength(IntPtr h, out uint len);
+        [DllImport("dxva2.dll", CharSet = CharSet.Ansi)] static extern bool CapabilitiesRequestAndCapabilitiesReply(IntPtr h, StringBuilder s, uint len);
+
+        public class Feature
+        {
+            public byte Code;
+            public string Name;
+            public bool Action;                 // a button (reset), not a value
+            public List<int> Values;            // the choices, when the monitor lists them
+            public int Cur = -1, Max = -1;
+            public bool Maker;                  // a maker-specific setting (no standard name)
+            public bool Risky;                  // asks first (input switch)
+            public string ValueName(int v)
+            {
+                string n;
+                if (KnownValues.ContainsKey(Code) && KnownValues[Code].TryGetValue(v, out n)) return n;
+                return Maker ? v.ToString() : "Option " + v;
+            }
+        }
+
+        static readonly Dictionary<byte, string> KnownNames = new Dictionary<byte, string>
+        {
+            { 0x10, "Brightness" }, { 0x12, "Contrast" }, { 0x87, "Sharpness" }, { 0x8A, "Saturation" }, { 0x90, "Hue" },
+            { 0x6B, "Backlight" }, { 0x72, "Gamma" }, { 0xDC, "Picture mode" }, { 0x14, "Color temperature" },
+            { 0x16, "Red" }, { 0x18, "Green" }, { 0x1A, "Blue" }, { 0x6C, "Red black level" }, { 0x6E, "Green black level" }, { 0x70, "Blue black level" },
+            { 0x59, "Red saturation" }, { 0x5A, "Yellow saturation" }, { 0x5B, "Green saturation" }, { 0x5C, "Cyan saturation" }, { 0x5D, "Blue saturation" }, { 0x5E, "Magenta saturation" },
+            { 0x9B, "Red hue" }, { 0x9C, "Yellow hue" }, { 0x9D, "Green hue" }, { 0x9E, "Cyan hue" }, { 0x9F, "Blue hue" }, { 0xA0, "Magenta hue" },
+            { 0x62, "Volume" }, { 0x8D, "Sound" }, { 0x60, "Input" }, { 0x86, "Scaling" }, { 0xCC, "Menu language" },
+            { 0x08, "Reset colors" }, { 0x04, "Factory reset" },
+        };
+        // Codes never shown: read-only information, power, and commands that aren't settings.
+        static readonly byte[] Hidden = { 0x01, 0x02, 0x03, 0x05, 0x06, 0x0A, 0x0B, 0x0C, 0x0E, 0x1E, 0x1F, 0x3E, 0x52, 0xAA, 0xAC, 0xAE, 0xB2, 0xB6, 0xC0, 0xC6, 0xC8, 0xC9, 0xCA, 0xD6, 0xDF, 0xFD, 0xFE, 0xFF };
+        static readonly Dictionary<byte, Dictionary<int, string>> KnownValues = new Dictionary<byte, Dictionary<int, string>>
+        {
+            { 0x14, new Dictionary<int, string> { { 1, "sRGB" }, { 2, "Native" }, { 3, "4000 K" }, { 4, "5000 K" }, { 5, "6500 K" }, { 6, "7500 K" }, { 7, "8200 K" }, { 8, "9300 K" }, { 9, "10000 K" }, { 10, "11500 K" }, { 11, "User 1" }, { 12, "User 2" }, { 13, "User 3" } } },
+            { 0x60, new Dictionary<int, string> { { 1, "VGA 1" }, { 2, "VGA 2" }, { 3, "DVI 1" }, { 4, "DVI 2" }, { 15, "DisplayPort 1" }, { 16, "DisplayPort 2" }, { 17, "HDMI 1" }, { 18, "HDMI 2" }, { 27, "USB-C" } } },
+            { 0x8D, new Dictionary<int, string> { { 1, "Muted" }, { 2, "On" } } },
+            { 0xDC, new Dictionary<int, string> { { 0, "Standard" }, { 1, "Productivity" }, { 2, "Mixed" }, { 3, "Movie" }, { 4, "User" }, { 5, "Games" }, { 6, "Sports" }, { 7, "Professional" }, { 8, "Standard 2" }, { 9, "Low power" }, { 10, "Demo" }, { 0xF0, "Dynamic contrast" } } },
+            { 0x86, new Dictionary<int, string> { { 1, "No scaling" }, { 2, "Full screen" }, { 3, "Fit height" }, { 4, "Fit width" }, { 5, "Keep shape" } } },
+            { 0xCC, new Dictionary<int, string> { { 1, "Chinese (Traditional)" }, { 2, "English" }, { 3, "French" }, { 4, "German" }, { 5, "Italian" }, { 6, "Japanese" }, { 7, "Korean" }, { 8, "Portuguese (Portugal)" }, { 9, "Russian" }, { 10, "Spanish" }, { 11, "Swedish" }, { 12, "Turkish" }, { 13, "Chinese (Simplified)" }, { 14, "Portuguese (Brazil)" }, { 15, "Arabic" }, { 16, "Bulgarian" }, { 17, "Croatian" }, { 18, "Czech" }, { 19, "Danish" }, { 20, "Dutch" }, { 21, "Estonian" }, { 22, "Finnish" }, { 23, "Greek" }, { 24, "Hebrew" }, { 25, "Hindi" }, { 26, "Hungarian" }, { 27, "Latvian" }, { 28, "Lithuanian" }, { 29, "Norwegian" }, { 30, "Polish" }, { 31, "Romanian" }, { 32, "Serbian" }, { 33, "Slovak" }, { 34, "Slovenian" }, { 35, "Thai" }, { 36, "Ukrainian" }, { 37, "Vietnamese" } } },
+        };
+        // The order rows are shown in.
+        static readonly byte[] Order = { 0xDC, 0x10, 0x12, 0x87, 0x6B, 0x72, 0x8A, 0x90, 0x14, 0x16, 0x18, 0x1A, 0x6C, 0x6E, 0x70, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0, 0x62, 0x8D, 0x60, 0x86, 0xCC };
+
+        // Reads the capabilities string and the current value of each setting in it. Slow (DDC/CI is), so call it in the background.
+        static string CapsFile { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MouseSettingsApp", "monitor_caps.txt"); } }
+
+        // The list of settings a monitor has doesn't change, so it's kept per monitor (asking for it takes seconds).
+        static string CachedCaps(string key)
+        {
+            try
+            {
+                if (File.Exists(CapsFile))
+                    foreach (var line in File.ReadAllLines(CapsFile))
+                    {
+                        int tab = line.IndexOf('\t');
+                        if (tab > 0 && line.Substring(0, tab) == key) return line.Substring(tab + 1);
+                    }
+            }
+            catch { }
+            return null;
+        }
+
+        static void SaveCaps(string key, string caps)
+        {
+            try
+            {
+                var lines = File.Exists(CapsFile) ? File.ReadAllLines(CapsFile).Where(l => !l.StartsWith(key + "\t")).ToList() : new List<string>();
+                lines.Add(key + "\t" + caps.Replace("\r", " ").Replace("\n", " "));
+                File.WriteAllLines(CapsFile, lines.ToArray());
+            }
+            catch { }
+        }
+
+        // ASUS DisplayWidget Center keeps the same list for its monitors: used when the monitor doesn't answer.
+        static string AsusCaps(string model)
+        {
+            try
+            {
+                string p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"ASUS\DisplayWidgetCenter\UserConfig\CapabilityData.json");
+                if (!File.Exists(p) || string.IsNullOrEmpty(model)) return null;
+                foreach (Match x in Regex.Matches(File.ReadAllText(p), "\"ModelName\"\\s*:\\s*\"([^\"]*)\"[^{}]*?\"CapabilityString\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\""))
+                    if (string.Equals(x.Groups[1].Value.Trim(), model.Trim(), StringComparison.OrdinalIgnoreCase) && x.Groups[2].Value.Contains("vcp("))
+                        return Regex.Unescape(x.Groups[2].Value);
+            }
+            catch { }
+            return null;
+        }
+
+        static string LiveCaps(Rectangle bounds)
+        {
+            return With(bounds, h =>
+            {
+                for (int tries = 0; tries < 3; tries++)
+                {
+                    if (tries > 0) Thread.Sleep(300);
+                    uint len;
+                    if (!GetCapabilitiesStringLength(h, out len) || len == 0 || len > 65536) continue;
+                    var sb = new StringBuilder((int)len + 1);
+                    if (CapabilitiesRequestAndCapabilitiesReply(h, sb, len) && sb.ToString().IndexOf("vcp(", StringComparison.OrdinalIgnoreCase) >= 0) return sb.ToString();
+                }
+                return null;
+            }, null);
+        }
+
+        // key: which monitor (its name), so the list can be remembered. fresh: ask the monitor even if it's remembered.
+        public static List<Feature> ReadMenu(Rectangle bounds, string key, bool fresh, out string model)
+        {
+            string caps = fresh || string.IsNullOrEmpty(key) ? null : CachedCaps(key);
+            if (caps == null)
+            {
+                caps = LiveCaps(bounds);
+                if (caps != null && !string.IsNullOrEmpty(key)) SaveCaps(key, caps);
+            }
+            if (caps == null && !string.IsNullOrEmpty(key)) caps = CachedCaps(key) ?? AsusCaps(key);
+            model = null;
+            var list = new List<Feature>();
+            if (string.IsNullOrEmpty(caps)) return list;
+            var mm = Regex.Match(caps, @"model\(([^)]*)\)", RegexOptions.IgnoreCase);
+            if (mm.Success) model = mm.Groups[1].Value.Trim();
+
+            // vcpname(E0(Overdrive) E1(...)): names some monitors give their own settings
+            var makerNames = new Dictionary<int, string>();
+            int vn = caps.IndexOf("vcpname(", StringComparison.OrdinalIgnoreCase);
+            if (vn >= 0)
+                foreach (Match x in Regex.Matches(Inner(caps, vn + 7), @"([0-9A-Fa-f]{2})\s*\(([^()]*)\)"))
+                    makerNames[Convert.ToInt32(x.Groups[1].Value, 16)] = x.Groups[2].Value.Trim();
+
+            int at = -1;
+            foreach (Match x in Regex.Matches(caps, @"vcp\(", RegexOptions.IgnoreCase)) { at = x.Index; break; }
+            if (at < 0) return list;
+            string body = Inner(caps, at + 3);
+            var codes = new List<KeyValuePair<int, List<int>>>();
+            int i = 0;
+            while (i < body.Length)
+            {
+                while (i < body.Length && !Uri.IsHexDigit(body[i])) i++;
+                if (i + 1 >= body.Length) break;
+                int code = Convert.ToInt32(body.Substring(i, 2), 16);
+                i += 2;
+                List<int> vals = null;
+                int j = i;
+                while (j < body.Length && body[j] == ' ') j++;
+                if (j < body.Length && body[j] == '(')
+                {
+                    string inner = Inner(body, j);
+                    vals = Regex.Matches(inner, "[0-9A-Fa-f]{2}").Cast<Match>().Select(v => Convert.ToInt32(v.Value, 16)).Distinct().ToList();
+                    i = j + inner.Length + 2;
+                }
+                codes.Add(new KeyValuePair<int, List<int>>(code, vals));
+            }
+
+            var seen = new HashSet<int>();
+            foreach (var kv in codes)
+            {
+                byte c = (byte)kv.Key;
+                if (Hidden.Contains(c) || !seen.Add(c)) continue;
+                string name;
+                bool known = KnownNames.TryGetValue(c, out name);
+                bool maker = !known && c >= 0xE0;
+                if (!known && !maker) continue;
+                string mn;
+                if (maker) name = makerNames.TryGetValue(c, out mn) && mn.Length > 0 ? mn : "Monitor-only " + c.ToString("X2");
+                var f = new Feature { Code = c, Name = name, Values = kv.Value, Maker = maker, Action = c == 0x04 || c == 0x08, Risky = c == 0x60 };
+                list.Add(f);
+            }
+            // current values
+            With(bounds, h =>
+            {
+                foreach (var f in list)
+                {
+                    if (f.Action) continue;
+                    uint cur, max;
+                    for (int tries = 0; tries < 3; tries++)
+                    {
+                        if (tries > 0) Thread.Sleep(60);
+                        if (GetVCPFeatureAndVCPFeatureReply(h, f.Code, IntPtr.Zero, out cur, out max)) { f.Cur = (int)(f.Values != null ? cur & 0xFF : cur); f.Max = (int)max; break; }
+                    }
+                }
+                return true;
+            }, false);
+            // keep: actions, lists with choices, and values the monitor answered with a usable range
+            list = list.Where(f => f.Action || (f.Values != null && f.Values.Count > 0 && f.Cur >= 0) || (!f.Maker && f.Values == null && f.Cur >= 0 && f.Max > 0 && f.Max <= 10000)).ToList();   // maker values without choices are usually counters
+            return list.OrderBy(f => f.Action ? 1000 : Array.IndexOf(Order, f.Code) >= 0 ? Array.IndexOf(Order, f.Code) : 500 + f.Code).ToList();
+        }
+
+        // What's inside the parentheses that start at s[open].
+        static string Inner(string s, int open)
+        {
+            int depth = 0;
+            for (int k = open; k < s.Length; k++)
+            {
+                if (s[k] == '(') depth++;
+                else if (s[k] == ')') { depth--; if (depth == 0) return s.Substring(open + 1, k - open - 1); }
+            }
+            return s.Substring(Math.Min(s.Length, open + 1));
+        }
+
+    }
+
+    // A full-screen test: a list of screens to step through. Click or Space for the next one, right-click or Left for
+    // the one before, Esc to close.
+    class ScreenTest : Form
+    {
+        readonly string[] names;
+        readonly Action<Graphics, Rectangle>[] steps;
+        int idx;
+        DateTime hintUntil;
+        readonly System.Windows.Forms.Timer hintTimer = new System.Windows.Forms.Timer { Interval = 250 };
+        Point lastMouse;
+
+        public ScreenTest(Rectangle bounds, string[] names, Action<Graphics, Rectangle>[] steps)
+        {
+            this.names = names; this.steps = steps;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = bounds;
+            TopMost = true;
+            ShowInTaskbar = false;
+            KeyPreview = true;
+            BackColor = Color.Black;
+            Text = "GearDeck monitor test";
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            hintTimer.Tick += delegate { if (DateTime.Now > hintUntil) { hintTimer.Stop(); Cursor.Hide(); cursorHidden = true; Invalidate(); } };
+            ShowHint();
+        }
+        bool cursorHidden;
+
+        void ShowHint()
+        {
+            hintUntil = DateTime.Now.AddSeconds(2.5);
+            if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
+            hintTimer.Start();
+            Invalidate();
+        }
+
+        void Go(int d)
+        {
+            int n = idx + d;
+            if (n >= steps.Length) { Close(); return; }
+            idx = Math.Max(0, n);
+            ShowHint();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Escape) Close();
+            else if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Right || e.KeyCode == Keys.Down || e.KeyCode == Keys.Enter || e.KeyCode == Keys.PageDown) Go(1);
+            else if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Up || e.KeyCode == Keys.Back || e.KeyCode == Keys.PageUp) Go(-1);
+        }
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            if (e.Button == MouseButtons.Left) Go(1);
+            else if (e.Button == MouseButtons.Right) Go(-1);
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (Math.Abs(e.X - lastMouse.X) + Math.Abs(e.Y - lastMouse.Y) > 6) { lastMouse = e.Location; if (DateTime.Now > hintUntil) ShowHint(); }
+        }
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            hintTimer.Stop();
+            if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
+            base.OnFormClosed(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            try { steps[idx](g, ClientRectangle); } catch { g.Clear(Color.Black); }
+            if (DateTime.Now <= hintUntil)
+            {
+                string text = names[idx] + "   " + (idx + 1) + " / " + steps.Length + "      Click or Space: next   ·   Right-click: back   ·   Esc: stop";
+                var f = Ui.Small;
+                var size = TextRenderer.MeasureText(text, f);
+                var r = new Rectangle((Width - size.Width) / 2 - 18, Height - size.Height - 60, size.Width + 36, size.Height + 18);
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using (var p = Ui.Round(r, r.Height / 2f))
+                using (var b = new SolidBrush(Color.FromArgb(215, 20, 20, 24)))
+                using (var pen = new Pen(Color.FromArgb(120, 255, 255, 255)))
+                { g.FillPath(b, p); g.DrawPath(pen, p); }
+                TextRenderer.DrawText(g, text, f, r, Color.FromArgb(240, 240, 244), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        // ---- the screens
+        public static Action<Graphics, Rectangle> Solid(Color c) { return (g, r) => g.Clear(c); }
+
+        // A smooth gradient on top and 32 steps below: smooth should look smooth, and every step should be visible.
+        public static Action<Graphics, Rectangle> Gradient(Color c)
+        {
+            return (g, r) =>
+            {
+                g.Clear(Color.Black);
+                var top = new Rectangle(r.X, r.Y, r.Width, r.Height / 2);
+                using (var b = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(r.X - 1, r.Y, r.Width + 2, top.Height), Color.Black, c, 0f))
+                    g.FillRectangle(b, top);
+                int steps = 32;
+                for (int i = 0; i < steps; i++)
+                {
+                    double t = i / (double)(steps - 1);
+                    var col = Color.FromArgb((int)(c.R * t), (int)(c.G * t), (int)(c.B * t));
+                    int x0 = r.X + r.Width * i / steps, x1 = r.X + r.Width * (i + 1) / steps;
+                    using (var b = new SolidBrush(col)) g.FillRectangle(b, x0, top.Bottom, x1 - x0, r.Height - top.Height);
+                }
+            };
+        }
+
+        // Boxes just above black (or just below white) with their level written on: count how many you can tell apart.
+        public static Action<Graphics, Rectangle> Levels(bool dark)
+        {
+            return (g, r) =>
+            {
+                g.Clear(dark ? Color.Black : Color.White);
+                int n = 20, cols = 10, w = r.Width / (cols + 2), h = r.Height / 5;
+                for (int i = 0; i < n; i++)
+                {
+                    int lv = dark ? i + 1 : 254 - i;
+                    int cx = r.X + w + (i % cols) * w, cy = r.Y + h + (i / cols) * (h + h / 2);
+                    var box = new Rectangle(cx + 6, cy, w - 12, h);
+                    using (var b = new SolidBrush(Color.FromArgb(lv, lv, lv))) g.FillRectangle(b, box);
+                    TextRenderer.DrawText(g, lv.ToString(), Ui.Small, new Rectangle(box.X, box.Bottom + 4, box.Width, 24), dark ? Color.FromArgb(90, 90, 90) : Color.FromArgb(150, 150, 150), TextFormatFlags.HorizontalCenter);
+                }
+                TextRenderer.DrawText(g, dark ? "Black level: the more dark boxes you can see, the better your screen shows shadows." : "White level: the more light boxes you can see, the better your screen shows highlights.",
+                    Ui.Base, new Rectangle(r.X, r.Bottom - h, r.Width, 40), dark ? Color.FromArgb(110, 110, 110) : Color.FromArgb(120, 120, 120), TextFormatFlags.HorizontalCenter);
+            };
+        }
+
+        // One-pixel lines and checks, plus small text: they should look even and sharp, not blurry or striped.
+        public static Action<Graphics, Rectangle> Sharpness()
+        {
+            return (g, r) =>
+            {
+                g.Clear(Color.White);
+                using (var bmp = new Bitmap(2, 2))
+                {
+                    bmp.SetPixel(0, 0, Color.Black); bmp.SetPixel(1, 1, Color.Black); bmp.SetPixel(1, 0, Color.White); bmp.SetPixel(0, 1, Color.White);
+                    using (var tb = new TextureBrush(bmp)) g.FillRectangle(tb, r.X, r.Y, r.Width / 3, r.Height / 2);
+                }
+                using (var bmp = new Bitmap(2, 1))
+                {
+                    bmp.SetPixel(0, 0, Color.Black); bmp.SetPixel(1, 0, Color.White);
+                    using (var tb = new TextureBrush(bmp)) g.FillRectangle(tb, r.X + r.Width / 3, r.Y, r.Width / 3, r.Height / 2);
+                }
+                using (var bmp = new Bitmap(1, 2))
+                {
+                    bmp.SetPixel(0, 0, Color.Black); bmp.SetPixel(0, 1, Color.White);
+                    using (var tb = new TextureBrush(bmp)) g.FillRectangle(tb, r.X + 2 * r.Width / 3, r.Y, r.Width - 2 * r.Width / 3, r.Height / 2);
+                }
+                int y = r.Y + r.Height / 2 + 24;
+                foreach (float pt in new[] { 7f, 8f, 9f, 10f, 12f, 16f })
+                    using (var f = new Font("Segoe UI", pt))
+                    {
+                        TextRenderer.DrawText(g, pt + " pt   The quick brown fox jumps over the lazy dog. 0123456789 ilI1| O0o", f, new Point(r.X + 40, y), Color.Black, TextFormatFlags.NoPrefix);
+                        y += f.Height + 8;
+                    }
+            };
         }
     }
 
@@ -7045,7 +7754,7 @@ namespace MouseSettingsApp
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageAuto = 12, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageAuto = 12, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -7176,6 +7885,8 @@ namespace MouseSettingsApp
                 CancelCalibration(false);
                 PsDisconnect();
                 SwDisconnect();
+                if (monHooked) Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaysChanged;
+                if (monRevert != null) { try { Displays.Restore(monRevert); } catch { } monRevert = null; }
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnWindowsThemeChanged;
                 EndAutoSwitch();
                 if (logiPorts != null) foreach (var port in logiPorts) port.Dispose();
@@ -7212,8 +7923,8 @@ namespace MouseSettingsApp
             nav.Controls.Add(logo);
             navTitle = new Label { Text = "GearDeck", Font = new Font("Segoe UI", 13F, FontStyle.Bold), ForeColor = Ui.SidebarTitle, Location = new Point(54, 22), Size = new Size(150, 30), BackColor = Ui.Sidebar };
             nav.Controls.Add(navTitle);
-            string[] names = { "Mouse", "Keyboard", "Controller", "Profiles", "Auto switch", "App" };
-            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE77B", "\uE8AB", "\uE713" };
+            string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "Profiles", "Auto switch", "App" };
+            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE77B", "\uE8AB", "\uE713" };
             navButtons = new NavButton[names.Length];
             for (int i = 0; i < names.Length; i++)
             {
@@ -7227,10 +7938,10 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 11 }, new[] { 12 }, new[] { 13 } };
-        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, null, "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks" };
-        readonly int[] groupLast = { 0, 6, 16, 11, 12, 13 };
-        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, null, "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2" };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 11 }, new[] { 12 }, new[] { 13 } };
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, null, "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu" };
+        readonly int[] groupLast = { 0, 6, 16, 23, 11, 12, 13 };
+        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, null, "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1" };
         Panel tabBar;
         int curPage = -1;
         Devices devs;
@@ -7268,6 +7979,7 @@ namespace MouseSettingsApp
             navButtons[1].Dot = d.Keyboard != null ? 1 : 2;
             navButtons[2].Dot = d.Controller != null ? 1 : 2;
             for (int i = 0; i < 3; i++) navButtons[i].Invalidate();
+            ShowMonitorInfo();
             PsConnect();
             SwConnect();
             if (announce && old != null)
@@ -7379,7 +8091,7 @@ namespace MouseSettingsApp
         void BuildPages()
         {
             BuildTabBar();
-            pages = new Panel[23];
+            pages = new Panel[26];
             for (int i = 0; i < pages.Length; i++)
             {
                 pages[i] = new Panel { Bounds = new Rectangle(238, 22, 662, 582), Visible = false, BackColor = Ui.Page };
@@ -7409,6 +8121,9 @@ namespace MouseSettingsApp
             TravelGrid.NameOf = KeyName;
             BuildAutoPage(pages[PageAuto]);
             BuildAppPage(pages[PageApp]);
+            BuildMonitorPage(pages[PageMon]);
+            BuildMonitorTestPage(pages[PageMonTest]);
+            BuildMonitorOsdPage(pages[PageMonOsd]);
         }
 
         // ---------------- Mouse hardware page (polling rate + DPI stored in the mouse)
@@ -8447,154 +9162,207 @@ namespace MouseSettingsApp
         Label padBitNow;
         int padBits = -1;
 
-        // Deadzones (Settings tab): start and end for both sticks and both triggers, in the profile in use
-        FlatCombo[] padDzStart, padDzEnd;
-        int[][] padDzStartVals = new int[4][], padDzEndVals = new int[4][];
+        // Sticks tab (GameSir): one stick or trigger at a time. Input range (deadzone and where 100% is reached)
+        // on the left with a graph, output range on the right, each with a slider, a number box and quick picks.
         Button padDzSave;
-        Label padDzNote;
+        Label padDzNote, padDzInfo;
         GsDeadzones padDzRead, padDzEdit;
         bool padDzFilling;
-        static readonly int[] DzStickStart = { 0, 10, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200 };
-        static readonly int[] DzStickEnd = { 800, 850, 900, 950, 980, 1000 };
-        static readonly int[] DzTrigStart = { 0, 10, 20, 30, 50, 80, 100, 150, 200, 250, 300 };
-        static readonly int[] DzTrigEnd = { 700, 750, 800, 850, 900, 950, 1000 };
-
-        FlatCombo[] padDzMin, padDzMax;
-        int[][] padDzMinVals = new int[4][], padDzMaxVals = new int[4][];
         DzGraph padDzGraph;
-        Label padDzInfo;
-        static readonly int[] DzMinOut = { 0, 20, 50, 100, 150, 200, 250, 300 };
-        static readonly int[] DzMaxOut = { 800, 850, 900, 950, 1000 };
+        int stickSel;
+        Button[] stickSelBtns;
+        FlatSlider[] dzBars = new FlatSlider[4];        // 0 center deadzone, 1 full input at, 2 lowest output, 3 highest output
+        NumberBox[] dzNums = new NumberBox[4];
+        Button[][] dzChips = new Button[4][];
+        CardPanel[] dzCards = new CardPanel[4];
+        Button dzUseDrift;
+        Label dzNow;
+        // Quick picks, in tenths of a percent (-1 = the controller's own default).
+        static readonly int[][] DzChipVals = { new[] { -1, 0, 30, 50, 80, 100 }, new[] { 850, 900, 950, 1000 }, new[] { 0, 50, 100, 150, 200, 250 }, new[] { 900, 950, 1000 } };
+        static readonly int[] DzLow = { 0, 500, 0, 500 }, DzHigh = { 300, 1000, 500, 1000 };
 
-        // Sticks tab (GameSir): where each stick and trigger starts and ends (input range) and what the game gets (output range).
         void BuildSticksPage(Panel p)
         {
             padDzInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 30), Size = new Size(650, 22), UseMnemonic = false };
             p.Controls.Add(padDzInfo);
-            var tagIn = new TagChip("INPUT RANGE") { Location = new Point(112, 62) };
-            var tagOut = new TagChip("OUTPUT RANGE") { Location = new Point(374, 62) };
-            p.Controls.Add(tagIn); p.Controls.Add(tagOut);
-            string[] heads = { "Start", "Full at", "Lowest out", "Highest out" };
-            for (int c = 0; c < 4; c++)
-                p.Controls.Add(new Label { Text = heads[c], Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(112 + c * 131, 88), Size = new Size(126, 20) });
-            padDzStart = new FlatCombo[4]; padDzEnd = new FlatCombo[4]; padDzMin = new FlatCombo[4]; padDzMax = new FlatCombo[4];
+
+            // Which stick or trigger: one bar of four.
+            stickSelBtns = new Button[4];
             for (int i = 0; i < 4; i++)
             {
-                int idx = i, y = 112 + i * 40;
-                var dot = new ColorDot { Bounds = new Rectangle(-4, y + 3, 26, 26), Dot = DzGraph.LineColors[i], Cursor = Cursors.Default };
-                p.Controls.Add(dot);
-                p.Controls.Add(new Label { Text = GsDeadzones.Names[i], Font = Ui.Base, Location = new Point(22, y + 4), Size = new Size(88, 26) });
-                padDzStart[i] = new FlatCombo { Location = new Point(112, y), Width = 120 };
-                padDzEnd[i] = new FlatCombo { Location = new Point(243, y), Width = 120 };
-                padDzMin[i] = new FlatCombo { Location = new Point(374, y), Width = 120 };
-                padDzMax[i] = new FlatCombo { Location = new Point(505, y), Width = 120 };
-                padDzStart[i].SelectedIndexChanged += delegate { PadDzPicked(idx, 0); };
-                padDzEnd[i].SelectedIndexChanged += delegate { PadDzPicked(idx, 1); };
-                padDzMin[i].SelectedIndexChanged += delegate { PadDzPicked(idx, 2); };
-                padDzMax[i].SelectedIndexChanged += delegate { PadDzPicked(idx, 3); };
-                foreach (var c in new[] { padDzStart[i], padDzEnd[i], padDzMin[i], padDzMax[i] })
+                int idx = i;
+                var b = Ui.MakeButton(GsDeadzones.Names[i], new Rectangle(81 + i * 126, 56, 120, 36), false);
+                b.Click += delegate { stickSel = idx; ShowStick(); };
+                stickSelBtns[i] = b;
+                p.Controls.Add(b);
+            }
+
+            var tagIn = new TagChip("INPUT RANGE") { Location = new Point(0, 106) };
+            p.Controls.Add(tagIn);
+            p.Controls.Add(new Label { Text = "Deadzones", Font = Ui.Bold, Location = new Point(tagIn.Width + 8, 103), Size = new Size(200, 26) });
+            var tagOut = new TagChip("OUTPUT RANGE") { Location = new Point(340, 106) };
+            p.Controls.Add(tagOut);
+            p.Controls.Add(new Label { Text = "Anti-deadzone", Font = Ui.Bold, Location = new Point(340 + tagOut.Width + 8, 103), Size = new Size(200, 26) });
+
+            padDzGraph = new DzGraph { Bounds = new Rectangle(0, 134, 320, 130), Single = true, Highlight = 0 };
+            p.Controls.Add(padDzGraph);
+            dzNow = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 266), Size = new Size(320, 20), TextAlign = ContentAlignment.MiddleCenter, UseMnemonic = false };
+            p.Controls.Add(dzNow);
+
+            string[] titles = { "Center deadzone", "Full input at", "Minimum output", "Maximum output" };
+            string[] descs =
+            {
+                "Movement below this is ignored. Set it just above your stick's resting drift.",
+                "Full output from here on. Lower it if the stick can't reach the edge.",
+                "Output starts here once you leave the deadzone. Match your game's deadzone to skip it.",
+                "The most the game ever gets from this stick."
+            };
+            Rectangle[] cards = { new Rectangle(0, 290, 320, 142), new Rectangle(0, 440, 320, 142), new Rectangle(340, 134, 322, 142), new Rectangle(340, 284, 322, 142) };
+            for (int c = 0; c < 4; c++)
+            {
+                int col = c;
+                var card = new CardPanel { Bounds = cards[c], Title = titles[c] };
+                dzCards[c] = card;
+                p.Controls.Add(card);
+                int descH = 42;
+                card.Controls.Add(new Label { Text = descs[c], Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 32), Size = new Size(card.Width - 28, descH), UseMnemonic = false });
+                int y = 32 + descH + 2;
+                var bar = new FlatSlider { Bounds = new Rectangle(10, y, card.Width - 150, 30), Minimum = DzLow[c], Maximum = DzHigh[c], SmallChange = 5, LargeChange = 50, TickFrequency = (DzHigh[c] - DzLow[c]) / 5 };
+                bar.ValueChanged += delegate { if (!padDzFilling) DzSet(col, bar.Value); };
+                dzBars[c] = bar;
+                card.Controls.Add(bar);
+                var num = new NumberBox { Bounds = new Rectangle(card.Width - 132, y - 1, 118, 32), Decimals = 1, Suffix = "%", Increment = 0.5m, Minimum = DzLow[c] / 10m, Maximum = DzHigh[c] / 10m };
+                num.ValueChanged += delegate { if (!padDzFilling) DzSet(col, (int)Math.Round(num.Value * 10)); };
+                dzNums[c] = num;
+                card.Controls.Add(num);
+                var vals = DzChipVals[c];
+                dzChips[c] = new Button[vals.Length];
+                int x = 14;
+                for (int k = 0; k < vals.Length; k++)
                 {
-                    c.Enter += delegate { padDzGraph.Highlight = idx; padDzGraph.Invalidate(); };
-                    p.Controls.Add(c);
+                    int v = vals[k];
+                    string txt = v < 0 ? "Default" : DzText(v);
+                    int w = v < 0 ? 60 : 40;
+                    var chip = Ui.MakeButton(txt, new Rectangle(x, y + 36, w, 24), false);
+                    chip.Font = Ui.Small;
+                    chip.Click += delegate { DzSet(col, v); };
+                    dzChips[c][k] = chip;
+                    card.Controls.Add(chip);
+                    x += w + 4;
                 }
             }
-            padDzGraph = new DzGraph { Bounds = new Rectangle(0, 286, 330, 230) };
-            p.Controls.Add(padDzGraph);
-            p.Controls.Add(new Label
-            {
-                Text = "Start: how far you push before anything happens. Hides stick drift.\n\n" +
-                       "Full at: how far you push for 100%. Lower it if a stick can't reach the edge.\n\n" +
-                       "Lowest out: the game gets this as soon as you pass Start. Match it to the game's own deadzone to skip it.\n\n" +
-                       "Highest out: the most the game ever gets.",
-                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(346, 290), Size = new Size(300, 226)
-            });
-            padDzSave = Ui.MakeButton("Save to controller", new Rectangle(0, 530, 220, 42), true);
+            dzUseDrift = Ui.MakeButton("Use drift check", new Rectangle(190, 6, 118, 24), false);
+            dzUseDrift.Font = Ui.Small;
+            dzUseDrift.Click += delegate { UseDriftCheck(); };
+            dzCards[0].Controls.Add(dzUseDrift);
+
+            padDzSave = Ui.MakeButton("Save to controller", new Rectangle(340, 436, 322, 42), true);
             padDzSave.Click += delegate { SavePadDeadzones(); };
             p.Controls.Add(padDzSave);
-            var reread = Ui.MakeButton("Read from controller", new Rectangle(232, 530, 210, 42), false);
+            var reread = Ui.MakeButton("Read from controller", new Rectangle(340, 486, 322, 38), false);
             reread.Click += delegate { LoadPadSettings(); };
             p.Controls.Add(reread);
-            padDzNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(454, 530), Size = new Size(200, 44), UseMnemonic = false,
-                                    Text = "Saved in the profile in use." };
+            padDzNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(340, 532), Size = new Size(322, 48), UseMnemonic = false,
+                                    Text = "Saved in the profile in use. Default = the controller's own deadzone." };
             p.Controls.Add(padDzNote);
         }
         static string DzText(int v) { return v < 0 ? "Default" : (v % 10 == 0 ? (v / 10).ToString() : (v / 10.0).ToString("0.0")) + "%"; }
 
-        void FillDzCombo(FlatCombo c, int[] steps, int cur, out int[] vals)
-        {
-            var list = new List<int> { -1 };
-            list.AddRange(steps);
-            if (!list.Contains(cur)) { list.Add(cur); list.Sort(); }
-            c.Items.Clear();
-            foreach (int v in list) c.Items.Add(DzText(v));
-            c.SelectedIndex = list.IndexOf(cur);
-            vals = list.ToArray();
-        }
-
         void ShowPadDeadzones(GsDeadzones d)
         {
             padDzRead = d; padDzEdit = d == null ? null : d.Clone();
+            ShowStick();
+        }
+
+        static void StyleChip(Button b, bool on)
+        {
+            b.BackColor = on ? Ui.Mix(Ui.ButtonBg, Ui.Accent, 0.28) : Ui.ButtonBg;
+            b.ForeColor = on ? Ui.Text : Ui.ButtonText;
+            b.FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+        }
+
+        // Shows the picked stick or trigger.
+        void ShowStick()
+        {
+            if (dzBars[0] == null) return;
+            int i = stickSel;
+            var d = padDzEdit;
+            for (int k = 0; k < 4; k++)
+            {
+                bool sel = k == i;
+                var b = stickSelBtns[k];
+                b.BackColor = sel ? Ui.Accent : Ui.ButtonBg;
+                b.ForeColor = sel ? Color.White : Ui.ButtonText;
+                b.FlatAppearance.BorderColor = sel ? Ui.Accent : Ui.ButtonBorder;
+            }
+            bool has = d != null && d.Has[i], on = has && d.Start[i] >= 0;
+            int[] cur = { on ? d.Start[i] : -1, on ? d.End[i] : 1000, d != null ? d.MinOut[i] : 0, d != null ? d.MaxOut[i] : 1000 };
             padDzFilling = true;
-            for (int i = 0; i < 4; i++)
+            try
             {
-                bool has = d != null && d.Has[i];
-                FillDzCombo(padDzStart[i], i < 2 ? DzStickStart : DzTrigStart, has ? d.Start[i] : -1, out padDzStartVals[i]);
-                FillDzCombo(padDzEnd[i], i < 2 ? DzStickEnd : DzTrigEnd, has ? d.End[i] : -1, out padDzEndVals[i]);
-                FillOutCombo(i, d);
-                padDzStart[i].Enabled = padDzEnd[i].Enabled = has;
+                for (int c = 0; c < 4; c++)
+                {
+                    int v = c == 0 && cur[0] < 0 ? 0 : cur[c];
+                    dzBars[c].Value = v;
+                    dzNums[c].Value = Math.Max(DzLow[c], Math.Min(DzHigh[c], v)) / 10m;
+                    bool ok = has && !padBusy && (c == 0 || on);
+                    dzBars[c].Enabled = dzNums[c].Enabled = ok;
+                    var vals = DzChipVals[c];
+                    for (int k = 0; k < vals.Length; k++)
+                    {
+                        dzChips[c][k].Enabled = ok;
+                        StyleChip(dzChips[c][k], vals[k] == cur[c]);
+                    }
+                }
             }
-            padDzFilling = false;
-            padDzSave.Enabled = false;
-            padDzGraph.Data = padDzEdit;
-            padDzGraph.Invalidate();
-        }
-
-        // Output range boxes: only when the deadzone is on (the controller ignores them otherwise).
-        void FillOutCombo(int i, GsDeadzones d)
-        {
-            bool on = d != null && d.Has[i] && d.Start[i] >= 0;
-            int lo = d != null ? d.MinOut[i] : 0, hi = d != null ? d.MaxOut[i] : 1000;
-            var l1 = DzMinOut.ToList(); if (!l1.Contains(lo)) { l1.Add(lo); l1.Sort(); }
-            var l2 = DzMaxOut.ToList(); if (!l2.Contains(hi)) { l2.Add(hi); l2.Sort(); }
-            padDzMin[i].Items.Clear(); foreach (int v in l1) padDzMin[i].Items.Add(DzText(v));
-            padDzMax[i].Items.Clear(); foreach (int v in l2) padDzMax[i].Items.Add(DzText(v));
-            padDzMin[i].SelectedIndex = l1.IndexOf(lo); padDzMax[i].SelectedIndex = l2.IndexOf(hi);
-            padDzMinVals[i] = l1.ToArray(); padDzMaxVals[i] = l2.ToArray();
-            padDzMin[i].Enabled = padDzMax[i].Enabled = on && !padBusy;
-        }
-
-        void PadDzPicked(int i, int col)
-        {
-            if (padDzFilling || padDzEdit == null) return;
+            finally { padDzFilling = false; }
+            double drift = i == 0 ? lastDriftL : i == 1 ? lastDriftR : -1;
+            dzUseDrift.Visible = i < 2;
+            dzUseDrift.Enabled = has && !padBusy && drift >= 0;
+            dzNow.Text = !has ? (d == null ? "" : "This controller doesn't have this setting.")
+                       : !on ? "Default: the controller's own deadzone"
+                       : "Deadzone " + DzText(cur[0]) + "  ·  full at " + DzText(cur[1]) + "  ·  out " + DzText(cur[2]).TrimEnd('%') + "–" + DzText(cur[3]);
             padDzGraph.Highlight = i;
-            if (col >= 2)
+            padDzGraph.Data = d;
+            padDzGraph.Invalidate();
+            padDzSave.Enabled = !padBusy && d != null && !d.SameAs(padDzRead);
+        }
+
+        // col 0 center deadzone (-1 = default), 1 full input at, 2 lowest output, 3 highest output; v in tenths of a percent.
+        void DzSet(int col, int v)
+        {
+            if (padDzFilling || padDzEdit == null || padBusy) return;
+            int i = stickSel;
+            var d = padDzEdit;
+            if (!d.Has[i]) return;
+            if (col == 0)
             {
-                var oc = col == 2 ? padDzMin[i] : padDzMax[i];
-                if (oc.SelectedIndex < 0) return;
-                int ov = (col == 2 ? padDzMinVals[i] : padDzMaxVals[i])[oc.SelectedIndex];
-                if (col == 2) padDzEdit.MinOut[i] = ov; else padDzEdit.MaxOut[i] = ov;
-                padDzGraph.Invalidate();
-                padDzSave.Enabled = !padBusy && !padDzEdit.SameAs(padDzRead);
-                return;
+                if (v < 0) d.Start[i] = d.End[i] = -1;
+                else
+                {
+                    d.Start[i] = Math.Max(0, Math.Min(300, v));
+                    if (d.End[i] < 0) d.End[i] = 1000;
+                    if (d.End[i] <= d.Start[i] + 10) d.End[i] = Math.Min(1000, d.Start[i] + 100);
+                }
             }
-            bool start = col == 0;
-            var c = start ? padDzStart[i] : padDzEnd[i];
-            if (c.SelectedIndex < 0) return;
-            int v = (start ? padDzStartVals[i] : padDzEndVals[i])[c.SelectedIndex];
-            if (start) padDzEdit.Start[i] = v; else padDzEdit.End[i] = v;
-            // "Default" for one side turns the deadzone off, so show both as Default
-            if (v < 0) { padDzEdit.Start[i] = padDzEdit.End[i] = -1; padDzFilling = true; padDzStart[i].SelectedIndex = 0; padDzEnd[i].SelectedIndex = 0; padDzFilling = false; }
             else
             {
-                // The other side was Default: show the neutral value that will be saved with it
-                padDzFilling = true;
-                if (padDzEdit.Start[i] < 0) { padDzEdit.Start[i] = i < 2 ? 50 : 0; padDzStart[i].SelectedIndex = Array.IndexOf(padDzStartVals[i], padDzEdit.Start[i]); }
-                if (padDzEdit.End[i] < 0) { padDzEdit.End[i] = 1000; padDzEnd[i].SelectedIndex = Array.IndexOf(padDzEndVals[i], 1000); }
-                padDzFilling = false;
+                if (d.Start[i] < 0) return;
+                if (col == 1) d.End[i] = Math.Max(d.Start[i] + 10, Math.Min(1000, v));
+                else if (col == 2) d.MinOut[i] = Math.Max(0, Math.Min(Math.Min(500, d.MaxOut[i] - 10), v));
+                else d.MaxOut[i] = Math.Min(1000, Math.Max(d.MinOut[i] + 10, v));
             }
-            padDzFilling = true; FillOutCombo(i, padDzEdit); padDzFilling = false;
-            padDzGraph.Invalidate();
-            padDzSave.Enabled = !padBusy && !padDzEdit.SameAs(padDzRead);
+            ShowStick();
+        }
+
+        // Sets the center deadzone just above what the last drift check measured on this stick.
+        void UseDriftCheck()
+        {
+            double drift = stickSel == 0 ? lastDriftL : lastDriftR, noise = stickSel == 0 ? lastNoiseL : lastNoiseR;
+            if (drift < 0) { SetStatus("Run Check stick drift on the Test tab first."); return; }
+            int v = (int)Math.Ceiling((drift + Math.Max(0, noise) / 2) * 1000) + 20;   // 2% above drift and half the noise
+            DzSet(0, Math.Max(20, Math.Min(300, v)));
+            SetStatus("Center deadzone set from your last drift check. Click Save to controller to keep it.");
         }
 
         void SavePadDeadzones()
@@ -8686,15 +9454,7 @@ namespace MouseSettingsApp
             foreach (var b in padRateBtns) b.Enabled = on;
             padRumbleLevel.Enabled = padRumbleSave.Enabled = on;
             if (padBitBtns != null) foreach (var b in padBitBtns) b.Enabled = on && padBits >= 0;
-            if (padDzStart != null)
-            {
-                for (int i = 0; i < 4; i++)
-                {
-                    padDzStart[i].Enabled = padDzEnd[i].Enabled = on && padDzRead != null && padDzRead.Has[i];
-                    padDzMin[i].Enabled = padDzMax[i].Enabled = on && padDzEdit != null && padDzEdit.Has[i] && padDzEdit.Start[i] >= 0;
-                }
-                padDzSave.Enabled = on && padDzEdit != null && !padDzEdit.SameAs(padDzRead);
-            }
+            if (dzBars[0] != null) ShowStick();
         }
 
         void UpdatePadRateButtons()
@@ -8987,6 +9747,844 @@ namespace MouseSettingsApp
             var pad = psLive;
             psFirmware = null;
             RunInBackground(() => { try { pad.Send(); psFirmware = pad.FirmwareInfo(); } catch { } }, () => { RefreshPsPage(); });
+        }
+
+        // ---------------- Monitor: display settings, the monitor's own picture settings, and full-screen tests
+        Label monInfo, monTestInfo, monWarn;
+        List<Button> monScreenBtns = new List<Button>();
+        FlatCombo monResCombo;
+        List<Size> monResVals = new List<Size>();
+        Button[] monHzBtns = new Button[6];
+        Button[] monOriBtns = new Button[4];
+        Button monMainBtn;
+        Label monMainNote;
+        ToggleSwitch monHdr;
+        Label monHdrNote;
+        FlatSlider[] monDdc = new FlatSlider[7];
+        Label[] monDdcName = new Label[7], monDdcVal = new Label[7];
+        Label monDdcNote;
+        int[][] monDdcMax = new int[7][];
+        int monDdcGen;
+        readonly Dictionary<int, int> monDdcPending = new Dictionary<int, int>();
+        System.Windows.Forms.Timer monDdcTimer;
+        bool monFilling, monDdcBusy;
+        int monTarget = -1;        // the picked display (index into monList), -1 = the one GearDeck is on
+        List<Displays.Info> monList = new List<Displays.Info>();
+        bool monHooked;
+        // A change waiting for "Keep": everything goes back on its own if nobody confirms.
+        System.Windows.Forms.Timer monRevertTimer;
+        Displays.Snapshot monRevert;
+        string monRevertWhat;
+        int monRevertLeft;
+        static readonly string[] OriNames = { "Landscape", "Portrait", "Upside down", "Portrait flipped" };
+
+        void AddDisplayPicker(Panel p, int y)
+        {
+            p.Controls.Add(new Label { Text = "Display:", Font = Ui.Bold, Location = new Point(0, y + 6), Size = new Size(96, 26) });
+            for (int i = 0; i < 4; i++)
+            {
+                int idx = i;
+                var b = Ui.MakeButton("Display " + (i + 1), new Rectangle(100 + i * 128, y, 120, 34), false);
+                b.Font = Ui.Small;
+                b.Click += delegate { monTarget = idx; ShowMonitorInfo(); MonPickChanged(); };
+                b.Visible = false;
+                b.Tag = i;
+                monScreenBtns.Add(b);
+                p.Controls.Add(b);
+            }
+        }
+
+        void BuildMonitorPage(Panel p)
+        {
+            monInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 30), Size = new Size(650, 22), UseMnemonic = false };
+            p.Controls.Add(monInfo);
+            AddDisplayPicker(p, 56);
+
+            var card = new CardPanel { Bounds = new Rectangle(0, 100, 662, 214), Title = "Display" };
+            p.Controls.Add(card);
+            monWarn = new Label { Font = Ui.Small, ForeColor = Color.FromArgb(234, 179, 8), Location = new Point(90, 11), Size = new Size(382, 20), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
+            card.Controls.Add(monWarn);
+            var best = Ui.MakeButton("Best settings", new Rectangle(484, 6, 164, 30), true);
+            best.Font = Ui.Small;
+            best.Click += delegate { UseBestDisplaySettings(); };
+            card.Controls.Add(best);
+            string[] rows = { "Resolution", "Refresh rate", "Orientation", "Main display" };
+            for (int r = 0; r < rows.Length; r++)
+                card.Controls.Add(new Label { Text = rows[r], Font = Ui.Base, Location = new Point(14, 42 + r * 44), Size = new Size(124, 26) });
+            monResCombo = new FlatCombo { Location = new Point(140, 38), Width = 280 };
+            monResCombo.SelectedIndexChanged += delegate { if (!monFilling && monResCombo.SelectedIndex >= 0) SetResolution(monResVals[monResCombo.SelectedIndex]); };
+            card.Controls.Add(monResCombo);
+            for (int i = 0; i < monHzBtns.Length; i++)
+            {
+                var b = Ui.MakeButton("", new Rectangle(140 + i * 84, 80, 78, 32), false);
+                b.Font = Ui.Small;
+                b.Click += delegate { if (b.Tag is int) SetRefreshRate((int)b.Tag); };
+                b.Visible = false;
+                monHzBtns[i] = b;
+                card.Controls.Add(b);
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                int o = i;
+                var b = Ui.MakeButton(OriNames[i], new Rectangle(140 + i * 126, 124, 120, 32), false);
+                b.Font = Ui.Small;
+                b.Click += delegate { SetOrientation(o); };
+                monOriBtns[i] = b;
+                card.Controls.Add(b);
+            }
+            monMainBtn = Ui.MakeButton("Make this my main display", new Rectangle(140, 168, 230, 32), false);
+            monMainBtn.Font = Ui.Small;
+            monMainBtn.Click += delegate { SetMainDisplay(); };
+            card.Controls.Add(monMainBtn);
+            monMainNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(384, 174), Size = new Size(264, 22), UseMnemonic = false };
+            card.Controls.Add(monMainNote);
+
+            var hdr = new CardPanel { Bounds = new Rectangle(0, 324, 322, 92), Title = "HDR" };
+            p.Controls.Add(hdr);
+            monHdr = new ToggleSwitch { Text = "Use HDR", Font = Ui.Base, Location = new Point(14, 34), Size = new Size(200, 28) };
+            monHdr.CheckedChanged += delegate { if (!monFilling) SetHdr(monHdr.Checked); };
+            hdr.Controls.Add(monHdr);
+            monHdrNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 64), Size = new Size(300, 22), UseMnemonic = false };
+            hdr.Controls.Add(monHdrNote);
+
+            var more = new CardPanel { Bounds = new Rectangle(340, 324, 322, 92), Title = "Scale, night light, layout" };
+            p.Controls.Add(more);
+            more.Controls.Add(new Label { Text = "Windows keeps these in its own settings.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 32), Size = new Size(300, 20) });
+            var win = Ui.MakeButton("Windows display settings", new Rectangle(14, 54, 210, 30), false);
+            win.Font = Ui.Small;
+            win.Click += delegate { try { Process.Start("ms-settings:display"); } catch { SetStatus("Couldn't open Windows display settings."); } };
+            more.Controls.Add(win);
+
+            var pic = new CardPanel { Bounds = new Rectangle(0, 426, 662, 152), Title = "Monitor picture" };
+            p.Controls.Add(pic);
+            monDdcNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(180, 11), Size = new Size(468, 20), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
+            pic.Controls.Add(monDdcNote);
+            for (int i = 0; i < 7; i++)
+            {
+                int idx = i, col = i < 4 ? 0 : 1, row = i < 4 ? i : i - 4;
+                int x = 14 + col * 330, y = 38 + row * 28;
+                monDdcName[i] = new Label { Text = Ddc.Names[i], Font = Ui.Small, Location = new Point(x, y + 3), Size = new Size(86, 22) };
+                monDdc[i] = new FlatSlider { Bounds = new Rectangle(x + 86, y, 176, 26), Minimum = 0, Maximum = 100, SmallChange = 1, LargeChange = 10, TickFrequency = 25 };
+                monDdc[i].ValueChanged += delegate { DdcMoved(idx); };
+                monDdcVal[i] = new Label { Font = Ui.Small, Location = new Point(x + 266, y + 3), Size = new Size(48, 22), TextAlign = ContentAlignment.TopRight };
+                pic.Controls.Add(monDdcName[i]); pic.Controls.Add(monDdc[i]); pic.Controls.Add(monDdcVal[i]);
+            }
+            ShowMonitorInfo();
+        }
+
+        void BuildMonitorTestPage(Panel p)
+        {
+            monTestInfo = new Label
+            {
+                Text = "Tests fill the picked display. Click or press Space for the next screen, right-click to go back, Esc to stop.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 30), Size = new Size(650, 22), UseMnemonic = false
+            };
+            p.Controls.Add(monTestInfo);
+            AddDisplayPicker(p, 56);
+            string[] titles = { "Dead pixels", "Backlight & glow", "Color banding", "Black & white", "Sharpness", "Run all tests" };
+            string[] descs =
+            {
+                "Plain colors. Look for dots that stay lit, dark or one color.",
+                "Black and grays. In a dark room, look for glow and patches.",
+                "Gradients should look smooth, with every step visible.",
+                "Boxes near black and white. The more you can see, the better.",
+                "Fine lines and small text should look even and crisp.",
+                "Every test, one after another, on the picked display."
+            };
+            for (int i = 0; i < titles.Length; i++)
+            {
+                int idx = i;
+                var card = new CardPanel { Bounds = new Rectangle((i % 3) * 224, 106 + (i / 3) * 128, 214, 120), Title = titles[i] };
+                card.Controls.Add(new Label { Text = descs[i], Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 32), Size = new Size(188, 44), UseMnemonic = false });
+                var go = Ui.MakeButton("Start", new Rectangle(14, 78, 90, 32), i == titles.Length - 1);
+                go.Font = Ui.Small;
+                go.Click += delegate { RunScreenTest(idx); };
+                card.Controls.Add(go);
+                p.Controls.Add(card);
+            }
+        }
+
+        void RefreshMonitorPage()
+        {
+            if (!monHooked)
+            {
+                monHooked = true;
+                Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaysChanged;
+            }
+            ShowMonitorInfo();
+            if (curPage == PageMon) ReadDdc();
+            if (curPage == PageMonOsd) ReadOsd();
+        }
+
+        void OnDisplaysChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            // A monitor plugged in, swapped or moved: show it, and read its own menu again when that tab is open.
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    string before = MonSignature();
+                    ShowMonitorInfo();
+                    bool changed = MonSignature() != before;
+
+                    if (changed && curPage == PageMonOsd) ReadOsd(true);
+                }));
+            }
+            catch { }
+        }
+
+        string MonSignature()
+        {
+            return string.Join("|", monList.Select(x => x.Device + "/" + x.Monitor).ToArray());
+        }
+
+
+        int MonHere()
+        {
+            Screen here;
+            try { here = Screen.FromControl(this); } catch { here = Screen.PrimaryScreen; }
+            return Math.Max(0, monList.FindIndex(m => m.Device == here.DeviceName));
+        }
+
+        Displays.Info MonPicked()
+        {
+            if (monList.Count == 0) return null;
+            int t = monTarget >= 0 && monTarget < monList.Count ? monTarget : MonHere();
+            return t < monList.Count ? monList[t] : null;
+        }
+
+        void ShowMonitorInfo()
+        {
+            if (monInfo == null) return;
+            try { monList = Displays.All(); } catch { monList = new List<Displays.Info>(); }
+            int hereIdx = MonHere();
+            if (monTarget >= monList.Count) monTarget = -1;
+            int target = monTarget >= 0 ? monTarget : hereIdx;
+            var m = MonPicked();
+            bool busy = monRevert != null;
+
+            foreach (var b in monScreenBtns)
+            {
+                int i = (int)b.Tag;
+                b.Visible = i < monList.Count;
+                if (!b.Visible) continue;
+                b.Text = "Display " + monList[i].Number + (i == hereIdx ? " (here)" : "");
+                StyleSel(b, i == target);
+            }
+            if (m == null) { monInfo.Text = "Couldn't read your displays."; return; }
+            monInfo.Text = (m.Monitor ?? "Display " + m.Number) + "  ·  " + m.Short + "  ·  " + m.Bits + "-bit color" + (m.Screen.Primary ? "  ·  main display" : "");
+
+            monFilling = true;
+            try
+            {
+                // Resolution
+                monResVals = m.Resolutions;
+                monResCombo.Items.Clear();
+                for (int i = 0; i < monResVals.Count; i++)
+                    monResCombo.Items.Add(monResVals[i].Width + " × " + monResVals[i].Height + (i == 0 ? "  (best)" : ""));
+                monResCombo.SelectedIndex = monResVals.FindIndex(s => s.Width == m.NativeW && s.Height == m.NativeH);
+                monResCombo.Enabled = !busy;
+
+                // Refresh rate: the fastest six at this resolution
+                var rates = m.Rates.OrderByDescending(r => r).Take(monHzBtns.Length).OrderBy(r => r).ToList();
+                for (int i = 0; i < monHzBtns.Length; i++)
+                {
+                    var b = monHzBtns[i];
+                    b.Visible = i < rates.Count;
+                    if (!b.Visible) continue;
+                    b.Tag = rates[i];
+                    b.Text = rates[i] + " Hz";
+                    b.Enabled = !busy;
+                    StyleSel(b, rates[i] == m.Hz);
+                }
+                monWarn.Text = m.MaxHz > m.Hz + 1 ? "Runs at " + m.Hz + " Hz but can do " + m.MaxHz + " Hz" : "";
+
+                for (int i = 0; i < 4; i++) { monOriBtns[i].Enabled = !busy; StyleSel(monOriBtns[i], m.Orientation == i); }
+
+                bool main = m.Screen.Primary;
+                monMainBtn.Enabled = !main && !busy && monList.Count > 1;
+                monMainNote.Text = main ? "This is your main display." : monList.Count > 1 ? "Taskbar and new windows open here." : "";
+
+                monHdr.Checked = m.HdrOn;
+                monHdr.Enabled = m.HdrSupported && !busy;
+                monHdrNote.Text = !m.HdrSupported ? "This display doesn't offer HDR." : m.HdrOn ? "HDR is on." : "HDR is off.";
+            }
+            finally { monFilling = false; }
+
+            if (navButtons != null && navButtons.Length > 3 && hereIdx < monList.Count)
+            {
+                string sub = monList[hereIdx].Short;
+                if (navButtons[3].Sub != sub) { navButtons[3].Sub = sub; navButtons[3].Invalidate(); }
+            }
+        }
+
+        static void StyleSel(Button b, bool on)
+        {
+            b.BackColor = on ? Ui.Accent : Ui.ButtonBg;
+            b.ForeColor = on ? Color.White : Ui.ButtonText;
+            b.FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+        }
+
+        // ---- changes that could leave a black screen: try, then wait 15 seconds for Confirm
+        void TryDisplayChange(string what, Func<int> change)
+        {
+            if (monRevert != null) return;
+            var snap = Displays.Save();
+            int r;
+            try { r = change(); } catch { r = -1; }
+            if (r != 0) { try { Displays.Restore(snap); } catch { } SetStatus("Windows didn't accept that (" + what + "). Nothing was changed."); ShowMonitorInfo(); return; }
+            monRevert = snap;
+            monRevertWhat = what;
+            monRevertLeft = 15;
+            if (monRevertTimer == null)
+            {
+                monRevertTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+                monRevertTimer.Tick += delegate { MonRevertTick(); };
+            }
+            ShowConfirmBox("Keep " + what + "?", "", "Keep", () =>
+            {
+                monRevertTimer.Stop();
+                monRevert = null;
+                SetStatus("Kept: " + monRevertWhat + ".");
+                ShowMonitorInfo();
+            });
+            SetStatus("Keep " + what + "? Click Confirm (bottom right) within 15 s, or it goes back.");
+            monRevertTimer.Start();
+            ShowMonitorInfo();
+        }
+
+        void MonRevertTick()
+        {
+            if (monRevert == null) { monRevertTimer.Stop(); return; }
+            monRevertLeft--;
+            bool cancelled = confirmBtn != null && !confirmBtn.Visible;
+            if (monRevertLeft > 0 && !cancelled)
+            {
+                SetStatus("Keep " + monRevertWhat + "? Click Confirm (bottom right) within " + monRevertLeft + " s, or it goes back.");
+                return;
+            }
+            MonRevertNow();
+        }
+
+        void MonRevertNow()
+        {
+            if (monRevert == null) return;
+            if (monRevertTimer != null) monRevertTimer.Stop();
+            var snap = monRevert;
+            monRevert = null;
+            CloseConfirmBox();
+            int r = -1;
+            try { r = Displays.Restore(snap); } catch { }
+            SetStatus(r == 0 ? "Put your displays back the way they were." : "Couldn't put everything back. Check Windows display settings.");
+            if (!IsDisposed) ShowMonitorInfo();
+        }
+
+        // Best settings: every display at its sharpest resolution and the fastest refresh rate it has there (one change, one Keep).
+        void UseBestDisplaySettings()
+        {
+            ShowMonitorInfo();
+            var plan = new List<object[]>();   // { device, width, height, Hz, display number }
+            foreach (var m in monList)
+            {
+                var res = m.Resolutions;
+                if (res.Count == 0) continue;
+                var s = res[0];
+                var rates = m.Modes.Where(x => x[0] == s.Width && x[1] == s.Height).Select(x => x[2]).ToList();
+                int hz = rates.Count > 0 ? rates.Max() : m.Hz;
+                if (s.Width == m.NativeW && s.Height == m.NativeH && hz == m.Hz) continue;
+                plan.Add(new object[] { m.Device, s.Width, s.Height, hz, m.Number });
+            }
+            if (plan.Count == 0)
+            {
+                SetStatus("Already at the best settings: " + string.Join(", ", monList.Select(m => "display " + m.Number + " " + m.Short.Replace("  ·  ", " at "))) + ".");
+                return;
+            }
+            string what = string.Join(", ", plan.Select(p => "display " + p[4] + " at " + p[1] + " × " + p[2] + ", " + p[3] + " Hz"));
+            TryDisplayChange(what, () =>
+            {
+                foreach (var p in plan)
+                {
+                    int r = Displays.SetMode((string)p[0], (int)p[1], (int)p[2], (int)p[3]);
+                    if (r != 0) return r;
+                }
+                return 0;
+            });
+        }
+
+        void SetResolution(Size s)
+        {
+            var m = MonPicked();
+            if (m == null || (s.Width == m.NativeW && s.Height == m.NativeH)) return;
+            // keep the refresh rate if this resolution has it, else the fastest it has
+            var rates = m.Modes.Where(x => x[0] == s.Width && x[1] == s.Height).Select(x => x[2]).ToList();
+            int hz = rates.Contains(m.Hz) ? m.Hz : rates.Count > 0 ? rates.Max() : m.Hz;
+            string dev = m.Device;
+            TryDisplayChange(s.Width + " × " + s.Height + " at " + hz + " Hz", () => Displays.SetMode(dev, s.Width, s.Height, hz));
+        }
+
+        void SetRefreshRate(int hz)
+        {
+            var m = MonPicked();
+            if (m == null || hz == m.Hz) return;
+            string dev = m.Device; int w = m.NativeW, h = m.NativeH;
+            TryDisplayChange(hz + " Hz", () => Displays.SetMode(dev, w, h, hz));
+        }
+
+        void SetOrientation(int o)
+        {
+            var m = MonPicked();
+            if (m == null || o == m.Orientation) return;
+            string dev = m.Device;
+            TryDisplayChange(OriNames[o].ToLowerInvariant(), () => Displays.SetOrientation(dev, o));
+        }
+
+        void SetMainDisplay()
+        {
+            var m = MonPicked();
+            if (m == null || m.Screen.Primary) return;
+            string dev = m.Device;
+            TryDisplayChange("display " + m.Number + " as the main display", () => Displays.SetPrimary(dev));
+        }
+
+        void SetHdr(bool on)
+        {
+            var m = MonPicked();
+            if (m == null || !m.HdrSupported) return;
+            bool ok = false;
+            try { ok = Displays.SetHdr(m, on); } catch { }
+            SetStatus(ok ? "HDR turned " + (on ? "on" : "off") + " on display " + m.Number + "." : "Windows didn't change HDR on this display.");
+            ShowMonitorInfo();
+        }
+
+        // ---- the monitor's own settings (DDC/CI): read in the background, changes sent shortly after the slider stops
+        void ReadDdc()
+        {
+            var m = MonPicked();
+            if (m == null || monDdcNote == null) return;
+            int gen = ++monDdcGen;
+            var bounds = m.Screen.Bounds;
+            monDdcNote.Text = "Reading the monitor...";
+            for (int i = 0; i < 7; i++) monDdc[i].Enabled = false;
+            int[][] vals = null;
+            RunInBackground(() => { try { vals = Ddc.ReadAll(bounds); } catch { vals = null; } }, () =>
+            {
+                if (gen != monDdcGen) return;
+                monDdcMax = vals ?? new int[7][];
+                int found = 0;
+                monFilling = true;
+                try
+                {
+                    for (int i = 0; i < 7; i++)
+                    {
+                        var v = monDdcMax[i];
+                        bool has = v != null;
+                        monDdc[i].Enabled = has;
+                        monDdcName[i].ForeColor = has ? Ui.Text : Ui.Muted;
+                        if (!has) { monDdcVal[i].Text = "—"; continue; }
+                        found++;
+                        monDdc[i].Maximum = v[1];
+                        monDdc[i].TickFrequency = Math.Max(1, v[1] / 4);
+                        monDdc[i].LargeChange = Math.Max(1, v[1] / 10);
+                        monDdc[i].Value = v[0];
+                        monDdcVal[i].Text = v[0].ToString();
+                    }
+                }
+                finally { monFilling = false; }
+                monDdcNote.Text = found > 0 ? "Changes the monitor itself, like its own buttons do." : "Not available: turn on DDC/CI in the monitor's own menu.";
+            });
+        }
+
+        void DdcMoved(int i)
+        {
+            if (monFilling || monDdcMax[i] == null) return;
+            monDdcVal[i].Text = monDdc[i].Value.ToString();
+            monDdcPending[i] = monDdc[i].Value;
+            if (monDdcTimer == null)
+            {
+                monDdcTimer = new System.Windows.Forms.Timer { Interval = 250 };
+                monDdcTimer.Tick += delegate { SendDdc(); };
+            }
+            monDdcTimer.Stop();
+            monDdcTimer.Start();
+        }
+
+        void SendDdc()
+        {
+            if (monDdcBusy) return;   // the tick comes again
+            monDdcTimer.Stop();
+            var m = MonPicked();
+            if (m == null || monDdcPending.Count == 0) return;
+            var work = monDdcPending.ToList();
+            monDdcPending.Clear();
+            var bounds = m.Screen.Bounds;
+            monDdcBusy = true;
+            bool ok = true;
+            RunInBackground(() => { foreach (var kv in work) { try { ok &= Ddc.Set(bounds, Ddc.Codes[kv.Key], kv.Value); } catch { ok = false; } } }, () =>
+            {
+                monDdcBusy = false;
+                if (!ok) SetStatus("The monitor didn't take the change.");
+                else ScheduleMonitorSave(bounds);
+                if (monDdcPending.Count > 0) monDdcTimer.Start();
+            });
+        }
+
+        // ---- Monitor menu: every setting the monitor says DDC/CI can change (its own on-screen menu)
+        Label osdInfo, osdNote;
+        CardPanel osdCard;
+        Button osdMore, osdBest;
+        List<KeyValuePair<byte, int>> osdUndo;   // what Best settings changed, to put back
+        System.Windows.Forms.Timer monSaveTimer;
+        Rectangle monSaveBounds;
+        List<Ddc.Feature> osdList = new List<Ddc.Feature>();
+        readonly List<Control> osdRows = new List<Control>();
+        int osdGen, osdPage;
+        string osdModel;
+        readonly Dictionary<byte, int> osdPending = new Dictionary<byte, int>();
+        System.Windows.Forms.Timer osdTimer;
+        bool osdBusy;
+        const int OsdPerPage = 24;
+
+        void BuildMonitorOsdPage(Panel p)
+        {
+            osdInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 30), Size = new Size(650, 22), UseMnemonic = false };
+            p.Controls.Add(osdInfo);
+            AddDisplayPicker(p, 56);
+            osdCard = new CardPanel { Bounds = new Rectangle(0, 100, 662, 478), Title = "Monitor menu" };
+            p.Controls.Add(osdCard);
+            osdNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 452), Size = new Size(634, 20), UseMnemonic = false, AutoEllipsis = true };
+            osdCard.Controls.Add(osdNote);
+            osdBest = Ui.MakeButton("Best settings", new Rectangle(330, 6, 126, 30), true);
+            osdBest.Font = Ui.Small;
+            osdBest.Click += delegate { if (osdUndo != null) OsdUndoBest(); else OsdBestSettings(); };
+            osdCard.Controls.Add(osdBest);
+            var again = Ui.MakeButton("Read again", new Rectangle(462, 6, 92, 30), false);
+            again.Font = Ui.Small;
+            again.Click += delegate { osdFresh = true; ReadOsd(); };
+            osdCard.Controls.Add(again);
+            osdMore = Ui.MakeButton("More", new Rectangle(560, 6, 88, 30), false);
+            osdMore.Font = Ui.Small;
+            osdMore.Visible = false;
+            osdMore.Click += delegate { osdPage++; ShowOsdRows(); };
+            osdCard.Controls.Add(osdMore);
+        }
+
+        void MonPickChanged()
+        {
+            if (curPage == PageMonOsd) ReadOsd(); else ReadDdc();
+        }
+
+        void ReadOsd() { ReadOsd(false); }
+        void ReadOsd(bool quiet)
+        {
+
+            var m = MonPicked();
+            if (m == null || osdCard == null) return;
+            if (quiet && (osdBusy || osdPending.Count > 0)) return;   // the send re-reads when it's done
+            // the same monitor as on screen: keep its rows while the values refresh
+            if (!quiet && !osdFresh && osdList.Count > 0 && osdKey == (m.Monitor ?? m.Device)) quiet = true;
+            osdKey = m.Monitor ?? m.Device;
+            int gen = ++osdGen;
+            var bounds = m.Screen.Bounds;
+            osdInfo.Text = (m.Monitor ?? "Display " + m.Number) + "  ·  the monitor's own menu, over DDC/CI";
+            osdNote.Text = "Reading the monitor's menu...";
+            if (!quiet)
+            {
+                SetOsdUndo(null);
+                osdList = new List<Ddc.Feature>();
+                osdPage = 0;
+                ShowOsdRows();
+            }
+            List<Ddc.Feature> list = null;
+            string model = null;
+            string key = m.Monitor ?? m.Device;
+            bool fresh = osdFresh;
+            osdFresh = false;
+            RunInBackground(() => { try { list = Ddc.ReadMenu(bounds, key, fresh, out model); } catch { list = null; } }, () =>
+            {
+                if (gen != osdGen) return;
+                osdList = list ?? new List<Ddc.Feature>();
+                osdModel = model;
+                if (!string.IsNullOrEmpty(model)) osdInfo.Text = model + "  ·  display " + m.Number + "  ·  the monitor's own menu, over DDC/CI";
+                osdNote.Text = osdList.Count > 0 ? "Changes the monitor itself, like its own buttons do." : "Not available: turn on DDC/CI in the monitor's own menu.";
+                ShowOsdRows();
+            });
+        }
+
+        void ClearOsdRows()
+        {
+            foreach (var c in osdRows)
+            {
+                osdCard.Controls.Remove(c);
+                zoomBase.Remove(c); zoomFont.Remove(c); zoomHooked.Remove(c);
+                c.Dispose();
+            }
+            osdRows.Clear();
+        }
+
+        void ShowOsdRows()
+        {
+            ClearOsdRows();
+            int pagesCount = Math.Max(1, (osdList.Count + OsdPerPage - 1) / OsdPerPage);
+            if (osdPage >= pagesCount) osdPage = 0;
+            osdMore.Visible = pagesCount > 1;
+            osdMore.Text = "More (" + (osdPage + 1) + "/" + pagesCount + ")";
+            var shown = osdList.Skip(osdPage * OsdPerPage).Take(OsdPerPage).ToList();
+            var add = new List<Control>();
+            for (int i = 0; i < shown.Count; i++)
+            {
+                var f = shown[i];
+                int col = i / 12, row = i % 12;
+                int x = 14 + col * 324, y = 42 + row * 34;
+                var name = new Label { Text = f.Name, Font = Ui.Small, ForeColor = f.Maker ? Ui.Muted : Ui.Text, Location = new Point(x, y + 5), Size = new Size(124, 22), UseMnemonic = false, AutoEllipsis = true };
+                add.Add(name);
+                if (f.Action)
+                {
+                    var b = Ui.MakeButton(f.Code == 0x04 ? "Reset everything" : "Reset", new Rectangle(x + 128, y, 150, 30), false);
+                    b.Font = Ui.Small;
+                    b.Click += delegate { OsdAction(f); };
+                    add.Add(b);
+                }
+                else if (f.Values != null)
+                {
+                    var combo = new FlatCombo { Location = new Point(x + 128, y), Width = 172, Font = Ui.Small };
+                    var vals = new List<int>(f.Values);
+                    if (!vals.Contains(f.Cur)) vals.Add(f.Cur);
+                    foreach (int v in vals) combo.Items.Add(f.ValueName(v));
+                    combo.SelectedIndex = vals.IndexOf(f.Cur);
+                    combo.SelectedIndexChanged += delegate
+                    {
+                        if (combo.SelectedIndex < 0) return;
+                        int v = vals[combo.SelectedIndex];
+                        if (v == f.Cur) return;
+                        if (f.Risky) OsdAskInput(f, v, combo, vals);
+                        else { f.Cur = v; OsdQueue(f.Code, v, true); }
+                    };
+                    add.Add(combo);
+                }
+                else
+                {
+                    var val = new Label { Text = f.Cur.ToString(), Font = Ui.Small, Location = new Point(x + 258, y + 5), Size = new Size(44, 22), TextAlign = ContentAlignment.TopRight };
+                    var s = new FlatSlider { Bounds = new Rectangle(x + 128, y + 2, 132, 26), Minimum = 0, Maximum = f.Max, SmallChange = 1, LargeChange = Math.Max(1, f.Max / 10), TickFrequency = Math.Max(1, f.Max / 4), Value = Math.Min(f.Cur, f.Max) };
+                    s.ValueChanged += delegate { val.Text = s.Value.ToString(); f.Cur = s.Value; OsdQueue(f.Code, s.Value, false); };
+                    add.Add(s); add.Add(val);
+                }
+            }
+            if (osdList.Count == 0 && osdNote.Text.StartsWith("Not available"))
+            {
+                add.Add(new Label
+                {
+                    Text = "Your monitor didn't answer. Most monitors have a DDC/CI setting in their own menu (often under System or Setup): turn it on, then press Read again.",
+                    Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 44), Size = new Size(620, 44), UseMnemonic = false
+                });
+            }
+            foreach (var c in add) { osdRows.Add(c); osdCard.Controls.Add(c); }
+        }
+
+        // Switching input shows the other device: the way back is the monitor's own buttons.
+        void OsdAskInput(Ddc.Feature f, int v, FlatCombo combo, List<int> vals)
+        {
+            int old = f.Cur;
+            monFilling = true;
+            try { combo.SelectedIndex = vals.IndexOf(old); } finally { monFilling = false; }
+            ShowConfirmBox("Switch to " + f.ValueName(v) + "?",
+                "The monitor will show what's plugged into " + f.ValueName(v) + " instead of this PC. To come back, use the monitor's own buttons.",
+                "Switch", () => { f.Cur = v; OsdQueue(f.Code, v, true); ShowOsdRows(); });
+        }
+
+        void OsdAction(Ddc.Feature f)
+        {
+            bool all = f.Code == 0x04;
+            ShowConfirmBox(all ? "Factory reset the monitor?" : "Reset the monitor's colors?",
+                all ? "Every setting in the monitor's own menu goes back to how it came from the factory." : "The monitor's color settings go back to how they came from the factory.",
+                "Reset", () => { OsdQueue(f.Code, 1, true); osdResetAfter = true; });
+        }
+        bool osdResetAfter, osdFresh;
+        string osdKey;
+
+        void ScheduleMonitorSave(Rectangle bounds)
+        {
+            monSaveBounds = bounds;
+            if (monSaveTimer == null)
+            {
+                monSaveTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+                monSaveTimer.Tick += delegate
+                {
+                    monSaveTimer.Stop();
+                    var b = monSaveBounds;
+                    RunInBackground(() => { try { Ddc.Save(b); } catch { } }, () => { });
+                };
+            }
+            monSaveTimer.Stop();
+            monSaveTimer.Start();
+        }
+
+        void SetOsdUndo(List<KeyValuePair<byte, int>> undo)
+        {
+            osdUndo = undo;
+            if (osdBest != null) osdBest.Text = undo != null ? "Undo best" : "Best settings";
+        }
+
+        // Best settings: accurate, neutral color from what this monitor offers (6500 K white, saturation, hue,
+        // color tuning and black levels in the middle), then the sharpest resolution and fastest refresh rate.
+        // Brightness, contrast and sharpness depend on the room and the maker, so they stay as they are.
+        void OsdBestSettings()
+        {
+            if (osdList.Count == 0) { SetStatus("Read the monitor's menu first (turn on DDC/CI in its own menu)."); UseBestDisplaySettings(); return; }
+            var plan = new List<KeyValuePair<Ddc.Feature, int>>();
+            Func<byte, Ddc.Feature> get = c => osdList.FirstOrDefault(x => x.Code == c && !x.Action && x.Cur >= 0);
+            var temp = get(0x14);
+            bool d65 = temp != null && temp.Values != null && temp.Values.Contains(5);
+            if (d65 && temp.Cur != 5) plan.Add(new KeyValuePair<Ddc.Feature, int>(temp, 5));
+            // with no 6500 K choice, even color gains are the neutral white
+            if (!d65)
+                foreach (byte c in new byte[] { 0x16, 0x18, 0x1A })
+                {
+                    var f = get(c);
+                    if (f != null && f.Values == null && f.Cur != f.Max) plan.Add(new KeyValuePair<Ddc.Feature, int>(f, f.Max));
+                }
+            foreach (byte c in new byte[] { 0x8A, 0x90, 0x6C, 0x6E, 0x70, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0 })
+            {
+                var f = get(c);
+                if (f == null || f.Values != null || f.Max < 2) continue;
+                int mid = (f.Max + 1) / 2;
+                if (f.Cur != mid) plan.Add(new KeyValuePair<Ddc.Feature, int>(f, mid));
+            }
+            if (plan.Count == 0) { SetStatus("The monitor's colors are already at the best settings."); UseBestDisplaySettings(); return; }
+            string what = string.Join(", ", plan.Select(p => p.Key.Name + " " + (p.Key.Values != null ? p.Key.ValueName(p.Key.Cur) + " → " + p.Key.ValueName(p.Value) : p.Key.Cur + " → " + p.Value)).ToArray());
+            ShowConfirmBox("Use the best settings?",
+                "Accurate, neutral colors: " + what + ". Brightness, contrast and sharpness stay as they are. Then the sharpest resolution and fastest refresh rate.",
+                "Use them", () =>
+                {
+                    var undo = plan.Select(p => new KeyValuePair<byte, int>(p.Key.Code, p.Key.Cur)).ToList();
+                    foreach (var p in plan) { p.Key.Cur = p.Value; osdPending[p.Key.Code] = p.Value; }
+                    SetOsdUndo(undo);
+                    ShowOsdRows();
+                    OsdQueue(plan[0].Key.Code, plan[0].Value, true);
+                    UseBestDisplaySettings();
+                });
+        }
+
+        void OsdUndoBest()
+        {
+            var undo = osdUndo;
+            SetOsdUndo(null);
+            if (undo == null || undo.Count == 0) return;
+            foreach (var u in undo)
+            {
+                var f = osdList.FirstOrDefault(x => x.Code == u.Key);
+                if (f != null) f.Cur = u.Value;
+                osdPending[u.Key] = u.Value;
+            }
+            ShowOsdRows();
+            OsdQueue(undo[0].Key, undo[0].Value, true);
+            SetStatus("Put the monitor's colors back.");
+        }
+
+        void OsdQueue(byte code, int value, bool now)
+        {
+
+            if (monFilling) return;
+            osdPending[code] = value;
+            if (osdTimer == null)
+            {
+                osdTimer = new System.Windows.Forms.Timer { Interval = 250 };
+                osdTimer.Tick += delegate { SendOsd(); };
+            }
+            osdTimer.Stop();
+            if (now) SendOsd(); else osdTimer.Start();
+        }
+
+        void SendOsd()
+        {
+            if (osdBusy) { osdTimer.Start(); return; }
+            osdTimer.Stop();
+            var m = MonPicked();
+            if (m == null || osdPending.Count == 0) return;
+            var work = osdPending.ToList();
+            osdPending.Clear();
+            var bounds = m.Screen.Bounds;
+            osdBusy = true;
+            bool ok = true;
+            var feats = osdList.GroupBy(x => x.Code).ToDictionary(g => g.Key, g => g.First());
+            string msg = null;
+            bool reread = false;
+            RunInBackground(() =>
+            {
+                foreach (var kv in work)
+                {
+                    Ddc.Feature ft;
+                    feats.TryGetValue(kv.Key, out ft);
+                    string nm = ft != null ? ft.Name : "The setting";
+                    bool list = ft != null && ft.Values != null;
+                    if (ft != null && ft.Action) { try { ok &= Ddc.Set(bounds, kv.Key, kv.Value); } catch { ok = false; } continue; }
+                    int got;
+                    try { got = Ddc.SetAndCheck(bounds, kv.Key, kv.Value, list); } catch { got = -2; }
+
+                    string want = list ? ft.ValueName(kv.Value) : kv.Value.ToString();
+                    if (got == -2) { ok = false; msg = "The monitor didn't answer when changing " + nm + ". Is DDC/CI on in its menu?"; }
+                    else if (got == -1 || got == kv.Value) msg = nm + " set to " + want + " on the monitor.";
+                    else
+                    {
+                        ok = false;
+                        msg = "The monitor ignored " + nm + " (it stayed at " + (list ? ft.ValueName(got) : got.ToString()) + "). It may be locked in this picture mode or by another setting.";
+                        if (ft != null) ft.Cur = got;
+                        reread = true;
+                    }
+                    if (list) reread = true;
+                }
+            }, () =>
+            {
+                osdBusy = false;
+                if (msg != null) SetStatus(msg); else if (!ok) SetStatus("The monitor didn't take the change.");
+                if (!osdResetAfter) ScheduleMonitorSave(bounds);
+                if (osdPending.Count > 0) osdTimer.Start();
+                else if (reread && !osdResetAfter && curPage == PageMonOsd) ReadOsd(true);   // a mode change can change other settings too
+                if (osdResetAfter)
+                {
+                    osdResetAfter = false;
+                    SetStatus(ok ? "The monitor was reset." : "The monitor didn't take the reset.");
+                    var t = new System.Windows.Forms.Timer { Interval = 1500 };
+                    t.Tick += delegate { t.Stop(); t.Dispose(); if (curPage == PageMonOsd) ReadOsd(); };
+                    t.Start();
+                }
+            });
+        }
+
+        void RunScreenTest(int which)
+        {
+            ShowMonitorInfo();
+            var m = MonPicked();
+            var scr = m != null ? m.Screen : Screen.FromControl(this);
+
+            var names = new List<string>();
+            var steps = new List<Action<Graphics, Rectangle>>();
+            Action<string, Action<Graphics, Rectangle>> add = (n, s) => { names.Add(n); steps.Add(s); };
+            if (which == 0 || which == 5)
+            {
+                add("Black", ScreenTest.Solid(Color.Black)); add("White", ScreenTest.Solid(Color.White));
+                add("Red", ScreenTest.Solid(Color.FromArgb(255, 0, 0))); add("Green", ScreenTest.Solid(Color.FromArgb(0, 255, 0)));
+                add("Blue", ScreenTest.Solid(Color.FromArgb(0, 0, 255))); add("Cyan", ScreenTest.Solid(Color.FromArgb(0, 255, 255)));
+                add("Magenta", ScreenTest.Solid(Color.FromArgb(255, 0, 255))); add("Yellow", ScreenTest.Solid(Color.FromArgb(255, 255, 0)));
+            }
+            if (which == 1 || which == 5)
+            {
+                add("Black (backlight glow)", ScreenTest.Solid(Color.Black));
+                add("Dark gray 10%", ScreenTest.Solid(Color.FromArgb(26, 26, 26)));
+                add("Gray 25%", ScreenTest.Solid(Color.FromArgb(64, 64, 64)));
+                add("Gray 50%", ScreenTest.Solid(Color.FromArgb(128, 128, 128)));
+            }
+            if (which == 2 || which == 5)
+            {
+                add("Gray gradient", ScreenTest.Gradient(Color.White)); add("Red gradient", ScreenTest.Gradient(Color.FromArgb(255, 0, 0)));
+                add("Green gradient", ScreenTest.Gradient(Color.FromArgb(0, 255, 0))); add("Blue gradient", ScreenTest.Gradient(Color.FromArgb(0, 0, 255)));
+            }
+            if (which == 3 || which == 5) { add("Black level", ScreenTest.Levels(true)); add("White level", ScreenTest.Levels(false)); }
+            if (which == 4 || which == 5) add("Sharpness", ScreenTest.Sharpness());
+
+            var f = new ScreenTest(scr.Bounds, names.ToArray(), steps.ToArray());
+            f.Show(this);
+            f.Activate();
         }
 
         // ---------------- Nintendo Switch controllers
@@ -11447,6 +13045,7 @@ namespace MouseSettingsApp
                 StartLogiSearch();
             }
             if (index == PageAuto) FillPrograms();
+            if (index == PageMon || index == PageMonTest || index == PageMonOsd) RefreshMonitorPage();
             if (index == PageTest) tester.Focus();
             if (index == PageKeys) { keyTester.Focus(); UpdateKeyInfo(); }
         }
@@ -12534,9 +14133,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.1";
+        public const string Version = "1.8.2";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Make the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab with start, full-at, lowest and highest output for both sticks and triggers, and a graph of what the game gets. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "New Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
