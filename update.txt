@@ -1,7 +1,7 @@
-version=1.6
-notes=Switch profiles from anywhere, even in games: Ctrl+Alt+1 to 9 (Profiles page). Back up all your GearDeck settings to one file and restore them on any PC (Profiles page). New Check stick drift button on the controller Test tab: hands off for 3 seconds and it tells you if a stick drifts and what to do.
-GearDeck.cs=5737838a522bee82b6bbc27036c84c3b6541c464286e69583a4534a475d279ab
+version=1.6.1
+notes=Keyboard page: GearDeck now recognises Wooting, Razer, Corsair, SteelSeries, Logitech, ASUS ROG and Keychron keyboards, and its button opens that maker's official app, where 8K polling is set. GravaStar keyboards still change polling right inside GearDeck.
+GearDeck.cs=735854eeafc49ac47920076365790f8e79dd2e44fa3ea153677146d707c307a4
 GearDeck.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=5737838a522bee82b6bbc27036c84c3b6541c464286e69583a4534a475d279ab
+MouseSettings.cs=735854eeafc49ac47920076365790f8e79dd2e44fa3ea153677146d707c307a4
 MouseSettings.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
