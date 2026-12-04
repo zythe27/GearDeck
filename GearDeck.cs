@@ -23,9 +23,110 @@ using Microsoft.Win32;
 
 namespace MouseSettingsApp
 {
+    // ------------------------------------------------------------------ Taskbar identity
+    // GearDeck runs inside powershell.exe, so without its own app ID Windows puts it under the PowerShell
+    // taskbar button and icon. The same ID goes on the process, the window and the shortcuts.
+    static class AppId
+    {
+        public const string Id = "GearDeck.App";
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern int SetCurrentProcessExplicitAppUserModelID(string id);
+        [DllImport("shell32.dll")]
+        static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid riid, out IPropertyStore store);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern int SHGetPropertyStoreFromParsingName(string path, IntPtr bc, int flags, ref Guid riid, out IPropertyStore store);
+        [DllImport("ole32.dll")]
+        static extern int PropVariantClear(ref PropVariant pv);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct PropKey { public Guid fmtid; public int pid; public PropKey(Guid g, int p) { fmtid = g; pid = p; } }
+
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        struct PropVariant
+        {
+            [FieldOffset(0)] public ushort vt;
+            [FieldOffset(8)] public IntPtr p;
+            public static PropVariant Str(string v) { var r = new PropVariant(); r.vt = 31; r.p = Marshal.StringToCoTaskMemUni(v); return r; }
+        }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore
+        {
+            int GetCount(out uint count);
+            int GetAt(uint i, out PropKey key);
+            int GetValue(ref PropKey key, out PropVariant v);
+            int SetValue(ref PropKey key, ref PropVariant v);
+            int Commit();
+        }
+
+        static readonly Guid AumGroup = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        static PropKey KeyId { get { return new PropKey(AumGroup, 5); } }
+        static PropKey KeyRelaunchCommand { get { return new PropKey(AumGroup, 2); } }
+        static PropKey KeyRelaunchIcon { get { return new PropKey(AumGroup, 3); } }
+        static PropKey KeyRelaunchName { get { return new PropKey(AumGroup, 4); } }
+        static Guid StoreIid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+
+        static void Set(IPropertyStore st, PropKey key, string value)
+        {
+            var v = PropVariant.Str(value);
+            try { st.SetValue(ref key, ref v); } finally { PropVariantClear(ref v); }
+        }
+
+        public static void ForProcess() { try { SetCurrentProcessExplicitAppUserModelID(Id); } catch { } }
+
+        // The window: its ID, plus what a pinned taskbar button starts and shows.
+        public static void ForWindow(IntPtr hwnd)
+        {
+            try
+            {
+                IPropertyStore st;
+                if (SHGetPropertyStoreForWindow(hwnd, ref StoreIid, out st) != 0 || st == null) return;
+                try
+                {
+                    Set(st, KeyRelaunchCommand, "\"" + Store.PowerShellExe + "\" " + Store.LauncherArgs(Store.InstalledLauncher, null));
+                    Set(st, KeyRelaunchIcon, ThemeIcon.PathOrDefault + ",0");
+                    Set(st, KeyRelaunchName, "GearDeck");
+                    Set(st, KeyId, Id);
+                }
+                finally { Marshal.ReleaseComObject(st); }
+            }
+            catch { }
+        }
+
+        // A shortcut: give it the same ID so the Start menu, the taskbar and pins all match.
+        public static void ForShortcut(string lnk)
+        {
+            try
+            {
+                if (!File.Exists(lnk)) return;
+                IPropertyStore st;
+                if (SHGetPropertyStoreFromParsingName(lnk, IntPtr.Zero, 2, ref StoreIid, out st) != 0 || st == null) return;
+                try
+                {
+                    var key = KeyId; PropVariant cur;
+                    if (st.GetValue(ref key, out cur) == 0)
+                    {
+                        bool same = cur.vt == 31 && Marshal.PtrToStringUni(cur.p) == Id;
+                        PropVariantClear(ref cur);
+                        if (same) return;
+                    }
+                    Set(st, KeyId, Id);
+                    st.Commit();
+                }
+                finally { Marshal.ReleaseComObject(st); }
+            }
+            catch { }
+        }
+    }
+
     // ------------------------------------------------------------------ Windows calls
     static class Native
     {
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern void SHChangeNotify(int eventId, int flags, string item1, IntPtr item2);
+        public static void ShellChanged(string path) { try { SHChangeNotify(0x2000, 0x0005, path, IntPtr.Zero); } catch { } } // SHCNE_UPDATEITEM, SHCNF_PATHW
+
         [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
         public static extern bool SpiGetInt(uint action, uint param, ref int value, uint flags);
         [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
@@ -533,20 +634,58 @@ namespace MouseSettingsApp
         byte[] pendingBuf;
         bool beat;
 
-        public static GameSirPad Open()
+        // Where things are in this model's profile (0 = not known, left alone). Name, settings and the 16 main
+        // buttons are at the same places on every GameSir that answers here. Layouts as GameSir Connect and Stick Labs use them:
+        // Tarantula CE: 1935 bytes, 9 extra buttons of 169 from 176, triggers at 1697, sticks at 1761.
+        // G7 Pro 8K: 1070 bytes, 4 extra buttons of 169 from 176, triggers at 852, sticks at 916.
+        public int BackAt { get; private set; }      // L4, then R4 169 bytes later
+        public int TriggerAt { get; private set; }   // LT, then RT 32 bytes later
+        public int StickAt { get; private set; }     // left stick, then right stick 36 bytes later
+        public bool FullLayout { get { return BackAt > 0 && TriggerAt > 0; } }
+        static readonly string[] T3ceIds = { "103d", "10ff", "090d" };
+
+        void SetLayout(string pid)
+        {
+            string name;
+            if (T3ceIds.Contains(pid)) { BackAt = 176; TriggerAt = 1697; StickAt = 1761; }
+            else if (Supported.TryGetValue(pid, out name) && name.Contains("G7 Pro")) { BackAt = 176; TriggerAt = 852; StickAt = 916; }
+        }
+
+        public static GameSirPad Open() { return Open(false); }
+
+        // anyModel: also other GameSir controllers that talk the same way (only the first part of their profile is used).
+        public static GameSirPad Open(bool anyModel)
         {
             foreach (var path in Hid.Paths())
             {
                 string p = path.ToLowerInvariant();
-                if (!Ids.Any(id => p.Contains(id))) continue;
+                bool known = Ids.Any(id => p.Contains(id));
+                var pm = Regex.Match(p, "pid_([0-9a-f]{4})");
+                if (!known && !(anyModel && p.Contains("vid_3537"))) continue;
                 Hid.HIDP_CAPS caps;
                 try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
                 if (caps.UsagePage != 0xFFF0 || caps.OutputReportByteLength < 16) continue;
                 var h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
                 if (h.IsInvalid) { h.Dispose(); continue; }
-                return new GameSirPad { fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength };
+                var pad = new GameSirPad { fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength };
+                if (pm.Success) pad.SetLayout(pm.Groups[1].Value);
+                return pad;
             }
             return null;
+        }
+
+        // Reads any length of a profile, 58 bytes at a time.
+        public byte[] ReadProfileRange(int profile, int offset, int length)
+        {
+            var all = new byte[length];
+            for (int done = 0; done < length; )
+            {
+                var part = ReadProfile(profile, offset + done, Math.Min(58, length - done));
+                if (part == null || part.Length == 0) return null;
+                Array.Copy(part, 0, all, done, Math.Min(part.Length, length - done));
+                done += part.Length;
+            }
+            return all;
         }
 
         void Write(byte[] cmd)
@@ -753,6 +892,179 @@ namespace MouseSettingsApp
                 }
             }
             return sb.ToString();
+        }
+    }
+
+    // Button and other settings in one GameSir profile, at the same places GameSir Connect keeps them:
+    // 32-byte name, 32 bytes of settings (rumble, d-pad lock, ABXY swap...), 16 buttons of 7 bytes from byte 64,
+    // then 9 extra buttons of 169 bytes (L4 and R4 first), then LT and RT (32 bytes each, the button part at byte 11).
+    // Every button entry is [turbo, turbo speed, changed (0/1), does 1, does 2, does 3, toggle].
+    class GsSettings
+    {
+        public static readonly string[] Slots = { "D-pad up", "D-pad down", "D-pad left", "D-pad right", "LB", "RB", "LS (press)", "RS (press)",
+                                                  "A", "B", "X", "Y", "Home", "View", "Menu", "Capture", "L4", "R4", "LT", "RT" };
+        public const int Count = 20, L4 = 16, R4 = 17, LT = 18, RT = 19, Nothing = 255;
+        // What each button can be set to, in menu order (GameSir's numbers: 1-16 the buttons above, 19 LT, 20 RT).
+        public static readonly int[] Targets = { 9, 10, 11, 12, 5, 6, 19, 20, 7, 8, 1, 2, 3, 4, 14, 15, 13, 16 };
+
+        public int[] Map = new int[Count];     // 0 = its normal job (L4/R4: not set), else the number of what it does now
+        public bool[] Has = new bool[Count];   // false: this model's layout for it isn't known, so it is left alone
+        public int Rumble = -1;                // 0-100
+        public bool DpadLock, AbxySwap;
+        public int Profile;
+
+        public static int OwnCode(int slot) { return slot < 16 ? slot + 1 : slot + 1; }   // 17 L4, 18 R4, 19 LT, 20 RT
+        public static string CodeName(int code)
+        {
+            if (code == Nothing) return "Nothing";
+            if (code >= 1 && code <= 20) return Slots[code - 1];
+            return "Other (" + code + ")";
+        }
+        public string Does(int slot)
+        {
+            int m = Map[slot];
+            if (m == 0) return slot == L4 || slot == R4 ? "Nothing" : "normal";
+            return CodeName(m);
+        }
+        public bool IsChanged(int slot) { return Map[slot] != 0; }
+
+        int backAt, triggerAt;
+        int MapAt(int slot)
+        {
+            if (slot < 16) return 64 + slot * 7 + 2;
+            if (slot == L4) return backAt + 2;
+            if (slot == R4) return backAt + 169 + 2;
+            return triggerAt + (slot == LT ? 0 : 32) + 11;
+        }
+
+        public GsSettings Clone()
+        {
+            var c = (GsSettings)MemberwiseClone();
+            c.Map = (int[])Map.Clone(); c.Has = (bool[])Has.Clone();
+            return c;
+        }
+
+        public bool SameAs(GsSettings o)
+        {
+            return o != null && Map.SequenceEqual(o.Map) && Rumble == o.Rumble && DpadLock == o.DpadLock && AbxySwap == o.AbxySwap;
+        }
+
+        // Reads one profile. Returns null if the controller doesn't answer; throws if the bytes don't look like GameSir's layout.
+        public static GsSettings Read(GameSirPad k, int profile)
+        {
+            var fun = k.ReadProfileRange(profile, 32, 32);
+            var keys = k.ReadProfileRange(profile, 64, 112);
+            if (fun == null || keys == null) return null;
+            var g = new GsSettings { Profile = profile, backAt = k.BackAt, triggerAt = k.TriggerAt };
+            for (int i = 0; i < 16; i++)
+            {
+                int en = keys[i * 7 + 2], v = keys[i * 7 + 3];
+                if (en > 1) throw new InvalidDataException("This controller keeps its buttons in a different way.");
+                g.Map[i] = en == 1 && v != OwnCode(i) ? v : 0;
+                g.Has[i] = true;
+            }
+            foreach (int slot in new[] { L4, R4, LT, RT })
+            {
+                if (slot <= R4 ? k.BackAt <= 0 : k.TriggerAt <= 0) continue;
+                {
+                    var b = k.ReadProfileRange(profile, g.MapAt(slot), 2);
+                    if (b == null || b[0] > 1) continue;
+                    g.Map[slot] = b[0] == 1 && b[1] != 0 && !(slot >= LT && b[1] == OwnCode(slot)) ? b[1] : 0;
+                    g.Has[slot] = true;
+                }
+            }
+            g.Rumble = Math.Min(100, (int)fun[0]);
+            g.DpadLock = fun[11] == 1;
+            g.AbxySwap = fun[12] == 1;
+            return g;
+        }
+
+        // Saves what differs from "before". Returns null when everything was taken, else what went wrong.
+        public string Write(GameSirPad k, GsSettings before)
+        {
+            if (backAt != k.BackAt || triggerAt != k.TriggerAt) return "A different controller is plugged in now. Click Read again.";
+            for (int slot = 0; slot < Count; slot++)
+            {
+                if (!Has[slot] || Map[slot] == before.Map[slot]) continue;
+                int m = Map[slot] == OwnCode(slot) ? 0 : Map[slot];
+                var data = m == 0 ? new byte[] { 0, 0, 0, 0 } : new byte[] { 1, (byte)m, 0, 0 };
+                if (!k.WriteProfile(Profile, MapAt(slot), data)) return "The controller didn't take the change to " + Slots[slot] + ".";
+            }
+            if (Rumble >= 0 && Rumble != before.Rumble && !k.WriteProfile(Profile, 32, new[] { (byte)Rumble, (byte)Rumble }))
+                return "The controller didn't take the rumble change.";
+            if (DpadLock != before.DpadLock && !k.WriteProfile(Profile, 32 + 11, new[] { (byte)(DpadLock ? 1 : 0) }))
+                return "The controller didn't take the d-pad change.";
+            if (AbxySwap != before.AbxySwap && !k.WriteProfile(Profile, 32 + 12, new[] { (byte)(AbxySwap ? 1 : 0) }))
+                return "The controller didn't take the A/B X/Y change.";
+            return null;
+        }
+    }
+
+    // Stick and trigger deadzones in one GameSir profile. Values are in tenths of a percent (50 = 5%), big-endian,
+    // as GameSir Connect and Stick Labs store them. Stick packet: [on, raw shape, deadzone on, start, end, anti start, anti end, ...];
+    // trigger packet: [turbo, turbo speed, deadzone on, start, end, anti start, anti end, ...]. -1 = the controller's default (deadzone off).
+    class GsDeadzones
+    {
+        public static readonly string[] Names = { "Left stick", "Right stick", "LT", "RT" };
+        public int[] Start = { -1, -1, -1, -1 }, End = { -1, -1, -1, -1 };
+        public bool[] Has = new bool[4];
+        byte[][] raw = new byte[4][];
+        public int Profile;
+        int stickAt, triggerAt;
+
+        int At(int i) { return i < 2 ? stickAt + i * 36 : triggerAt + (i - 2) * 32; }
+
+        public static GsDeadzones Read(GameSirPad k, int profile)
+        {
+            var d = new GsDeadzones { Profile = profile, stickAt = k.StickAt, triggerAt = k.TriggerAt };
+            for (int i = 0; i < 4; i++)
+            {
+                if ((i < 2 ? k.StickAt : k.TriggerAt) <= 0) continue;
+                var b = k.ReadProfileRange(profile, d.At(i), 11);
+                if (b == null || b[2] > 1) continue;
+                d.raw[i] = b;
+                d.Has[i] = true;
+                if (b[2] == 1) { d.Start[i] = b[3] << 8 | b[4]; d.End[i] = b[5] << 8 | b[6]; }
+            }
+            return d;
+        }
+
+        public GsDeadzones Clone()
+        {
+            var c = (GsDeadzones)MemberwiseClone();
+            c.Start = (int[])Start.Clone(); c.End = (int[])End.Clone();
+            return c;
+        }
+
+        public bool SameAs(GsDeadzones o) { return o != null && Start.SequenceEqual(o.Start) && End.SequenceEqual(o.End); }
+
+        public string Write(GameSirPad k, GsDeadzones before)
+        {
+            if (stickAt != k.StickAt || triggerAt != k.TriggerAt) return "A different controller is plugged in now.";
+            for (int i = 0; i < 4; i++)
+            {
+                if (!Has[i] || (Start[i] == before.Start[i] && End[i] == before.End[i])) continue;
+                var b = raw[i];
+                bool ok;
+                if (Start[i] < 0 && End[i] < 0) ok = k.WriteProfile(Profile, At(i) + 2, new byte[] { 0 });
+                else
+                {
+                    int st = Math.Max(0, Start[i] < 0 ? (i < 2 ? 50 : 0) : Start[i]), en = Math.Min(1000, End[i] < 0 ? 1000 : End[i]);
+                    int antiStart = b[2] == 1 ? b[7] << 8 | b[8] : 0, antiEnd = b[2] == 1 ? b[9] << 8 | b[10] : 1000;
+                    var data = new byte[] { 1, (byte)(st >> 8), (byte)st, (byte)(en >> 8), (byte)en, (byte)(antiStart >> 8), (byte)antiStart, (byte)(antiEnd >> 8), (byte)antiEnd };
+                    if (i < 2 && b[0] == 0)
+                    {
+                        // The stick settings were never turned on in this profile: turn them on the way GameSir Connect does,
+                        // keeping the raw (square-ish) stick path the controller uses when they are off.
+                        var all = new byte[11];
+                        all[0] = 1; all[1] = 1; Array.Copy(data, 0, all, 2, 9);
+                        ok = k.WriteProfile(Profile, At(i), all);
+                    }
+                    else ok = k.WriteProfile(Profile, At(i) + 2, data);
+                }
+                if (!ok) return "The controller didn't take the change to " + Names[i] + ".";
+            }
+            return null;
         }
     }
 
@@ -2352,7 +2664,8 @@ namespace MouseSettingsApp
     // A white gear on the accent colour; also used to write app.ico.
     public static class Logo
     {
-        public static Bitmap Draw(int s)
+        public static Bitmap Draw(int s) { return Draw(s, Ui.Accent); }
+        public static Bitmap Draw(int s, Color back)
         {
             var bmp = new Bitmap(s, s, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             using (var gr = Graphics.FromImage(bmp))
@@ -2360,7 +2673,7 @@ namespace MouseSettingsApp
                 gr.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 gr.Clear(Color.Transparent);
                 using (var bg = Ui.Round(new Rectangle(0, 0, s - 1, s - 1), Math.Max(2, s / 4)))
-                using (var br = new SolidBrush(Ui.Accent)) gr.FillPath(br, bg);
+                using (var br = new SolidBrush(back)) gr.FillPath(br, bg);
                 float c = (s - 1) / 2f, R = s * 0.37f, r = s * 0.28f, hole = s * 0.11f;
                 int n = 8;
                 double step = Math.PI * 2 / n, tip = step * 0.17, root = step * 0.25;
@@ -2384,12 +2697,13 @@ namespace MouseSettingsApp
         }
 
         // Writes a multi-size .ico (PNG images inside, Windows Vista and later).
-        public static void SaveIco(string path)
+        public static void SaveIco(string path) { SaveIco(path, Ui.Accent); }
+        public static void SaveIco(string path, Color back)
         {
             int[] sizes = { 16, 24, 32, 48, 64, 256 };
             var pngs = new List<byte[]>();
             foreach (int sz in sizes)
-                using (var b = Draw(sz))
+                using (var b = Draw(sz, back))
                 using (var ms = new MemoryStream()) { b.Save(ms, System.Drawing.Imaging.ImageFormat.Png); pngs.Add(ms.ToArray()); }
             using (var fs = new FileStream(path, FileMode.Create))
             using (var w = new BinaryWriter(fs))
@@ -2407,6 +2721,69 @@ namespace MouseSettingsApp
             }
         }
     }
+    // ------------------------------------------------------------------ Icon in the Windows colour
+    // The taskbar, tray, Start menu and desktop icon use the accent colour of the Windows user who runs GearDeck
+    // (Settings > Personalization > Colors). Each user gets their own icon file in their own app folder.
+    static class ThemeIcon
+    {
+        public static string Current { get; private set; }
+        public static string PathOrDefault { get { return Current ?? Path.Combine(Store.AppDir, "app.ico"); } }
+
+        // This user's Windows accent colour, made light enough to show on a dark taskbar.
+        public static Color WindowsAccent()
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"))
+                {
+                    var b = k == null ? null : k.GetValue("AccentPalette") as byte[];
+                    if (b != null && b.Length >= 32)
+                    {
+                        // 0-2 lighter shades, 3 the accent, 4-6 darker.
+                        foreach (int i in new[] { 3, 2, 1, 0 })
+                        {
+                            var c = Color.FromArgb(b[i * 4], b[i * 4 + 1], b[i * 4 + 2]);
+                            if (c.GetBrightness() >= 0.3f) return c;
+                        }
+                        return Color.FromArgb(b[0], b[1], b[2]);
+                    }
+                }
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM"))
+                {
+                    object v = k == null ? null : k.GetValue("AccentColor");
+                    if (v is int) { int abgr = (int)v; return Color.FromArgb(abgr & 0xFF, (abgr >> 8) & 0xFF, (abgr >> 16) & 0xFF); }
+                }
+            }
+            catch { }
+            return Color.FromArgb(37, 99, 235);
+        }
+
+        // Makes the icon for the current colour (if not there yet) and returns its path, or null if it can't.
+        // The colour is in the file name, so Windows doesn't show an old cached picture after a change.
+        public static string Ensure()
+        {
+            try
+            {
+                var c = WindowsAccent();
+                // Explorer won't show icons from the settings folder, so it goes next to the app (per user too).
+                string dir = Installer.IsInstalled ? Store.InstallDir : Store.AppDir;
+                string path = Path.Combine(dir, "icon-" + (c.ToArgb() & 0xFFFFFF).ToString("x6") + ".ico");
+                if (!File.Exists(path))
+                {
+                    string tmp = path + ".tmp";
+                    Logo.SaveIco(tmp, c);
+                    File.Copy(tmp, path, true);
+                    try { File.Delete(tmp); } catch { }
+                }
+                foreach (var old in Directory.GetFiles(dir, "icon-*.ico"))
+                    if (!old.Equals(path, StringComparison.OrdinalIgnoreCase)) try { File.Delete(old); } catch { }
+                Current = path;
+                return path;
+            }
+            catch { return null; }
+        }
+    }
+
     // ------------------------------------------------------------------ What's plugged in
     // Looks at the connected mouse, keyboard and controller so the app can show only what fits them.
     class Devices
@@ -2476,7 +2853,7 @@ namespace MouseSettingsApp
             catch { }
             if (d.PadSony) { }
             else if (d.PadGameSir) d.Controller = gsName ?? "GameSir controller";
-           else if (d.PadXInput) d.Controller = "Xbox-style controller";
+            else if (d.PadXInput) d.Controller = XInputName(paths) ?? "Xbox-style controller";
             if (d.Controller == null)
             {
                 // Any other game controller (PlayStation, Switch and others) shows by name.
@@ -2506,7 +2883,32 @@ namespace MouseSettingsApp
                     d.PadHidPath = path;
                     break;
                 }
-            }            return d;
+            }
+            return d;
+        }
+
+        // Product name of an Xbox-style (XInput) controller, for example "Razer Wolverine V3 Pro 8K PC".
+        static string XInputName(IEnumerable<string> paths)
+        {
+            foreach (var path in paths)
+            {
+                string lp = path.ToLowerInvariant();
+                if (!lp.Contains("ig_")) continue;           // XInput controllers show up with "IG_" in their path
+                try
+                {
+                    using (var h = Native.CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                    {
+                        var sb = new StringBuilder(256);
+                        if (h.IsInvalid || !Native.HidD_GetProductString(h, sb, 512)) continue;
+                        string name = sb.ToString().Trim();
+                        if (name.Length == 0) continue;
+                        if (lp.Contains("vid_1532") && name.IndexOf("Razer", StringComparison.OrdinalIgnoreCase) < 0) name = "Razer " + name;
+                        return name;
+                    }
+                }
+                catch { }
+            }
+            return null;
         }
 
         public bool SameAs(Devices o)
@@ -2990,6 +3392,10 @@ namespace MouseSettingsApp
             set { var d = ReadOptions(); d["seenversion"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
         }
         public static int PsLight { get { return GetInt("pslight"); } set { SetInt("pslight", value); } }
+        // Window size the user picked (0 = the normal size) and whether it was maximized.
+        public static int WinWidth { get { return GetInt("winw"); } set { SetInt("winw", value); } }
+        public static int WinHeight { get { return GetInt("winh"); } set { SetInt("winh", value); } }
+        public static bool WinMax { get { return GetInt("winmax") == 1; } set { SetInt("winmax", value ? 1 : 0); } }
         public static int PsLeds { get { return GetInt("psleds"); } set { SetInt("psleds", value); } }
         public static int PsMic { get { return GetInt("psmic"); } set { SetInt("psmic", value); } }
         public static int PsTrigger { get { return GetInt("pstrig"); } set { SetInt("pstrig", value); } }
@@ -3085,10 +3491,40 @@ namespace MouseSettingsApp
             st.InvokeMember("WindowStyle", BindingFlags.SetProperty, null, sc, new object[] { 7 }); // minimized
             st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { Store.InstallDir });
             st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { "Change and save your mouse, keyboard and controller settings" });
-            st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { Path.Combine(Store.InstallDir, "app.ico") + ",0" });
+            st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { ThemeIcon.PathOrDefault + ",0" });
             st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
             Marshal.FinalReleaseComObject(sc);
             Marshal.FinalReleaseComObject(shell);
+            AppId.ForShortcut(lnk);
+        }
+
+        // Shortcuts made by older versions have no app ID, and the icon follows the Windows colour:
+        // fix both where needed (does nothing when they are right).
+        public static void TagShortcuts()
+        {
+            foreach (var lnk in new[] { StartMenuLink, DesktopLink })
+            {
+                try { SetShortcutIcon(lnk, ThemeIcon.PathOrDefault + ",0"); } catch { }
+                AppId.ForShortcut(lnk);
+            }
+        }
+
+        static void SetShortcutIcon(string lnk, string icon)
+        {
+            if (!File.Exists(lnk)) return;
+            var t = Type.GetTypeFromProgID("WScript.Shell");
+            object shell = Activator.CreateInstance(t);
+            object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+            try
+            {
+                var st = sc.GetType();
+                var have = st.InvokeMember("IconLocation", BindingFlags.GetProperty, null, sc, null) as string;
+                if (string.Equals(have, icon, StringComparison.OrdinalIgnoreCase)) return;
+                st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { icon });
+                st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+                Native.ShellChanged(lnk);
+            }
+            finally { Marshal.FinalReleaseComObject(sc); Marshal.FinalReleaseComObject(shell); }
         }
 
         // Returns true when the program folder must be deleted after this app exits.
@@ -3658,15 +4094,17 @@ namespace MouseSettingsApp
         }
     }
 
-    // Picture of the connected controller for the Buttons tab, drawn to match its type (picked automatically):
-    // Xbox-style (Xbox, GameSir and most others), DualSense, DualSense Edge or DualShock 4. Buttons light up while pressed.
-    // On a DualSense Edge (Editable) clicking a button picks what it does.
+    // Picture of the connected controller for the Buttons tab. The look is picked from the controller's name
+    // (StyleFor), with the body outline of its family: Xbox-shaped, DualSense-shaped or DualShock 4-shaped.
+    // Buttons light up while pressed. On a DualSense Edge (Editable) clicking a button picks what it does.
     // Index 0-15 = the Edge's button table (see EdgeProfiles.Buttons); Map[i] = what button i does.
-    // 16 Create/View, 17 Options/Menu, 18 PS/Xbox button, 19 touchpad, 20 Fn L, 21 Fn R (shown, not changeable).
+    // 16 Create/View, 17 Options/Menu, 18 home button, 19 touchpad or center button, 20 Fn L, 21 Fn R,
+    // 22-23 the extra back buttons of controllers with four (shown, not changeable).
     class RemapPad : Control
     {
-        public const int Xbox = 0, DualSense = 1, Edge = 2, DualShock4 = 3;
+        public const int Xbox = 0, DualSense = 1, Edge = 2, DualShock4 = 3, Tarantula = 4, G7 = 5, Wolverine = 6;
         public int Style = Xbox;
+        public string Caption;
         public bool Editable, Connected = true;
         public Pad.State State;
         public int Extra = -1;           // PsPad.Extra bits, -1 when unknown
@@ -3680,6 +4118,26 @@ namespace MouseSettingsApp
         static readonly Color[] SonyColors = { Color.FromArgb(225, 70, 80), Color.FromArgb(80, 130, 230), Color.FromArgb(215, 100, 170), Color.FromArgb(40, 170, 140) };
         static readonly Color[] XboxColors = { Color.FromArgb(220, 60, 60), Color.FromArgb(60, 170, 70), Color.FromArgb(40, 110, 230), Color.FromArgb(230, 180, 20) };
 
+        // Body outlines, right half from the top middle round to the bottom middle (x from the middle, y down).
+        static readonly int[] XboxBody = { 0, 72, 70, 68, 128, 64, 168, 80, 186, 112, 192, 160, 198, 220, 204, 282, 196, 322, 170, 342, 140, 336, 120, 302, 102, 276, 66, 262, 0, 264 };
+        static readonly int[] SonyBody = { 0, 80, 76, 78, 140, 72, 174, 84, 188, 118, 196, 176, 208, 246, 216, 304, 202, 338, 172, 346, 148, 330, 130, 282, 110, 262, 60, 258, 0, 260 };
+        static readonly int[] Ds4Body = { 0, 78, 84, 76, 150, 74, 176, 86, 186, 118, 188, 178, 192, 248, 192, 306, 174, 336, 148, 336, 130, 306, 118, 270, 92, 258, 0, 258 };
+
+        // Which picture to use, from the name GearDeck shows for the controller.
+        public static int StyleFor(string name, int fallback)
+        {
+            string n = (name ?? "").ToLowerInvariant();
+            if (n.Contains("edge")) return Edge;
+            if (n.Contains("dualsense") || n.Contains("ps5")) return DualSense;
+            if (n.Contains("dualshock") || n.Contains("ps4")) return DualShock4;
+            if (n.Contains("tarantula")) return Tarantula;
+            if (n.Contains("g7")) return G7;
+            if (n.Contains("wolverine")) return Wolverine;
+            if (n.Contains("gamesir")) return Tarantula;
+            if (n.Contains("xbox")) return Xbox;
+            return fallback;
+        }
+
         public RemapPad()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -3687,7 +4145,9 @@ namespace MouseSettingsApp
 
         public void SetMap(byte[] map) { Map = (byte[])map.Clone(); Invalidate(); }
 
-        bool Sony { get { return Style != Xbox; } }
+        bool SonyLabels { get { return Style == DualSense || Style == Edge || Style == DualShock4; } }
+        bool Symmetric { get { return SonyLabels || Style == Tarantula; } }
+        int[] Body { get { return Style == DualSense || Style == Edge ? SonyBody : Style == DualShock4 || Style == Tarantula ? Ds4Body : XboxBody; } }
 
         static Rectangle At(int cx, int cy, int w, int h) { return new Rectangle(cx - w / 2, cy - h / 2, w, h); }
 
@@ -3696,27 +4156,33 @@ namespace MouseSettingsApp
             get
             {
                 if (spotsFor == Style) return spots;
-                var s = new Rectangle[22];
-                bool xbox = Style == Xbox;
-                // PlayStation: d-pad high on the left, both sticks low in the middle. Xbox: left stick high, d-pad low.
-                int dx = xbox ? 285 : 231, dy = xbox ? 222 : 150;
+                var s = new Rectangle[24];
+                bool sym = Symmetric;
+                // Symmetric (PlayStation-style): d-pad high on the left, both sticks low in the middle. Xbox-style: left stick high, d-pad low.
+                int dx = sym ? 231 : 285, dy = sym ? 150 : 222;
                 s[0] = At(dx, dy - 24, 24, 24); s[1] = At(dx + 24, dy, 24, 24); s[2] = At(dx, dy + 24, 24, 24); s[3] = At(dx - 24, dy, 24, 24);
                 s[4] = At(460, 150, 28, 28); s[5] = At(430, 180, 28, 28); s[6] = At(400, 150, 28, 28); s[7] = At(430, 120, 28, 28);
-                s[11] = new Rectangle(176, 50, 110, 22); s[12] = new Rectangle(176, 18, 110, 26);
-                s[8] = new Rectangle(376, 50, 110, 22); s[9] = new Rectangle(376, 18, 110, 26);
-                s[13] = xbox ? At(231, 150, 48, 48) : At(285, 222, 48, 48);
+                s[11] = new Rectangle(176, 44, 110, 22); s[12] = new Rectangle(176, 14, 110, 26);
+                s[8] = new Rectangle(376, 44, 110, 22); s[9] = new Rectangle(376, 14, 110, 26);
+                s[13] = sym ? At(285, 222, 48, 48) : At(231, 150, 48, 48);
                 s[10] = At(377, 222, 48, 48);
-                if (Style == Edge)
+                int bx = Body == SonyBody ? 174 : 160;      // middle of each grip
+                if (Style == Wolverine)
                 {
-                    s[14] = new Rectangle(172, 292, 90, 26); s[15] = new Rectangle(400, 292, 90, 26);
-                    s[20] = At(311, 262, 34, 18); s[21] = At(351, 262, 34, 18);
+                    s[14] = At(331 - bx, 268, 52, 20); s[22] = At(331 - bx, 294, 52, 20);
+                    s[15] = At(331 + bx, 268, 52, 20); s[23] = At(331 + bx, 294, 52, 20);
                 }
-                if (xbox) { s[16] = At(300, 150, 38, 20); s[17] = At(362, 150, 38, 20); s[18] = At(331, 108, 32, 32); }
-                else
+                else if (Style == Edge || Style == Tarantula || Style == G7)
+                {
+                    s[14] = At(331 - bx, 282, 54, 22); s[15] = At(331 + bx, 282, 54, 22);
+                }
+                if (Style == Edge) { s[20] = At(311, 276, 34, 18); s[21] = At(351, 276, 34, 18); }
+                if (sym)
                 {
                     s[16] = At(266, 104, 20, 32); s[17] = At(396, 104, 20, 32); s[18] = At(331, 194, 24, 24);
-                    s[19] = new Rectangle(283, 86, 96, 62);
+                    s[19] = Style == Tarantula ? new Rectangle(295, 92, 72, 44) : new Rectangle(283, 86, 96, 62);
                 }
+                else { s[16] = At(300, 150, 38, 20); s[17] = At(362, 150, 38, 20); s[18] = At(331, 108, 32, 32); }
                 spots = s; spotsFor = Style;
                 return s;
             }
@@ -3724,20 +4190,25 @@ namespace MouseSettingsApp
 
         string Mark(int i)
         {
-            bool ds4 = Style == DualShock4;
+            bool ps = SonyLabels;
             switch (i)
             {
                 case 0: return "\u25B2"; case 1: return "\u25B6"; case 2: return "\u25BC"; case 3: return "\u25C0";
-                case 4: return Sony ? "\u25CB" : "B"; case 5: return Sony ? "\u2715" : "A"; case 6: return Sony ? "\u25A1" : "X"; case 7: return Sony ? "\u25B3" : "Y";
-                case 8: return Sony ? "R1" : "RB"; case 9: return Sony ? "R2" : "RT"; case 10: return Sony ? "R3" : "RS";
-                case 11: return Sony ? "L1" : "LB"; case 12: return Sony ? "L2" : "LT"; case 13: return Sony ? "L3" : "LS";
-                case 14: return "Back L"; case 15: return "Back R";
-                case 16: return Sony ? (ds4 ? "S" : "C") : "View"; case 17: return Sony ? "O" : "Menu";
-                case 18: return Sony ? "PS" : "\uE7FC";
+                case 4: return ps ? "\u25CB" : "B"; case 5: return ps ? "\u2715" : "A"; case 6: return ps ? "\u25A1" : "X"; case 7: return ps ? "\u25B3" : "Y";
+                case 8: return ps ? "R1" : "RB"; case 9: return ps ? "R2" : "RT"; case 10: return ps ? "R3" : "RS";
+                case 11: return ps ? "L1" : "LB"; case 12: return ps ? "L2" : "LT"; case 13: return ps ? "L3" : "LS";
+                case 14: return Style == Edge ? "Back L" : Style == Wolverine ? "Back 1" : "L4";
+                case 15: return Style == Edge ? "Back R" : Style == Wolverine ? "Back 3" : "R4";
+                case 22: return "Back 2"; case 23: return "Back 4";
+                case 16: return ps ? (Style == DualShock4 ? "S" : "C") : Symmetric ? "\uE8A9" : "View";
+                case 17: return ps ? "O" : Symmetric ? "\uE700" : "Menu";
+                case 18: return ps ? "PS" : Symmetric ? "\uE80F" : "\uE7FC";
                 case 20: return "Fn"; case 21: return "Fn";
             }
             return "";
         }
+
+        bool IconMark(int i) { return !SonyLabels && (i == 18 || (Symmetric && (i == 16 || i == 17))); }
 
         bool Down(int i)
         {
@@ -3762,11 +4233,15 @@ namespace MouseSettingsApp
             return false;
         }
 
-        static void FillBody(Graphics g, Brush b, float k)
+        System.Drawing.Drawing2D.GraphicsPath BodyPath()
         {
-            using (var p = Ui.Round(new RectangleF(160 - k, 78 - k, 342 + 2 * k, 200 + 2 * k), 56 + k)) g.FillPath(b, p);
-            g.FillEllipse(b, 146 - k, 140 - k, 140 + 2 * k, 200 + 2 * k);
-            g.FillEllipse(b, 376 - k, 140 - k, 140 + 2 * k, 200 + 2 * k);
+            var b = Body;
+            var pts = new List<PointF>();
+            for (int k = 0; k < b.Length; k += 2) pts.Add(new PointF(331 + b[k], b[k + 1]));
+            for (int k = b.Length - 4; k >= 2; k -= 2) pts.Add(new PointF(331 - b[k], b[k + 1]));   // mirror for the left half
+            var path = new System.Drawing.Drawing2D.GraphicsPath();
+            path.AddClosedCurve(pts.ToArray(), 0.5f);
+            return path;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -3779,10 +4254,13 @@ namespace MouseSettingsApp
                 TextRenderer.DrawText(g, "No controller found. Plug in your controller or turn it on.", Ui.Base, ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 return;
             }
-            using (var b = new SolidBrush(Ui.Border)) FillBody(g, b, 1.5f);
-            using (var b = new SolidBrush(Ui.Surface)) FillBody(g, b, 0);
+            using (var body = BodyPath())
+            {
+                using (var b = new SolidBrush(Ui.Surface)) g.FillPath(b, body);
+                using (var pen = new Pen(Ui.Border, 1.6f)) g.DrawPath(pen, body);
+            }
             var sp = Spots;
-            if (Sony)
+            if (Symmetric)
             {
                 bool touch = Down(19);
                 using (var p = Ui.Round(sp[19], 10))
@@ -3793,8 +4271,8 @@ namespace MouseSettingsApp
                 if (Style == DualShock4)      // light bar along the top of the touchpad
                     using (var b = new SolidBrush(Ui.Mix(Ui.Accent, Ui.Surface, 0.3))) g.FillRectangle(b, sp[19].X + 10, sp[19].Y - 6, sp[19].Width - 20, 3);
             }
-            string name = Style == Edge ? "DualSense Edge" : Style == DualSense ? "DualSense" : Style == DualShock4 ? "DualShock 4" : "Xbox-style controller";
-            TextRenderer.DrawText(g, name, Ui.Small, new Rectangle(160, Style == Edge ? 326 : 300, 342, 22), Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
+            string name = !string.IsNullOrEmpty(Caption) ? Caption : Style == Edge ? "DualSense Edge" : Style == DualSense ? "DualSense" : Style == DualShock4 ? "DualShock 4" : "Xbox-style controller";
+            TextRenderer.DrawText(g, name, Ui.Small, new Rectangle(171, 302, 320, 22), Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             for (int i = 0; i < sp.Length; i++) if (i != 19 && sp[i].Width > 0) DrawSpot(g, i, sp[i]);
             if (Editable) { DrawTags(g, true); DrawTags(g, false); }
         }
@@ -3802,8 +4280,8 @@ namespace MouseSettingsApp
         void DrawSpot(Graphics g, int i, Rectangle r)
         {
             bool down = Down(i), changed = Editable && i < 16 && Map[i] != i, hot = Editable && i < 16 && i == hover && Enabled;
-            bool face = i >= 4 && i <= 7, stick = i == 10 || i == 13, round = face || stick || (i == 18);
-            Color faceColor = face ? (Sony ? SonyColors[i - 4] : XboxColors[i - 4]) : Ui.ButtonText;
+            bool face = i >= 4 && i <= 7, stick = i == 10 || i == 13, round = face || stick || i == 18;
+            Color faceColor = face ? (SonyLabels ? SonyColors[i - 4] : XboxColors[i - 4]) : Ui.ButtonText;
             Color edge = hot || changed ? Ui.Accent : face ? faceColor : Ui.Border;
             Color fill = down ? Ui.Accent : hot ? Ui.Mix(Ui.ButtonBg, Ui.Accent, 0.25) : changed ? Ui.AccentLight : Ui.ButtonBg;
             Color text = down ? Color.White : changed ? Ui.Accent : faceColor;
@@ -3823,7 +4301,7 @@ namespace MouseSettingsApp
                 float cx = r.X + r.Width / 2f + sx / 32767f * 13, cy = r.Y + r.Height / 2f - sy / 32767f * 13;
                 using (var b = new SolidBrush(Ui.Mix(down ? Color.White : Ui.Accent, fill, 0.45))) g.FillEllipse(b, cx - 9, cy - 9, 18, 18);
             }
-            var font = i == 18 && !Sony ? Ui.IconFont : face ? Ui.Bold : Ui.Small;
+            var font = IconMark(i) ? Ui.IconFont : face ? Ui.Bold : Ui.Small;
             TextRenderer.DrawText(g, Mark(i), font, r, text,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
         }
@@ -3839,7 +4317,7 @@ namespace MouseSettingsApp
                 var r = sp[i];
                 int cy = r.Top + r.Height / 2, y = Math.Max(cy - 11, last + 26);
                 last = y;
-                var tag = new Rectangle(left ? 4 : 522, y, 136, 22);
+                var tag = new Rectangle(left ? 2 : 548, y, 112, 22);
                 using (var pen = new Pen(Ui.Accent, 1.3f))
                     g.DrawLine(pen, left ? tag.Right : tag.Left, y + 11, left ? r.Left - 2 : r.Right + 2, cy);
                 using (var p = Ui.Round(tag, 11))
@@ -3874,6 +4352,41 @@ namespace MouseSettingsApp
             base.OnMouseClick(e);
             int i = HitTest(e.Location);
             if (i < 0 || !Enabled) return;
+            var r = Spots[i];
+            ShowMapMenu(this, LeftSide[i] ? new Point(r.Right + 6, r.Top) : new Point(-(r.Left - 6), r.Top), Map, i, () => { Invalidate(); RaiseMapChanged(); });
+        }
+
+        public void RaiseMapChanged() { if (MapChanged != null) MapChanged(this, EventArgs.Empty); }
+
+        // Names of the buttons held down right now, for example "A + LB".
+        public string PressedText()
+        {
+            if (!Connected) return "Not connected";
+            bool ps = SonyLabels;
+            var names = new List<string>();
+            for (int i = 0; i < 24; i++)
+            {
+                if (!Down(i)) continue;
+                string n;
+                switch (i)
+                {
+                    case 0: n = "Up"; break; case 1: n = "Right"; break; case 2: n = "Down"; break; case 3: n = "Left"; break;
+                    case 4: n = ps ? "Circle" : "B"; break; case 5: n = ps ? "Cross" : "A"; break; case 6: n = ps ? "Square" : "X"; break; case 7: n = ps ? "Triangle" : "Y"; break;
+                    case 16: n = ps ? (Style == DualShock4 ? "Share" : "Create") : "View"; break;
+                    case 17: n = ps ? "Options" : "Menu"; break;
+                    case 18: n = ps ? "PS" : "Home"; break;
+                    case 19: n = "Touchpad"; break;
+                    case 20: n = "Fn L"; break; case 21: n = "Fn R"; break;
+                    default: n = Mark(i); break;
+                }
+                names.Add(n);
+            }
+            return names.Count == 0 ? "Press any button to test it" : "Pressed: " + string.Join(" + ", names);
+        }
+
+        // Menu of what button i can do. A negative at.X means "right edge here": the menu opens to the left.
+        public static void ShowMapMenu(Control owner, Point at, byte[] map, int i, Action changed)
+        {
             var menu = new ContextMenuStrip { Renderer = new MenuLook(), ShowImageMargin = false, ShowCheckMargin = true, Font = Ui.Base };
             menu.Items.Add(new ToolStripLabel(EdgeProfiles.Buttons[i] + " does:") { Font = Ui.Bold, ForeColor = Ui.Muted });
             var values = new List<int>();
@@ -3883,13 +4396,277 @@ namespace MouseSettingsApp
             {
                 int val = v, idx = i;
                 string name = i >= 14 && v == i ? "Nothing" : v == i ? EdgeProfiles.Buttons[v] + " (normal)" : EdgeProfiles.Buttons[v];
-                var item = new ToolStripMenuItem(name) { Checked = Map[i] == v };
-                item.Click += delegate { Map[idx] = (byte)val; Invalidate(); if (MapChanged != null) MapChanged(this, EventArgs.Empty); };
+                var item = new ToolStripMenuItem(name) { Checked = map[i] == v };
+                item.Click += delegate { map[idx] = (byte)val; changed(); };
+                menu.Items.Add(item);
+            }
+            menu.Closed += delegate { owner.BeginInvoke(new Action(menu.Dispose)); };
+            if (at.X < 0) at = new Point(Math.Max(0, -at.X - menu.PreferredSize.Width), at.Y);
+            menu.Show(owner, at);
+        }
+    }
+
+    // Real pictures of controllers, read from the makers' own apps when they are installed on this PC
+    // (GameSir Connect, PlayStation Accessories). Nothing is copied into GearDeck; without those apps the drawing is used.
+    static class PadPhotos
+    {
+        static readonly Dictionary<string, Image> cache = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+
+        public static Image For(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            Image img;
+            if (cache.TryGetValue(name, out img)) return img;
+            try { img = Load(name.ToLowerInvariant()); } catch { img = null; }
+            cache[name] = img;
+            return img;
+        }
+
+        static Image Load(string n)
+        {
+            if (n.Contains("edge"))
+                return FromFile(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Sony\PlayStationAccessories\Assets\Images\Illustrations\pic_welcome_dualsense_edge.png"));
+            string gs = null;
+            if (n.Contains("tarantula")) gs = n.Contains("pro") ? "T3Pro.png" : n.Contains("lite") ? "T3Lite-White.png" : "T3CE.png";
+            else if (n.Contains("g7")) gs = Regex.IsMatch(n, @"g7\s*se\b") ? "G7se.png" : n.Contains("pro") ? "G7ProCE.png" : "G7.png";
+            else if (n.Contains("k2")) gs = "K2_8K.png";
+            else if (n.Contains("k1")) gs = "K1.png";
+            else if (n.Contains("t7")) gs = "T7.png";
+            else if (n.Contains("x7")) gs = "X7.png";
+            if (gs == null) return null;
+            return FromAsar(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\GameSir Connect\resources\app.asar"), gs);
+        }
+
+        static Image FromFile(string path)
+        {
+            if (!File.Exists(path)) return null;
+            using (var ms = new MemoryStream(File.ReadAllBytes(path)))
+            using (var tmp = Image.FromStream(ms)) return new Bitmap(tmp);
+        }
+
+        // An .asar file is a header (JSON list of files with size and offset) followed by the files.
+        static Image FromAsar(string asar, string file)
+        {
+            if (!File.Exists(asar)) return null;
+            using (var fs = File.OpenRead(asar))
+            using (var br = new BinaryReader(fs))
+            {
+                br.ReadUInt32(); uint headerSize = br.ReadUInt32(); br.ReadUInt32(); uint jsonLen = br.ReadUInt32();
+                if (jsonLen > 50000000) return null;
+                string json = Encoding.UTF8.GetString(br.ReadBytes((int)jsonLen));
+                var m = Regex.Match(json, "\"" + Regex.Escape(file) + "\":\\{\"size\":(\\d+),\"offset\":\"(\\d+)\"");
+                if (!m.Success) return null;
+                int size = int.Parse(m.Groups[1].Value);
+                if (size <= 0 || size > 20000000) return null;
+                fs.Position = 8 + (long)headerSize + long.Parse(m.Groups[2].Value);
+                using (var ms = new MemoryStream(br.ReadBytes(size)))
+                using (var tmp = Image.FromStream(ms)) return new Bitmap(tmp);
+            }
+        }
+    }
+
+    // Card with a controller's picture, a soft glow in its own color, its name and a line of text.
+    class PadCard : Control
+    {
+        static readonly Font TitleFont = new Font("Segoe UI", 15F, FontStyle.Bold);
+        Image photo;
+        Color glow = Color.Empty;
+        public string Title, Sub;
+        public Image Photo
+        {
+            get { return photo; }
+            set { if (photo == value) return; photo = value; glow = Color.Empty; Invalidate(); }
+        }
+        public PadCard()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        // Average color of the picture, for the glow behind it.
+        static Color MainColor(Image img)
+        {
+            var bmp = img as Bitmap;
+            if (bmp == null) return Ui.Accent;
+            long r = 0, g = 0, b = 0, n = 0;
+            int step = Math.Max(1, Math.Min(bmp.Width, bmp.Height) / 40);
+            for (int y = 0; y < bmp.Height; y += step)
+                for (int x = 0; x < bmp.Width; x += step)
+                {
+                    var c = bmp.GetPixel(x, y);
+                    if (c.A < 200) continue;
+                    r += c.R; g += c.G; b += c.B; n++;
+                }
+            if (n == 0) return Ui.Accent;
+            var avg = Color.FromArgb((int)(r / n), (int)(g / n), (int)(b / n));
+            return avg.GetSaturation() < 0.2f ? Ui.Accent : avg;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            using (var p = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 16))
+            {
+                using (var b = new SolidBrush(Ui.Surface)) g.FillPath(b, p);
+                using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, p);
+            }
+            int textH = 66, ph = Height - textH - 16;
+            if (photo != null && ph > 20)
+            {
+                if (glow.IsEmpty) glow = MainColor(photo);
+                float cx = Width / 2f, cy = 10 + ph / 2f, rad = ph * 0.62f;
+                using (var path = new System.Drawing.Drawing2D.GraphicsPath())
+                {
+                    path.AddEllipse(cx - rad * 1.25f, cy - rad, rad * 2.5f, rad * 2);
+                    using (var br = new System.Drawing.Drawing2D.PathGradientBrush(path)
+                    {
+                        CenterColor = Color.FromArgb(Ui.Dark ? 110 : 70, glow),
+                        SurroundColors = new[] { Color.FromArgb(0, glow) }
+                    })
+                        g.FillPath(br, path);
+                }
+                using (var pen = new Pen(Color.FromArgb(60, glow), 1.2f) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dot })
+                    g.DrawEllipse(pen, cx - rad, cy - rad, rad * 2, rad * 2);
+                float scale = Math.Min((Width - 80f) / photo.Width, (float)ph / photo.Height);
+                float w = photo.Width * scale, h = photo.Height * scale;
+                g.DrawImage(photo, cx - w / 2, cy - h / 2, w, h);
+            }
+            TextRenderer.DrawText(g, Title ?? "", TitleFont, new Rectangle(10, Height - textH - 4, Width - 20, 34), Ui.Text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, Sub ?? "", Ui.Small, new Rectangle(10, Height - 34, Width - 20, 24), Ui.Muted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // DualSense Edge buttons as small tiles under the picture: each shows what the button does; click to change it.
+    class RemapChips : Control
+    {
+        public RemapPad Pad;           // holds the button table
+        int hover = -1;
+        static readonly int[] Order = { 0, 1, 2, 3, 11, 12, 13, 14, 4, 5, 6, 7, 8, 9, 10, 15 };
+        public RemapChips()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+        Rectangle Chip(int k)
+        {
+            int w = (Width - 3 * 8) / 4, h = (Height - 3 * 6) / 4;
+            return new Rectangle((k % 4) * (w + 8), (k / 4) * (h + 6), w, h);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            if (Pad == null) return;
+            for (int k = 0; k < 16; k++)
+            {
+                int i = Order[k];
+                var r = Chip(k);
+                bool changed = Pad.Map[i] != i, hot = k == hover && Enabled;
+                using (var p = Ui.Round(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1), 8))
+                {
+                    using (var b = new SolidBrush(changed ? Ui.AccentLight : hot ? Ui.Mix(Ui.ButtonBg, Ui.Accent, 0.2) : Ui.ButtonBg)) g.FillPath(b, p);
+                    using (var pen = new Pen(changed || hot ? Ui.Accent : Ui.ButtonBorder, changed || hot ? 1.8f : 1f)) g.DrawPath(pen, p);
+                }
+                string does = !changed ? "normal" : i >= 14 && Pad.Map[i] == i ? "Nothing" : EdgeProfiles.Buttons[Pad.Map[i]];
+                TextRenderer.DrawText(g, EdgeProfiles.Buttons[i], Ui.Small, new Rectangle(r.X + 10, r.Y + 2, r.Width - 14, r.Height / 2), Enabled ? Ui.Muted : Ui.Border,
+                    TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                TextRenderer.DrawText(g, (changed ? "\u2192 " : "") + does, changed ? Ui.Bold : Ui.Small, new Rectangle(r.X + 10, r.Y + r.Height / 2, r.Width - 14, r.Height / 2 - 2),
+                    !Enabled ? Ui.Muted : changed ? Ui.Accent : Ui.Text, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            }
+        }
+        int Hit(Point p) { for (int k = 0; k < 16; k++) if (Chip(k).Contains(p)) return k; return -1; }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = Hit(e.Location);
+            if (h != hover) { hover = h; Cursor = h >= 0 && Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); }
+            base.OnMouseMove(e);
+        }
+        protected override void OnMouseLeave(EventArgs e) { if (hover >= 0) { hover = -1; Invalidate(); } base.OnMouseLeave(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            int k = Hit(e.Location);
+            if (k < 0 || !Enabled || Pad == null) return;
+            var r = Chip(k);
+            RemapPad.ShowMapMenu(this, new Point(r.X, r.Bottom + 2), Pad.Map, Order[k], () => { Invalidate(); Pad.Invalidate(); Pad.RaiseMapChanged(); });
+        }
+    }
+
+    // GameSir buttons as tiles (5 across): each shows what the button does; click to change it.
+    class GsChips : Control
+    {
+        public GsSettings Settings;
+        public event EventHandler Changed;
+        int hover = -1;
+        static readonly int[] Order = { 8, 9, 10, 11, 4, 5, 18, 19, 16, 17, 0, 1, 2, 3, 6, 7, 13, 14, 12, 15 };
+        public GsChips()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+        Rectangle Chip(int k)
+        {
+            int w = (Width - 4 * 8) / 5, h = (Height - 3 * 6) / 4;
+            return new Rectangle((k % 5) * (w + 8), (k / 5) * (h + 6), w, h);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            if (Settings == null) return;
+            for (int k = 0; k < Order.Length; k++)
+            {
+                int i = Order[k];
+                var r = Chip(k);
+                bool has = Settings.Has[i], changed = has && Settings.IsChanged(i), hot = k == hover && Enabled && has;
+                using (var p = Ui.Round(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1), 8))
+                {
+                    using (var b = new SolidBrush(!has ? Ui.Mix(Ui.ButtonBg, Ui.Page, 0.5) : changed ? Ui.AccentLight : hot ? Ui.Mix(Ui.ButtonBg, Ui.Accent, 0.2) : Ui.ButtonBg)) g.FillPath(b, p);
+                    using (var pen = new Pen(changed || hot ? Ui.Accent : Ui.ButtonBorder, changed || hot ? 1.8f : 1f)) g.DrawPath(pen, p);
+                }
+                string does = !has ? "not here" : Settings.Does(i);
+                TextRenderer.DrawText(g, GsSettings.Slots[i], Ui.Small, new Rectangle(r.X + 10, r.Y + 2, r.Width - 14, r.Height / 2), Enabled && has ? Ui.Muted : Ui.Border,
+                    TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                TextRenderer.DrawText(g, (changed ? "\u2192 " : "") + does, changed ? Ui.Bold : Ui.Small, new Rectangle(r.X + 10, r.Y + r.Height / 2, r.Width - 14, r.Height / 2 - 2),
+                    !Enabled || !has ? Ui.Muted : changed ? Ui.Accent : Ui.Text, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            }
+        }
+        int Hit(Point p) { for (int k = 0; k < Order.Length; k++) if (Chip(k).Contains(p)) return k; return -1; }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = Hit(e.Location);
+            if (h != hover) { hover = h; Cursor = h >= 0 && Enabled && Settings != null && Settings.Has[Order[h]] ? Cursors.Hand : Cursors.Default; Invalidate(); }
+            base.OnMouseMove(e);
+        }
+        protected override void OnMouseLeave(EventArgs e) { if (hover >= 0) { hover = -1; Invalidate(); } base.OnMouseLeave(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            int k = Hit(e.Location);
+            if (k < 0 || !Enabled || Settings == null || !Settings.Has[Order[k]]) return;
+            int slot = Order[k];
+            var r = Chip(k);
+            var menu = new ContextMenuStrip { Renderer = new MenuLook(), ShowImageMargin = false, ShowCheckMargin = true, Font = Ui.Base };
+            menu.Items.Add(new ToolStripLabel(GsSettings.Slots[slot] + " does:") { Font = Ui.Bold, ForeColor = Ui.Muted });
+            var values = new List<int> { 0 };
+            foreach (int t in GsSettings.Targets) if (t != GsSettings.OwnCode(slot)) values.Add(t);
+            if (slot != GsSettings.L4 && slot != GsSettings.R4) values.Add(GsSettings.Nothing);
+            foreach (int v in values)
+            {
+                int val = v;
+                string name = v == 0 ? (slot == GsSettings.L4 || slot == GsSettings.R4 ? "Nothing" : GsSettings.Slots[slot] + " (normal)") : GsSettings.CodeName(v);
+                var item = new ToolStripMenuItem(name) { Checked = Settings.Map[slot] == v };
+                item.Click += delegate { Settings.Map[slot] = val; Invalidate(); if (Changed != null) Changed(this, EventArgs.Empty); };
                 menu.Items.Add(item);
             }
             menu.Closed += delegate { BeginInvoke(new Action(menu.Dispose)); };
-            var r = Spots[i];
-            menu.Show(this, LeftSide[i] ? new Point(r.Right + 6, r.Top) : new Point(Math.Max(0, r.Left - 6 - menu.PreferredSize.Width), r.Top));
+            menu.Show(this, new Point(r.X, r.Bottom + 2));
         }
     }
 
@@ -4291,6 +5068,7 @@ namespace MouseSettingsApp
         public int[,] Keys, Depth;
         public int MaxUm = 3500;
         public static Func<int, string> NameOf;
+        static Font tiny;   // for names that don't fit
         public TravelGrid()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -4314,7 +5092,14 @@ namespace MouseSettingsApp
                 {
                     int code = Keys[r, c];
                     if (code == 0) continue;
-                    var box = new RectangleF(1 + c * w + 2, 1 + r * h + 2, w - 4, h - 4);
+                    // Space spreads over the empty cells next to it (up to 3 each side), like a real space bar.
+                    int c0 = c, c1 = c;
+                    if (code == 44)
+                    {
+                        while (c0 > 0 && c - c0 < 3 && Keys[r, c0 - 1] == 0) c0--;
+                        while (c1 < cols - 1 && c1 - c < 3 && Keys[r, c1 + 1] == 0) c1++;
+                    }
+                    var box = new RectangleF(1 + c0 * w + 2, 1 + r * h + 2, (c1 - c0 + 1) * w - 4, h - 4);
                     using (var path = Ui.Round(box, 6))
                     {
                         using (var b = new SolidBrush(Ui.ButtonBg)) g.FillPath(b, path);
@@ -4330,7 +5115,13 @@ namespace MouseSettingsApp
                         using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, path);
                         bool deep = d > MaxUm / 2;
                         string name = NameOf != null ? NameOf(code) : code.ToString();
-                        TextRenderer.DrawText(g, name, Ui.Small, Rectangle.Round(box), deep ? Color.White : Ui.ButtonText,
+                        var font = Ui.Small;
+                        if (TextRenderer.MeasureText(name, font).Width > box.Width - 2)
+                        {
+                            if (tiny == null || tiny.Size != font.Size * 0.8f) tiny = new Font(font.FontFamily, font.Size * 0.8f);
+                            font = tiny;
+                        }
+                        TextRenderer.DrawText(g, name, font, Rectangle.Round(box), deep ? Color.White : Ui.ButtonText,
                             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                     }
                 }
@@ -4474,10 +5265,10 @@ namespace MouseSettingsApp
             BackColor = Ui.Page;
             ForeColor = Ui.Text;
             ClientSize = new Size(920, 700);
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;      // drag the edges or maximize to make it bigger
+            MaximizeBox = true;
             StartPosition = FormStartPosition.CenterScreen;
-            try { Icon = new Icon(Path.Combine(Store.AppDir, "app.ico")); } catch { }
+            try { Icon = new Icon(ThemeIcon.PathOrDefault); } catch { try { Icon = new Icon(Path.Combine(Store.AppDir, "app.ico")); } catch { } }
 
             BuildHeader();
             BuildNav();
@@ -4631,6 +5422,8 @@ namespace MouseSettingsApp
             }
             if (curPage < 0) return;
             if (curPage == PageCal) UpdateCalChips();
+            // Buttons tab opened before the controller was found (or it changed): read it now
+            if (curPage == PageBtns && (old == null || old.Controller != d.Controller || old.PadGameSir != d.PadGameSir)) RefreshButtonsPage();
             if (!PageAvailable(curPage)) SelectPage(PageForGroup(GroupOf(curPage)));
             else UpdateTabBar(curPage);
         }
@@ -5485,6 +6278,118 @@ namespace MouseSettingsApp
         int padGear = -1;
         bool padBusy;
 
+        // Deadzones (Settings tab): start and end for both sticks and both triggers, in the profile in use
+        FlatCombo[] padDzStart, padDzEnd;
+        int[][] padDzStartVals = new int[4][], padDzEndVals = new int[4][];
+        Button padDzSave;
+        Label padDzNote;
+        GsDeadzones padDzRead, padDzEdit;
+        bool padDzFilling;
+        static readonly int[] DzStickStart = { 0, 10, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200 };
+        static readonly int[] DzStickEnd = { 800, 850, 900, 950, 980, 1000 };
+        static readonly int[] DzTrigStart = { 0, 10, 20, 30, 50, 80, 100, 150, 200, 250, 300 };
+        static readonly int[] DzTrigEnd = { 700, 750, 800, 850, 900, 950, 1000 };
+
+        void BuildPadDeadzones(Panel p)
+        {
+            p.Controls.Add(new Label { Text = "Deadzones (profile in use)", Font = Ui.Bold, Location = new Point(0, 412), Size = new Size(330, 26) });
+            padDzStart = new FlatCombo[4]; padDzEnd = new FlatCombo[4];
+            for (int half = 0; half < 2; half++)
+            {
+                int x = half * 340;
+                p.Controls.Add(new Label { Text = "Start", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(x + 112, 440), Size = new Size(100, 20) });
+                p.Controls.Add(new Label { Text = "Full at", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(x + 218, 440), Size = new Size(100, 20) });
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                int idx = i, x = (i < 2 ? 0 : 340), y = 464 + (i % 2) * 38;
+                p.Controls.Add(new Label { Text = GsDeadzones.Names[i], Font = Ui.Base, Location = new Point(x, y + 4), Size = new Size(108, 26) });
+                padDzStart[i] = new FlatCombo { Location = new Point(x + 112, y), Width = 98 };
+                padDzEnd[i] = new FlatCombo { Location = new Point(x + 218, y), Width = 98 };
+                padDzStart[i].SelectedIndexChanged += delegate { PadDzPicked(idx, true); };
+                padDzEnd[i].SelectedIndexChanged += delegate { PadDzPicked(idx, false); };
+                p.Controls.Add(padDzStart[i]); p.Controls.Add(padDzEnd[i]);
+            }
+            padDzSave = Ui.MakeButton("Save deadzones", new Rectangle(0, 542, 200, 38), true);
+            padDzSave.Click += delegate { SavePadDeadzones(); };
+            p.Controls.Add(padDzSave);
+            padDzNote = new Label
+            {
+                Text = "Start: how far you move before it reacts. Full at: how far for 100%. Default leaves the controller's own setting.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(212, 542), Size = new Size(440, 40), UseMnemonic = false
+            };
+            p.Controls.Add(padDzNote);
+        }
+
+        static string DzText(int v) { return v < 0 ? "Default" : (v % 10 == 0 ? (v / 10).ToString() : (v / 10.0).ToString("0.0")) + "%"; }
+
+        void FillDzCombo(FlatCombo c, int[] steps, int cur, out int[] vals)
+        {
+            var list = new List<int> { -1 };
+            list.AddRange(steps);
+            if (!list.Contains(cur)) { list.Add(cur); list.Sort(); }
+            c.Items.Clear();
+            foreach (int v in list) c.Items.Add(DzText(v));
+            c.SelectedIndex = list.IndexOf(cur);
+            vals = list.ToArray();
+        }
+
+        void ShowPadDeadzones(GsDeadzones d)
+        {
+            padDzRead = d; padDzEdit = d == null ? null : d.Clone();
+            padDzFilling = true;
+            for (int i = 0; i < 4; i++)
+            {
+                bool has = d != null && d.Has[i];
+                FillDzCombo(padDzStart[i], i < 2 ? DzStickStart : DzTrigStart, has ? d.Start[i] : -1, out padDzStartVals[i]);
+                FillDzCombo(padDzEnd[i], i < 2 ? DzStickEnd : DzTrigEnd, has ? d.End[i] : -1, out padDzEndVals[i]);
+                padDzStart[i].Enabled = padDzEnd[i].Enabled = has;
+            }
+            padDzFilling = false;
+            padDzSave.Enabled = false;
+        }
+
+        void PadDzPicked(int i, bool start)
+        {
+            if (padDzFilling || padDzEdit == null) return;
+            var c = start ? padDzStart[i] : padDzEnd[i];
+            if (c.SelectedIndex < 0) return;
+            int v = (start ? padDzStartVals[i] : padDzEndVals[i])[c.SelectedIndex];
+            if (start) padDzEdit.Start[i] = v; else padDzEdit.End[i] = v;
+            // "Default" for one side turns the deadzone off, so show both as Default
+            if (v < 0) { padDzEdit.Start[i] = padDzEdit.End[i] = -1; padDzFilling = true; padDzStart[i].SelectedIndex = 0; padDzEnd[i].SelectedIndex = 0; padDzFilling = false; }
+            else
+            {
+                // The other side was Default: show the neutral value that will be saved with it
+                padDzFilling = true;
+                if (padDzEdit.Start[i] < 0) { padDzEdit.Start[i] = i < 2 ? 50 : 0; padDzStart[i].SelectedIndex = Array.IndexOf(padDzStartVals[i], padDzEdit.Start[i]); }
+                if (padDzEdit.End[i] < 0) { padDzEdit.End[i] = 1000; padDzEnd[i].SelectedIndex = Array.IndexOf(padDzEndVals[i], 1000); }
+                padDzFilling = false;
+            }
+            padDzSave.Enabled = !padBusy && !padDzEdit.SameAs(padDzRead);
+        }
+
+        void SavePadDeadzones()
+        {
+            if (padBusy || padDzEdit == null) return;
+            var edit = padDzEdit.Clone();
+            var before = padDzRead;
+            padBusy = true;
+            SetPadSettingsEnabled(false);
+            padSetInfo.Text = "Saving to your controller...";
+            string err = null;
+            RunInBackground(() =>
+            {
+                try { using (var k = GameSirPad.Open()) err = k == null ? "The controller isn't plugged in." : edit.Write(k, before); }
+                catch (Exception ex) { err = ex.Message; }
+            }, () =>
+            {
+                padBusy = false;
+                SetStatus(err == null ? "Deadzones saved to profile " + edit.Profile + "." : "Deadzones not saved: " + err);
+                LoadPadSettings();
+            });
+        }
+
         void BuildPadSettingsPage(Panel p)
         {
             AddTitle(p, "Controller settings");
@@ -5522,6 +6427,7 @@ namespace MouseSettingsApp
                 Text = "Works with GameSir Tarantula CE, G7 Pro 8K and K2 8K, by cable or their 2.4G dongle. Close GameSir Connect while using this page.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 366), Size = new Size(650, 40)
             });
+            BuildPadDeadzones(p);
             SetPadSettingsEnabled(false);
         }
 
@@ -5529,6 +6435,11 @@ namespace MouseSettingsApp
         {
             foreach (var b in padRateBtns) b.Enabled = on;
             padRumbleLevel.Enabled = padRumbleSave.Enabled = on;
+            if (padDzStart != null)
+            {
+                for (int i = 0; i < 4; i++) padDzStart[i].Enabled = padDzEnd[i].Enabled = on && padDzRead != null && padDzRead.Has[i];
+                padDzSave.Enabled = on && padDzEdit != null && !padDzEdit.SameAs(padDzRead);
+            }
         }
 
         void UpdatePadRateButtons()
@@ -5552,6 +6463,7 @@ namespace MouseSettingsApp
             bool found = false;
             string fw = null;
             int cur = -1, gear = -1, motor = -1;
+            GsDeadzones dz = null;
             RunInBackground(() =>
             {
                 try
@@ -5565,6 +6477,7 @@ namespace MouseSettingsApp
                         int prof = cur >= 1 && cur <= 4 ? cur : 1;
                         var d = k.ReadProfile(prof, 0, 58);
                         if (d != null && d.Length > GameSirPad.RateOffset) { gear = d[GameSirPad.RateOffset]; motor = d[32]; }
+                        try { dz = GsDeadzones.Read(k, prof); } catch { dz = null; }
                     }
                 }
                 catch { }
@@ -5575,6 +6488,7 @@ namespace MouseSettingsApp
                 if (gear < 0) { padSetInfo.Text = "The controller didn't answer. Close GameSir Connect, then click \"Read from controller\"."; return; }
                 padGear = gear;
                 padRumbleLevel.Value = Math.Max(0, Math.Min(4, (int)Math.Round(motor / 25.0)));
+                ShowPadDeadzones(dz);
                 padSetInfo.Text = (devs != null && devs.Controller != null ? devs.Controller : "GameSir") + "  ·  firmware " + (fw ?? "?") + "  ·  using profile " + (cur == GameSirPad.ShiftProfile ? "Shift" : cur.ToString());
                 UpdatePadRateButtons();
                 SetPadSettingsEnabled(true);
@@ -5601,6 +6515,17 @@ namespace MouseSettingsApp
             {
                 try { using (var k = GameSirPad.Open()) { if (k != null) ok = k.SetRateGear(gear); } }
                 catch { }
+                // The controller drops off and comes back after a rate change: wait for it (up to 8 seconds).
+                if (ok)
+                {
+                    Thread.Sleep(800);
+                    int until = Environment.TickCount + 8000;
+                    while (Environment.TickCount - until < 0)
+                    {
+                        try { using (var k = GameSirPad.Open()) if (k != null && k.GetRateGear(1) == gear) break; } catch { }
+                        Thread.Sleep(500);
+                    }
+                }
             }, () =>
             {
                 padBusy = false;
@@ -6007,10 +6932,17 @@ namespace MouseSettingsApp
             calView.Extra = extra;
             calView.Edge = padView.Edge;
             // Buttons tab: draw the controller that is plugged in
-            btnView.Style = !sony ? (psLabels ? RemapPad.DualSense : RemapPad.Xbox)
+            int guess = !sony ? (psLabels ? RemapPad.DualSense : RemapPad.Xbox)
                 : psLive.Model == PsPad.Kind.Edge ? RemapPad.Edge : psLive.Model == PsPad.Kind.DualShock4 ? RemapPad.DualShock4 : RemapPad.DualSense;
-            foreach (var pic in new[] { btnView, btnPad }) { pic.Connected = ok; pic.State = s; pic.Extra = extra; }
-            if (pages[PageBtns].Visible) { if (btnView.Visible) btnView.Invalidate(); if (btnEdgePanel.Visible) btnPad.Invalidate(); }
+            string padName = devs != null ? devs.Controller : null;
+            btnView.Style = RemapPad.StyleFor(padName, guess);
+            foreach (var pic in new[] { btnView, btnPad }) { pic.Connected = ok; pic.State = s; pic.Extra = extra; pic.Caption = padName; }
+            if (pages[PageBtns].Visible)
+            {
+                UpdatePadPictures(padName);
+                if (btnView.Visible) btnView.Invalidate();
+                if (btnEdgePanel.Visible && btnPad.Visible) btnPad.Invalidate();
+            }
             calView.State = s;
             if (pages[PageCal].Visible) calView.Invalidate();
             if (pages[PageCt].Visible) padView.Invalidate();
@@ -7068,15 +8000,46 @@ namespace MouseSettingsApp
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            AppId.ForWindow(Handle);
             SetDarkTitleBar();
             var dev = new[] { new Native.RAWINPUTDEVICE { UsagePage = 1, Usage = 2, Flags = 0, Target = Handle } };
             Native.RegisterRawInputDevices(dev, 1, (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE)));
+        }
+
+        // The Windows colour changed: wait a moment (Windows sends several messages), then redo the icon.
+        System.Windows.Forms.Timer themeIconTimer;
+        void ThemeIconSoon()
+        {
+            if (themeIconTimer == null)
+            {
+                themeIconTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+                themeIconTimer.Tick += (s, e) => { themeIconTimer.Stop(); UpdateThemeIcon(); };
+            }
+            themeIconTimer.Stop(); themeIconTimer.Start();
+        }
+
+        void UpdateThemeIcon()
+        {
+            try
+            {
+                string before = ThemeIcon.Current;
+                string now = ThemeIcon.Ensure();
+                if (now == null || string.Equals(now, before, StringComparison.OrdinalIgnoreCase)) return;
+                var old = Icon;
+                Icon = new Icon(now);
+                if (tray != null) tray.Icon = Icon;
+                if (old != null) old.Dispose();
+                AppId.ForWindow(Handle);
+                if (Installer.IsInstalled) Installer.TagShortcuts();
+            }
+            catch { }
         }
 
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == 0x00FF) OnRawInput(m.LParam); // WM_INPUT
             if (m.Msg == 0x0219 && pages != null) CheckDevicesSoon();   // WM_DEVICECHANGE: something was plugged in or out
+            if (m.Msg == 0x001A || m.Msg == 0x0320) ThemeIconSoon();    // WM_SETTINGCHANGE, WM_DWMCOLORIZATIONCOLORCHANGED
             if (m.Msg == 0x0312 && profiles != null)                    // WM_HOTKEY
             {
                 int i = (int)m.WParam - HotkeyBase;
@@ -8072,6 +9035,63 @@ namespace MouseSettingsApp
 
         Panel whatsNewBox;
 
+        // ---------------- resizing: the sidebar stretches, everything else stays together in the middle
+        readonly Dictionary<Control, Rectangle> layoutBase = new Dictionary<Control, Rectangle>();
+        Size baseClient = Size.Empty;
+        bool sizeRestored;
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            baseClient = ClientSize;                 // the normal size (after Windows scaling)
+            MinimumSize = Size;
+            foreach (Control c in Controls) layoutBase[c] = c.Bounds;
+            try
+            {
+                int w = Store.WinWidth, h = Store.WinHeight;
+                if (w > Width || h > Height)
+                {
+                    var area = Screen.FromControl(this).WorkingArea;
+                    Size = new Size(Math.Min(Math.Max(w, Width), area.Width), Math.Min(Math.Max(h, Height), area.Height));
+                    Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
+                }
+                if (Store.WinMax) WindowState = FormWindowState.Maximized;
+            }
+            catch { }
+            sizeRestored = true;
+            ApplyLayout();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            ApplyLayout();
+            if (!sizeRestored || WindowState == FormWindowState.Minimized) return;
+            try { if (Store.WinMax != (WindowState == FormWindowState.Maximized)) Store.WinMax = WindowState == FormWindowState.Maximized; } catch { }
+        }
+
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            base.OnResizeEnd(e);
+            if (WindowState != FormWindowState.Normal) return;
+            try { Store.WinWidth = Width; Store.WinHeight = Height; } catch { }
+        }
+
+        void ApplyLayout()
+        {
+            if (baseClient.IsEmpty || WindowState == FormWindowState.Minimized) return;
+            int dx = Math.Max(0, ClientSize.Width - baseClient.Width) / 2, dh = Math.Max(0, ClientSize.Height - baseClient.Height);
+            SuspendLayout();
+            foreach (Control c in Controls)
+            {
+                Rectangle r;
+                if (!layoutBase.TryGetValue(c, out r)) { r = c.Bounds; layoutBase[c] = r; }   // added later, placed for the normal size
+                if (c == navPanel) c.Height = r.Height + dh;
+                else c.Location = new Point(r.X + dx, r.Y + dh / 2);
+            }
+            ResumeLayout();
+        }
+
         // A box at the top of the window (no pop-up) with what changed in this version.
         void ShowWhatsNewBox(string title)
         {
@@ -8084,6 +9104,7 @@ namespace MouseSettingsApp
             Controls.Add(box);
             box.BringToFront();
             whatsNewBox = box;
+            ApplyLayout();
         }
 
         // ---------------- Buttons page: controller layout, and remapping on the DualSense Edge
@@ -8093,12 +9114,28 @@ namespace MouseSettingsApp
         RemapPad btnView;
         Button[] btnSlotBtns;
         RemapPad btnPad;
+        PadCard btnCard, btnEdgeCard;
+        RemapChips btnChips;
         Button btnSaveBtn, btnResetBtn, btnReloadBtn;
         int btnSlot = 2;                       // Circle profile ("Profile 1" on a new Edge)
         EdgeProfiles.Profile btnProfile;
         bool btnBusy, btnIsEdge;
         // Order shown on screen: left side, then right side (numbers are the Edge's button table index).
         static readonly int[] BtnOrder = { 0, 1, 2, 3, 11, 12, 13, 14, 4, 5, 6, 7, 8, 9, 10, 15 };
+
+        // GameSir: the same settings GameSir Connect changes, saved in the controller's profiles
+        Panel gsPanel;
+        Label gsInfo;
+        PadCard gsCard;
+        GsChips gsChips;
+        FlatCombo gsRumble;
+        ToggleSwitch gsDpad, gsAbxy;
+        Button[] gsProfileBtns;
+        Button gsSaveBtn, gsResetBtn, gsReloadBtn;
+        GsSettings gsRead, gsEdit;
+        int gsProfile, gsInUse;
+        bool gsBusy, gsFilling;
+        static readonly int[] GsRumbleSteps = { 0, 25, 50, 75, 100 };
 
         void BuildButtonsPage(Panel p)
         {
@@ -8113,7 +9150,10 @@ namespace MouseSettingsApp
             p.Controls.Add(btnNote);
             btnView = new RemapPad { Bounds = new Rectangle(0, 136, 662, 352), Connected = false };
             p.Controls.Add(btnView);
+            btnCard = new PadCard { Bounds = new Rectangle(0, 136, 662, 330), Visible = false };
+            p.Controls.Add(btnCard);
 
+            BuildGameSirButtons(p);
             btnEdgePanel = new Panel { Bounds = new Rectangle(0, 44, 662, 538), Visible = false };
             p.Controls.Add(btnEdgePanel);
             btnEdgePanel.Controls.Add(new Label { Text = "Profile", Font = Ui.Bold, Location = new Point(0, 9), Size = new Size(70, 26) });
@@ -8131,8 +9171,13 @@ namespace MouseSettingsApp
             btnEdgePanel.Controls.Add(btnInfo);
 
             btnPad = new RemapPad { Bounds = new Rectangle(0, 80, 662, 352), Editable = true, Style = RemapPad.Edge };
-            btnPad.MapChanged += delegate { UpdateButtonsDirty(); };
+            btnPad.MapChanged += delegate { UpdateButtonsDirty(); if (btnChips != null) btnChips.Invalidate(); };
             btnEdgePanel.Controls.Add(btnPad);
+            // With a real picture of the controller: the picture on a card, and the buttons as tiles under it.
+            btnEdgeCard = new PadCard { Bounds = new Rectangle(0, 76, 662, 200), Visible = false };
+            btnChips = new RemapChips { Bounds = new Rectangle(0, 284, 662, 154), Pad = btnPad, Visible = false };
+            btnEdgePanel.Controls.Add(btnEdgeCard);
+            btnEdgePanel.Controls.Add(btnChips);
             int by = 444;
             btnSaveBtn = Ui.MakeButton("Save to controller", new Rectangle(0, by, 220, 42), true);
             btnSaveBtn.Click += delegate { AskSaveEdgeButtons(); };
@@ -8148,6 +9193,172 @@ namespace MouseSettingsApp
             });
         }
 
+        void BuildGameSirButtons(Panel p)
+        {
+            gsPanel = new Panel { Bounds = new Rectangle(0, 44, 662, 538), Visible = false };
+            p.Controls.Add(gsPanel);
+            gsPanel.Controls.Add(new Label { Text = "Profile", Font = Ui.Bold, Location = new Point(0, 9), Size = new Size(70, 26) });
+            gsProfileBtns = new Button[4];
+            for (int i = 0; i < 4; i++)
+            {
+                int prof = i + 1;
+                var b = Ui.MakeButton("Profile " + prof, new Rectangle(74 + i * 124, 0, 116, 40), false);
+                b.Click += delegate { if (!gsBusy && gsProfile != prof) LoadGameSirButtons(prof); };
+                gsProfileBtns[i] = b;
+                gsPanel.Controls.Add(b);
+            }
+            gsInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 48), Size = new Size(650, 22), UseMnemonic = false };
+            gsPanel.Controls.Add(gsInfo);
+            gsCard = new PadCard { Bounds = new Rectangle(0, 74, 662, 150) };
+            gsPanel.Controls.Add(gsCard);
+            gsChips = new GsChips { Bounds = new Rectangle(0, 232, 662, 196) };
+            gsChips.Changed += delegate { UpdateGsDirty(); };
+            gsPanel.Controls.Add(gsChips);
+
+            gsPanel.Controls.Add(new Label { Text = "Rumble", Font = Ui.Bold, Location = new Point(0, 442), Size = new Size(72, 26) });
+            gsRumble = new FlatCombo { Location = new Point(74, 438), Width = 110 };
+            gsRumble.SelectedIndexChanged += delegate { if (gsFilling || gsEdit == null || gsRumble.SelectedIndex < 0) return; gsEdit.Rumble = gsRumbleSteps[gsRumble.SelectedIndex]; UpdateGsDirty(); };
+            gsPanel.Controls.Add(gsRumble);
+            gsDpad = new ToggleSwitch { Text = "Lock d-pad diagonals", Font = Ui.Bold, Location = new Point(206, 440), Size = new Size(220, 28) };
+            gsDpad.CheckedChanged += delegate { if (gsFilling || gsEdit == null) return; gsEdit.DpadLock = gsDpad.Checked; UpdateGsDirty(); };
+            gsAbxy = new ToggleSwitch { Text = "Swap A/B and X/Y", Font = Ui.Bold, Location = new Point(440, 440), Size = new Size(222, 28) };
+            gsAbxy.CheckedChanged += delegate { if (gsFilling || gsEdit == null) return; gsEdit.AbxySwap = gsAbxy.Checked; UpdateGsDirty(); };
+            gsPanel.Controls.Add(gsDpad);
+            gsPanel.Controls.Add(gsAbxy);
+
+            gsSaveBtn = Ui.MakeButton("Save to controller", new Rectangle(0, 486, 220, 42), true);
+            gsSaveBtn.Click += delegate { SaveGameSirButtons(); };
+            gsResetBtn = Ui.MakeButton("Reset buttons", new Rectangle(232, 486, 180, 42), false);
+            gsResetBtn.Click += delegate
+            {
+                if (gsEdit == null) return;
+                for (int i = 0; i < GsSettings.Count; i++) if (i != GsSettings.L4 && i != GsSettings.R4) gsEdit.Map[i] = 0;
+                gsChips.Invalidate(); UpdateGsDirty();
+            };
+            gsReloadBtn = Ui.MakeButton("Read again", new Rectangle(424, 486, 150, 42), false);
+            gsReloadBtn.Click += delegate { LoadGameSirButtons(gsProfile); };
+            gsPanel.Controls.AddRange(new Control[] { gsSaveBtn, gsResetBtn, gsReloadBtn });
+        }
+
+        // Reads a profile from the GameSir controller (0 = the one in use).
+        void LoadGameSirButtons(int profile)
+        {
+            if (gsBusy) return;
+            gsBusy = true;
+            SetGsEnabled(false);
+            gsInfo.Text = "Reading the controller...";
+            GsSettings got = null;
+            int inUse = -1;
+            bool full = false;
+            string err = null;
+            RunInBackground(() =>
+            {
+                try
+                {
+                    using (var k = GameSirPad.Open(true))
+                    {
+                        if (k == null) { err = "none"; return; }
+                        full = k.FullLayout;
+                        inUse = k.CurrentProfile();
+                        int prof = profile > 0 ? profile : inUse >= 1 && inUse <= 4 ? inUse : 1;
+                        got = GsSettings.Read(k, prof);
+                        if (got == null) err = "The controller didn't answer. Plug it in with the cable, close GameSir Connect, and click Read again.";
+                    }
+                }
+                catch (Exception ex) { err = ex.Message; }
+            }, () =>
+            {
+                gsBusy = false;
+                if (err == "none") { gsPanel.Visible = false; ShowButtonsNote(); return; }
+                gsPanel.Visible = true;
+                btnNote.Visible = btnSub.Visible = btnView.Visible = btnCard.Visible = false;
+                if (inUse >= 1) gsInUse = inUse;
+                if (got == null)
+                {
+                    gsInfo.Text = err;
+                    gsRead = gsEdit = null; gsChips.Settings = null; gsChips.Invalidate();
+                    SetGsEnabled(false); gsReloadBtn.Enabled = true;
+                    return;
+                }
+                gsProfile = got.Profile;
+                gsRead = got; gsEdit = got.Clone();
+                for (int i = 0; i < 4; i++)
+                {
+                    StyleChoice(gsProfileBtns[i], i + 1 == gsProfile);
+                    gsProfileBtns[i].Text = "Profile " + (i + 1) + (i + 1 == gsInUse ? " \u2022" : "");
+                }
+                gsInfo.Text = "Profile " + gsProfile + (gsProfile == gsInUse ? " (in use now)" : " (not in use; switch with the profile button on the controller)") +
+                              ". Click a button to change it, then Save to controller." + (full ? "" : " Back buttons and triggers: use GameSir Connect for this model.");
+                ShowGsSettings();
+                SetGsEnabled(true);
+            });
+        }
+
+        void ShowGsSettings()
+        {
+            gsFilling = true;
+            gsChips.Settings = gsEdit;
+            gsChips.Invalidate();
+            var steps = new List<int>(GsRumbleSteps);
+            if (gsEdit.Rumble >= 0 && !steps.Contains(gsEdit.Rumble)) { steps.Add(gsEdit.Rumble); steps.Sort(); }
+            gsRumble.Items.Clear();
+            foreach (int v in steps) gsRumble.Items.Add(v == 0 ? "Off" : v + "%");
+            gsRumbleSteps = steps.ToArray();
+            gsRumble.SelectedIndex = Math.Max(0, steps.IndexOf(Math.Max(0, gsEdit.Rumble)));
+            gsDpad.Checked = gsEdit.DpadLock;
+            gsAbxy.Checked = gsEdit.AbxySwap;
+            gsFilling = false;
+            UpdateGsDirty();
+        }
+        int[] gsRumbleSteps = GsRumbleSteps;
+
+        void UpdateGsDirty()
+        {
+            if (gsSaveBtn == null) return;
+            gsSaveBtn.Enabled = !gsBusy && gsEdit != null && !gsEdit.SameAs(gsRead);
+        }
+
+        void SetGsEnabled(bool on)
+        {
+            gsChips.Enabled = gsRumble.Enabled = gsDpad.Enabled = gsAbxy.Enabled = on;
+            foreach (var b in gsProfileBtns) b.Enabled = on;
+            gsResetBtn.Enabled = gsReloadBtn.Enabled = on;
+            if (on) UpdateGsDirty(); else gsSaveBtn.Enabled = false;
+        }
+
+        void SaveGameSirButtons()
+        {
+            if (gsBusy || gsEdit == null || gsRead == null) return;
+            gsBusy = true;
+            SetGsEnabled(false);
+            gsInfo.Text = "Saving...";
+            var edit = gsEdit.Clone();
+            var before = gsRead;
+            string err = null;
+            RunInBackground(() =>
+            {
+                try
+                {
+                    using (var k = GameSirPad.Open(true))
+                        err = k == null ? "The controller isn't plugged in." : edit.Write(k, before);
+                }
+                catch (Exception ex) { err = ex.Message; }
+            }, () =>
+            {
+                gsBusy = false;
+                if (err != null) { SetStatus("Not saved: " + err); gsInfo.Text = err; SetGsEnabled(true); return; }
+                SetStatus("Saved to profile " + edit.Profile + " on the controller.");
+                LoadGameSirButtons(edit.Profile);
+            });
+        }
+
+        void ShowButtonsNote()
+        {
+            btnNote.Visible = btnSub.Visible = true;
+            UpdatePadPictures(devs != null ? devs.Controller : null);
+            btnNote.Text = "Here is your GameSir controller. Press a button to test it. Its settings can't be changed from GearDeck; use GameSir Connect.";
+        }
+
         void RefreshButtonsPage()
         {
             bool present = false;
@@ -8155,17 +9366,53 @@ namespace MouseSettingsApp
             {
                 btnIsEdge = present;
                 btnEdgePanel.Visible = present;
-                btnView.Visible = btnNote.Visible = btnSub.Visible = !present;
+                btnNote.Visible = btnSub.Visible = !present;
+                if (present) gsPanel.Visible = false;
+                UpdatePadPictures(devs != null ? devs.Controller : null);
                 if (present) { btnNote.Text = ""; LoadEdgeButtons(); return; }
                 if (devs != null && (devs.PadTarantula || devs.PadGameSir))
-                    btnNote.Text = "Here is your GameSir controller. Press a button to see it light up. Changing its buttons from GearDeck isn't available yet.";
+                {
+                    btnNote.Text = "Reading your GameSir controller...";
+                    LoadGameSirButtons(gsPanel.Visible ? gsProfile : 0);
+                }
                 else if (devs != null && devs.PadSony)
-                    btnNote.Text = "Here is your PlayStation controller. Press a button to see it light up. It doesn't store button changes inside the controller, so they can't be changed here.";
+                    btnNote.Text = "Here is your PlayStation controller. Press a button to test it. It doesn't store button changes inside the controller, so they can't be changed here.";
                 else if (devs != null && (devs.PadXInput || devs.PadOther))
-                    btnNote.Text = "Here is your controller. Press a button to see it light up. It doesn't store button changes that GearDeck can edit.";
+                    btnNote.Text = "Here is your controller. Press a button to test it. It doesn't store button changes that GearDeck can edit.";
                 else
-                    btnNote.Text = btnView.Connected ? "Here is your controller. Press a button to see it light up." : "No controller found. Plug one in with a cable.";
+                    btnNote.Text = btnView.Connected ? "Here is your controller. Press a button to test it." : "No controller found. Plug one in with a cable.";
             });
+        }
+
+        // Shows the real picture of the controller when its maker's app has one on this PC, otherwise the drawing.
+        void UpdatePadPictures(string padName)
+        {
+            if (gsPanel != null && gsPanel.Visible)
+            {
+                btnView.Visible = btnCard.Visible = false;
+                var pic = PadPhotos.For(padName);
+                string line = btnView.PressedText();
+                if (gsCard.Photo != pic || gsCard.Title != padName || gsCard.Sub != line)
+                {
+                    gsCard.Photo = pic; gsCard.Title = padName; gsCard.Sub = line;
+                    gsCard.Invalidate();
+                }
+                return;
+            }
+            bool edge = btnIsEdge;
+            var photo = edge || btnView.Connected ? PadPhotos.For(padName) : null;
+            btnView.Visible = !edge && photo == null;
+            btnCard.Visible = !edge && photo != null;
+            btnPad.Visible = photo == null;
+            btnEdgeCard.Visible = btnChips.Visible = photo != null;
+            if (photo == null) return;
+            var card = edge ? btnEdgeCard : btnCard;
+            string sub = (edge ? btnPad : btnView).PressedText();
+            if (card.Photo != photo || card.Title != padName || card.Sub != sub)
+            {
+                card.Photo = photo; card.Title = padName; card.Sub = sub;
+                card.Invalidate();
+            }
         }
 
         void LoadEdgeButtons()
@@ -8199,6 +9446,7 @@ namespace MouseSettingsApp
         void ShowEdgeMap(byte[] map)
         {
             btnPad.SetMap(map);
+            btnChips.Invalidate();
             UpdateButtonsDirty();
         }
 
@@ -8213,7 +9461,7 @@ namespace MouseSettingsApp
 
         void SetEdgeButtonsEnabled(bool on)
         {
-            btnPad.Enabled = on;
+            btnPad.Enabled = btnChips.Enabled = on;
             foreach (var b in btnSlotBtns) b.Enabled = on;
             btnResetBtn.Enabled = btnReloadBtn.Enabled = on;
             UpdateButtonsDirty();
@@ -8565,9 +9813,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.7.3";
+        public const string Version = "1.7.4";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "A fresh look: icons in the sidebar, new drop-down menus, rounded lists and dark scroll bars.\n\nNew Buttons tab for controllers: see your controller's buttons, and on a DualSense Edge change what every button does (back buttons too), saved inside the controller for each profile.\n\nStick calibration fixed for PlayStation controllers (3 laps per stick with a counter). No more pop-ups when changing a polling rate: click Confirm at the bottom right.";
+        public const string WhatsNew = "GameSir controllers: change every button (L4/R4 and the triggers too), turn buttons off, set rumble, lock d-pad diagonals and swap A/B X/Y, for each of the 4 profiles, on the Buttons tab. Stick and trigger deadzones on the controller Settings tab.\n\nThe window can now be resized, and the Buttons tab shows a picture of your controller. GearDeck has its own icon on the taskbar, in your Windows accent colour (it changes when you change the colour in Windows).";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -8829,6 +10077,7 @@ namespace MouseSettingsApp
         public static void Main(string[] args)
         {
             try { Native.SetProcessDPIAware(); } catch { }
+            AppId.ForProcess();
             foreach (var a in args)
                 if (a.StartsWith("--appdir=", StringComparison.OrdinalIgnoreCase)) Store.AppDir = a.Substring(9);
             bool hiddenStart = args.Any(a => a.TrimStart('-', '/').Equals("tray", StringComparison.OrdinalIgnoreCase));
@@ -8859,6 +10108,8 @@ namespace MouseSettingsApp
 
                 Application.EnableVisualStyles();
                 try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
+                ThemeIcon.Ensure();
+                try { if (Installer.IsInstalled) Installer.TagShortcuts(); } catch { }
                 bool hidden = hiddenStart;
                 try
                 {
