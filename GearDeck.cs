@@ -1068,12 +1068,29 @@ namespace MouseSettingsApp
         }
     }
 
-    // Razer keyboards: polling rate with the commands documented by the open-source OpenRazer driver.
-    // Only the models OpenRazer lists for polling rate; GearDeck reads the rate first and changes nothing if that fails.
+    // Razer keyboards and keypads: polling rate with the commands documented by the open-source OpenRazer driver.
+    // Newer boards use the 8000 Hz command (00/C0, 00/40), older ones the 1000 Hz one (00/85, 00/05).
+    // GearDeck reads the rate first and changes nothing if the keyboard doesn't answer.
     class RazerKeyboard : IDisposable
     {
-        // PID -> (transaction id, USB interface the command report goes to, wait in ms)
-        static readonly Dictionary<string, int[]> Models = new Dictionary<string, int[]>
+        // Every Razer keyboard and keypad OpenRazer knows (not the Blade laptops): PID|name.
+        const string ModelList = "010d|BlackWidow Ultimate 2012;010e|BlackWidow Stealth Edition;010f|Anansi;0111|Nostromo;0113|Orbweaver;0118|DeathStalker Essential;011a|BlackWidow Ultimate 2013;011b|BlackWidow Stealth;011c|BlackWidow Tournament Edition 2014;0201|Tartarus;0202|DeathStalker Expert;0203|BlackWidow Chroma;0204|DeathStalker Chroma;0207|Orbweaver Chroma;0208|Tartarus Chroma;0209|BlackWidow Chroma TE;0211|BlackWidow Overwatch;0214|BlackWidow Ultimate 2016;0216|BlackWidow X Chroma;0217|BlackWidow X Ultimate;021a|BlackWidow X Chroma TE;021e|Ornata Chroma;021f|Ornata;0221|BlackWidow Chroma V2;0226|Huntsman Elite;0227|Huntsman;0228|BlackWidow Elite;022a|Cynosa Chroma;022b|Tartarus V2;022c|Cynosa Chroma Pro;0235|BlackWidow Lite;0237|BlackWidow Essential;023f|Cynosa Lite;0241|BlackWidow 2019;0243|Huntsman TE;0244|Tartarus Pro;024e|BlackWidow V3;0257|Huntsman Mini;0258|BlackWidow V3 Mini HyperSpeed;025a|BlackWidow V3 Pro;025c|BlackWidow V3 Pro;025d|Ornata V2;025e|Cynosa V2;0266|Huntsman V2 Analog;0269|Huntsman Mini JP;026b|Huntsman V2 Tenkeyless;026c|Huntsman V2;0271|BlackWidow V3 Mini HyperSpeed;0282|Huntsman Mini Analog;0287|BlackWidow V4;028d|BlackWidow V4 Pro;028f|Ornata V3;0290|DeathStalker V2 Pro;0292|DeathStalker V2 Pro;0293|BlackWidow V4 X;0294|Ornata V3 X;0295|DeathStalker V2;0296|DeathStalker V2 Pro TKL;0298|DeathStalker V2 Pro TKL;02a1|Ornata V3;02a2|Ornata V3 X;02a3|Ornata V3 Tenkeyless;02a5|BlackWidow V4 75%;02a6|Huntsman V3 Pro;02a7|Huntsman V3 Pro TKL;02b0|Huntsman V3 Pro Mini;02b9|BlackWidow V4 Mini HyperSpeed;02ba|BlackWidow V4 Mini HyperSpeed;02cd|Joro;02cf|Huntsman V3 Pro 8KHz;02d2|BlackWidow V4 Low-profile TKL HyperSpeed;02d4|BlackWidow V4 Low-profile TKL HyperSpeed;02d5|BlackWidow V4 TKL HyperSpeed;02d7|BlackWidow V4 TKL HyperSpeed;02e3|Reclusa X Mini 65%;02ea|Huntsman V3 HE Magnetic TKL 8KHz;0a24|BlackWidow V3 TK";
+        static Dictionary<string, string> names;
+        public static Dictionary<string, string> Names
+        {
+            get
+            {
+                if (names == null)
+                {
+                    var d = new Dictionary<string, string>();
+                    foreach (var e in ModelList.Split(';')) { var p = e.Split('|'); d[p[0]] = p[1]; }
+                    names = d;
+                }
+                return names;
+            }
+        }
+        // Tested by OpenRazer: PID -> (transaction id, USB interface the command report goes to, wait in ms)
+        static readonly Dictionary<string, int[]> Known = new Dictionary<string, int[]>
         {
             { "026b", new[] { 0x1F, 3, 1 } },   // Huntsman V2 Tenkeyless
             { "026c", new[] { 0x1F, 3, 1 } },   // Huntsman V2
@@ -1085,8 +1102,15 @@ namespace MouseSettingsApp
             { "02d5", new[] { 0x9F, 2, 5 } },   // BlackWidow V4 TKL HyperSpeed (wireless)
             { "02d2", new[] { 0x9F, 2, 5 } },   // BlackWidow V4 Low Profile TKL HyperSpeed (wireless)
         };
+        // Wireless (HyperSpeed / Bluetooth dongle) PIDs: they want transaction id 0x9F and a longer wait.
+        static readonly string[] Wireless = { "025c", "0271", "0290", "0296", "02ba", "02d5", "02d2" };
+        // Ornata, Cynosa and BlackWidow Lite boards use transaction id 0x3F.
+        static readonly string[] Tid3F = { "0235", "021f", "021e", "025d", "022a", "022c", "023f", "0227", "0226", "0243", "0257", "0269", "0237", "0241", "024e", "0a24" };
+
         public static readonly int[] AllRates = { 125, 250, 500, 1000, 2000, 4000, 8000 };
         static readonly int[] Codes = { 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01 };   // same order as AllRates
+        static readonly int[] OldRates = { 125, 500, 1000 };
+        static readonly int[] OldCodes = { 0x08, 0x02, 0x01 };
 
         [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_SetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
         [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
@@ -1094,35 +1118,74 @@ namespace MouseSettingsApp
         Microsoft.Win32.SafeHandles.SafeFileHandle h;
         byte tid;
         int wait;
+        bool fast;          // the 8000 Hz command answers
+        public string Name;
 
-        public static bool Present() { return Hid.Paths().Any(p => { string l = p.ToLowerInvariant(); return l.Contains("vid_1532") && Models.Keys.Any(k => l.Contains("pid_" + k)); }); }
+        static string PidOf(string lowerPath)
+        {
+            var m = Regex.Match(lowerPath, "vid_1532&pid_([0-9a-f]{4})");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        public static bool Present()
+        {
+            return Hid.Paths().Any(p => { var pid = PidOf(p.ToLowerInvariant()); return pid != null && Names.ContainsKey(pid); });
+        }
 
         public static RazerKeyboard Open()
         {
+            // Every interface of a known keyboard that has the 90-byte settings report, the likely one first.
+            var tries = new List<Tuple<string, string, int>>();
             foreach (var path in Hid.Paths())
             {
                 string l = path.ToLowerInvariant();
-                if (!l.Contains("vid_1532")) continue;
-                var m = Regex.Match(l, "pid_([0-9a-f]{4})");
-                int[] model;
-                if (!m.Success || !Models.TryGetValue(m.Groups[1].Value, out model)) continue;
-                if (!l.Contains("&mi_0" + model[1])) continue;
+                string pid = PidOf(l);
+                if (pid == null || !Names.ContainsKey(pid)) continue;
                 Hid.HIDP_CAPS caps;
                 try { if (!Hid.GetCaps(path, out caps) || caps.FeatureReportByteLength < 91) continue; } catch { continue; }
-                var handle = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-                if (handle.IsInvalid) { handle.Dispose(); handle = Native.CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); }
+                var mi = Regex.Match(l, "&mi_0([0-9])");
+                int iface = mi.Success ? mi.Groups[1].Value[0] - '0' : 0;
+                int[] known;
+                int rank = Known.TryGetValue(pid, out known) ? (iface == known[1] ? 0 : 9) : (iface == 0 ? 1 : iface == 3 ? 2 : iface == 2 ? 3 : 4);
+                tries.Add(Tuple.Create(path, pid, rank));
+            }
+            foreach (var t in tries.OrderBy(x => x.Item3))
+            {
+                string pid = t.Item2;
+                int[] known;
+                bool isKnown = Known.TryGetValue(pid, out known);
+                if (isKnown && t.Item3 == 9) continue;    // OpenRazer says which interface: only that one
+                var tids = new List<byte>();
+                if (isKnown) tids.Add((byte)known[0]);
+                else
+                {
+                    if (Wireless.Contains(pid)) tids.Add(0x9F);
+                    if (Tid3F.Contains(pid)) tids.Add(0x3F);
+                    foreach (byte x in new byte[] { 0x1F, 0x3F, 0xFF, 0x9F }) if (!tids.Contains(x)) tids.Add(x);
+                }
+                int w = isKnown ? known[2] : (Wireless.Contains(pid) ? 5 : 2);
+                var handle = Native.CreateFile(t.Item1, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                if (handle.IsInvalid) { handle.Dispose(); handle = Native.CreateFile(t.Item1, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); }
                 if (handle.IsInvalid) { handle.Dispose(); continue; }
-                var k = new RazerKeyboard { h = handle, tid = (byte)model[0], wait = model[2] };
-                if (k.GetRate() > 0) return k;     // answered the way OpenRazer says it should
+                var k = new RazerKeyboard { h = handle, wait = w, Name = "Razer " + Names[pid] };
+                foreach (var id in tids)
+                {
+                    k.tid = id;
+                    k.fast = true;
+                    if (k.GetRate(2) > 0) return k;
+                    if (isKnown) break;                    // OpenRazer models use the 8000 Hz command only
+                    k.fast = false;
+                    if (k.GetRate(2) > 0) return k;
+                }
                 k.Dispose();
             }
             return null;
         }
 
         // Sends one 90-byte command (plus report id 0) and returns the answer, or null.
-        byte[] Ask(byte cls, byte id, byte size, byte[] args)
+        byte[] Ask(byte cls, byte id, byte size, byte[] args, int attempts = 5)
         {
-            for (int attempt = 0; attempt < 5; attempt++)
+            for (int attempt = 0; attempt < attempts; attempt++)
             {
                 var b = new byte[91];
                 b[2] = tid; b[6] = size; b[7] = cls; b[8] = id;
@@ -1133,31 +1196,549 @@ namespace MouseSettingsApp
                 if (!HidD_SetFeature(h, b, b.Length)) return null;
                 Thread.Sleep(wait);
                 var r = new byte[91];
-                if (!HidD_GetFeature(h, r, r.Length)) return null;
-                if (r[7] == cls && r[8] == id && (r[1] == 0x02 || r[1] == 0x01)) return r;   // successful / busy
+                for (int poll = 0; poll < 20; poll++)
+                {
+                    if (!HidD_GetFeature(h, r, r.Length)) return null;
+                    if (r[1] != 0x01 && r[1] != 0x00) break;   // 0 = not looked at yet, 1 = busy
+                    Thread.Sleep(10);
+                }
+                if (r[7] == cls && r[8] == id && (r[1] == 0x02 || r[1] == 0x01)) return r;   // done (or still busy restarting)
+                if (r[1] == 0x05 || r[1] == 0x03) return null;   // the keyboard doesn't know this command
                 Thread.Sleep(10);
             }
             return null;
         }
 
-        public List<int> Rates { get { return AllRates.ToList(); } }
+        public List<int> Rates { get { return (fast ? AllRates : OldRates).ToList(); } }
 
-        public int GetRate()
+        public int GetRate() { return GetRate(5); }
+
+        int GetRate(int attempts)
         {
-            var r = Ask(0x00, 0xC0, 1, null);
-            if (r == null) return 0;
-            int i = Array.IndexOf(Codes, (int)r[10]);    // arguments[1]
-            return i < 0 ? 0 : AllRates[i];
+            if (fast)
+            {
+                var r = Ask(0x00, 0xC0, 1, null, attempts);
+                if (r == null) return 0;
+                int i = Array.IndexOf(Codes, (int)r[10]);    // arguments[1]
+                return i < 0 ? 0 : AllRates[i];
+            }
+            else
+            {
+                var r = Ask(0x00, 0x85, 1, null, attempts);
+                if (r == null) return 0;
+                int i = Array.IndexOf(OldCodes, (int)r[9]);  // arguments[0]
+                return i < 0 ? 0 : OldRates[i];
+            }
         }
 
         public void SetRate(int hz)
         {
-            int i = Array.IndexOf(AllRates, hz);
-            if (i < 0) throw new ArgumentException("This keyboard doesn't support " + hz + " Hz.");
-            if (Ask(0x00, 0x40, 2, new byte[] { 0x00, (byte)Codes[i] }) == null) throw new TimeoutException("The keyboard didn't accept the change.");
+            bool ok;
+            if (fast)
+            {
+                int i = Array.IndexOf(AllRates, hz);
+                if (i < 0) throw new ArgumentException("This keyboard doesn't support " + hz + " Hz.");
+                ok = Ask(0x00, 0x40, 2, new byte[] { 0x00, (byte)Codes[i] }) != null;
+            }
+            else
+            {
+                int i = Array.IndexOf(OldRates, hz);
+                if (i < 0) throw new ArgumentException("This keyboard doesn't support " + hz + " Hz.");
+                ok = Ask(0x00, 0x05, 1, new byte[] { (byte)OldCodes[i] }) != null;
+            }
+            if (!ok) throw new TimeoutException("The keyboard didn't accept " + hz + " Hz.");
         }
 
         public void Dispose() { if (h != null) h.Dispose(); }
+    }
+
+    // SteelSeries mice: DPI and polling rate with the commands from the open-source rivalcfg project.
+    // SteelSeries mice can't be asked what they are set to, so GearDeck remembers what it last set.
+    class SteelMouse : IMouseCtl, IDisposable, ISeedable
+    {
+        const string CoreHex = "04,06,08,0B,0D,0F,12,14,16,19,1B,1D,20,22,24,27,29,2B,2E,30,32,34,37,39,3B,3E,40,42,45,47,49,4C,4E,50,53,55,57,5A,5C,5E,61,63,65,68,6A,6C,6F,71,73,76,78,7A,7D,7F,81,84,86,88,8B,8D,8F,92,94,96,99,9B,9D,A0,A2,A4,A7,A9,AB,AD,B0,B2,B4,B7,B9,BC,BE,C0,C3,C5";     // TrueMove Core / PMW3326 sensors: 200..8500 DPI in steps of 100
+        const string AirHex = "00,02,03,04,05,06,07,09,0A,0B,0C,0D,0E,10,11,12,13,14,16,17,18,19,1A,1B,1D,1E,1F,20,21,23,25,26,27,28,29,2A,2C,2D,2E,2F,30,32,33,34,35,36,38,39,3A,3B,3C,3E,3F,40,41,42,44,45,46,47,48,4A,4B,4C,4D,4E,50,51,52,53,54,56,57,58,59,5A,5C,5D,5E,5F,60,62,63,64,65,66,68,69,6A,6B,6C,6E,6F,70,71,72,74,75,76,77,78,7A,7B,7C,7D,7E,80,81,82,83,84,86,87,88,89,8A,8C,8D,8E,8F,90,92,93,94,95,96,98,99,9A,9B,9C,9E,9F,A0,A1,A2,A4,A5,A6,A7,A8,AA,AB,AC,AD,AE,B0,B1,B2,B3,B4,B5,B6,B7,B8,B9,BA,BB,BC,BD,BF,C0,C2,C3,C4,C5,C6,C7,C9,CA,CB,CC,CD,CF,D0,D1,D2,D3,D5,D6";       // TrueMove Air sensor: 100..18000 DPI in steps of 100
+        enum K { None, Range, Choice, Table2, Multi, MultiTable, XyXy, XxYy }
+        class Fam
+        {
+            public string Pids;          // "pid:name,pid:name"
+            public int Ep;               // USB interface
+            public K Kind;
+            public string Sens, Sens2, Suffix = "", Poll, Save;
+            public bool Shifted;         // polling codes 125->03 ... 1000->00 instead of 125->04 ... 1000->01
+            public bool Wireless;        // 2.4 GHz: first command byte | 0x40
+            public int Min, Max, Step, Div, Sub;   // Range / Multi: byte = dpi / Div - Sub
+            public bool Air, Flag;       // table: Air (else Core); Multi: count as bit flags
+            public int Len = 1, First;   // value bytes, first preset number
+            public string Choices;       // Choice: "dpi:hex,..."
+            public int Pad;              // pad the command to this many bytes
+        }
+        static readonly Fam[] Fams =
+        {
+            new Fam { Pids = "1824:Rival 3,184c:Rival 3", Ep = 3, Kind = K.MultiTable, Sens = "0B 00", Poll = "04 00", Save = "09 00", First = 1 },
+            new Fam { Pids = "1870:Rival 3 Gen 2", Ep = 3, Kind = K.XyXy, Sens = "34", Poll = "2B", Save = "11 00", First = 0 },
+            new Fam { Pids = "1830:Rival 3 Wireless", Ep = 3, Kind = K.None, Poll = "17", Shifted = true, Save = "09" },
+            new Fam { Pids = "1872:Rival 3 Wireless Gen 2", Ep = 3, Kind = K.XxYy, Sens = "2C", Poll = "17", Shifted = true, Save = "09", Air = true, First = 1 },
+            new Fam { Pids = "1724:Rival 600,172e:Rival 600,1700:Rival 700,1730:Rival 710,170e:Rival 500", Ep = 0, Kind = K.Range, Sens = "03 00 01", Sens2 = "03 00 02", Suffix = "00 42", Min = 100, Max = 12000, Step = 100, Div = 100, Sub = 1, Poll = "04 00", Save = "09 00" },
+            new Fam { Pids = "172b:Rival 650 Wireless,1726:Rival 650 Wireless", Ep = 0, Kind = K.Range, Sens = "15 01", Sens2 = "15 02", Min = 100, Max = 12000, Step = 100, Div = 100, Sub = 1, Poll = "17", Save = "09" },
+            new Fam { Pids = "1720:Rival 310,171e:Rival 310,1736:Rival 310,1722:Sensei 310", Ep = 0, Kind = K.Range, Sens = "53 00 01", Sens2 = "53 00 02", Suffix = "00 42", Min = 100, Max = 12000, Step = 100, Div = 100, Sub = 1, Poll = "54 00", Save = "59 00" },
+            new Fam { Pids = "1384:Rival,1392:Rival,1710:Rival 300,1712:Rival 300,171c:Rival 300,1394:Rival 300,171a:Rival 300,1716:Rival 300,1714:Rival 300,1718:Rival 300", Ep = 0, Kind = K.Range, Sens = "03 01", Sens2 = "03 02", Min = 50, Max = 6500, Step = 50, Div = 50, Sub = 0, Poll = "04 00", Save = "09 00" },
+            new Fam { Pids = "1810:Rival 300S,1729:Rival 110,1816:Rival 106", Ep = 0, Kind = K.Table2, Sens = "03 01", Sens2 = "03 02", Max = 7200, Poll = "04 00", Save = "09 00", Pad = 32 },
+            new Fam { Pids = "1702:Rival 100,170a:Rival 100,170b:Rival 100,170c:Rival 100,1814:Rival 105,1706:Rival 95,1707:Rival 95,1704:Rival 95,1708:Rival 100", Ep = 0, Kind = K.Choice, Sens = "03 01", Sens2 = "03 02", Choices = "250:08,500:07,1000:06,1250:05,1500:04,1750:03,2000:02,4000:01", Poll = "04 00", Save = "09 00" },
+            new Fam { Pids = "137a:Kana v2", Ep = 0, Kind = K.Choice, Sens = "03 01", Sens2 = "03 02", Choices = "400:08,800:07,1200:06,1600:05,2000:04,2400:03,3200:02,4000:01", Poll = "04 00", Save = "09 00" },
+            new Fam { Pids = "1366:Kinzu v2,1378:Kinzu v2", Ep = 0, Kind = K.Choice, Sens = "03 01", Sens2 = "03 02", Choices = "400:04,800:03,1600:02,3200:01", Poll = "04 00", Save = "09 00" },
+            new Fam { Pids = "1369:Sensei RAW,1362:Sensei RAW,136d:Sensei RAW,136f:Sensei RAW,1380:Sensei RAW,1390:Sensei RAW", Ep = 0, Kind = K.Range, Sens = "03 01", Sens2 = "03 02", Min = 90, Max = 5670, Step = 90, Div = 90, Sub = 0, Poll = "04 00", Save = "09 00" },
+            new Fam { Pids = "1832:Sensei TEN,1834:Sensei TEN", Ep = 0, Kind = K.Multi, Sens = "55 00", Flag = true, First = 1, Min = 50, Max = 18000, Step = 50, Div = 50, Len = 2, Poll = "54 00", Save = "59 00" },
+            new Fam { Pids = "182e:Prime,182a:Prime,1856:Prime,182c:Prime+", Ep = 0, Kind = K.Multi, Sens = "61", First = 0, Min = 50, Max = 18000, Step = 50, Div = 50, Len = 2, Poll = "5D", Save = "59" },
+            new Fam { Pids = "184d:Prime Mini", Ep = 3, Kind = K.Multi, Sens = "2D", First = 0, Min = 50, Max = 18000, Step = 50, Div = 50, Len = 2, Poll = "2B", Save = "11 00" },
+            new Fam { Pids = "1842:Prime Wireless,184a:Prime Mini Wireless,183a:Aerox 3 Wireless,187a:Aerox 3 Wireless,1854:Aerox 5 Wireless,185e:Aerox 5 Wireless,1862:Aerox 5 Wireless,185a:Aerox 9 Wireless,1876:Aerox 9 Wireless", Ep = 3, Kind = K.MultiTable, Air = true, Sens = "2D", First = 0, Poll = "2B", Shifted = true, Save = "11 00" },
+            new Fam { Pids = "1840:Prime Wireless,1848:Prime Mini Wireless,1838:Aerox 3 Wireless,1878:Aerox 3 Wireless,1852:Aerox 5 Wireless,185c:Aerox 5 Wireless,1860:Aerox 5 Wireless,1858:Aerox 9 Wireless,1874:Aerox 9 Wireless", Ep = 3, Kind = K.MultiTable, Air = true, Sens = "2D", First = 0, Poll = "2B", Shifted = true, Save = "11 00", Wireless = true },
+            new Fam { Pids = "1836:Aerox 3", Ep = 3, Kind = K.MultiTable, Sens = "2D", First = 1, Poll = "2B", Save = "11 00" },
+            new Fam { Pids = "1850:Aerox 5", Ep = 3, Kind = K.MultiTable, Air = true, Sens = "2D", First = 0, Poll = "2B", Save = "11 00" },
+            new Fam { Pids = "183c:Rival 5,183e:Rival 5", Ep = 0, Kind = K.MultiTable, Air = true, Sens = "2D", First = 0, Poll = "2B", Save = "11 00" },
+        };
+        static readonly int[] RateHz = { 125, 250, 500, 1000 };
+
+        Fam fam;
+        FileStream fs;
+        int outLen;
+        int lastRate, lastDpi;
+        public string Name;
+        readonly List<KeyValuePair<int, byte>> table = new List<KeyValuePair<int, byte>>();   // dpi -> byte, for table kinds
+
+        public string Vendor { get { return "1038"; } }
+        public List<int> Rates { get { return RateHz.ToList(); } }
+        public bool HasDpi { get { return fam.Kind != K.None; } }
+        public bool HasOnboardMemory { get { return false; } }
+        public bool InOnboardMode { get { return false; } }
+        public void UseOnboardMemory() { }
+        public int DpiMin { get { return table.Count > 0 ? table[0].Key : fam.Min; } }
+        public int DpiMax { get { return table.Count > 0 ? table[table.Count - 1].Key : fam.Max; } }
+
+        public static bool Known(string pid) { return Fams.Any(f => f.Pids.Contains(pid + ":")); }
+
+        // What GearDeck last set (or saved), since the mouse can't be asked.
+        public void Seed(int rate, int dpi)
+        {
+            if (lastRate == 0 && RateHz.Contains(rate)) lastRate = rate;
+            if (lastDpi == 0 && dpi > 0 && HasDpi) lastDpi = SnapDpi(dpi);
+        }
+
+        public static SteelMouse Open()
+        {
+            foreach (var path in Hid.Paths())
+            {
+                string l = path.ToLowerInvariant();
+                var m = Regex.Match(l, "vid_1038&pid_([0-9a-f]{4})");
+                if (!m.Success) continue;
+                string pid = m.Groups[1].Value;
+                var fam = Fams.FirstOrDefault(f => f.Pids.Contains(pid + ":"));
+                if (fam == null) continue;
+                var mi = Regex.Match(l, "&mi_0([0-9])");
+                if ((mi.Success ? mi.Groups[1].Value[0] - '0' : 0) != fam.Ep) continue;
+                Hid.HIDP_CAPS caps;
+                try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
+                if (caps.OutputReportByteLength < 9) continue;      // the settings channel takes long output reports
+                var h = Native.CreateFile(path, 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);   // write only
+                if (h.IsInvalid) { h.Dispose(); continue; }
+                string name = fam.Pids.Split(',').First(x => x.StartsWith(pid + ":")).Substring(5);
+                var s = new SteelMouse { fam = fam, fs = new FileStream(h, FileAccess.Write, 1, false), outLen = caps.OutputReportByteLength, Name = name };
+                s.BuildTable();
+                return s;
+            }
+            return null;
+        }
+
+        void BuildTable()
+        {
+            table.Clear();
+            if (fam.Kind == K.Choice)
+            {
+                foreach (var e in fam.Choices.Split(','))
+                {
+                    var p = e.Split(':');
+                    table.Add(new KeyValuePair<int, byte>(int.Parse(p[0]), Convert.ToByte(p[1], 16)));
+                }
+            }
+            else if (fam.Kind == K.Table2 || fam.Kind == K.MultiTable || fam.Kind == K.XyXy || fam.Kind == K.XxYy)
+            {
+                var hex = (fam.Air ? AirHex : CoreHex).Split(',');
+                int start = fam.Air ? 100 : 200;
+                for (int i = 0; i < hex.Length; i++)
+                {
+                    int dpi = start + i * 100;
+                    if (fam.Max > 0 && dpi > fam.Max) break;
+                    table.Add(new KeyValuePair<int, byte>(dpi, Convert.ToByte(hex[i], 16)));
+                }
+            }
+            table.Sort((a, b) => a.Key.CompareTo(b.Key));
+        }
+
+        static List<byte> Hex(string s)
+        {
+            return (s ?? "").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries).Select(x => Convert.ToByte(x, 16)).ToList();
+        }
+
+        void Send(string cmd, IEnumerable<byte> data, string suffix)
+        {
+            var payload = Hex(cmd);
+            if (fam.Wireless && payload.Count > 0) payload[0] |= 0x40;
+            if (data != null) payload.AddRange(data);
+            payload.AddRange(Hex(suffix));
+            while (payload.Count < fam.Pad) payload.Add(0);
+            var buf = new byte[Math.Max(outLen, payload.Count + 1)];
+            for (int i = 0; i < payload.Count; i++) buf[i + 1] = payload[i];   // byte 0 = report id 0
+            fs.Write(buf, 0, buf.Length);
+            fs.Flush();
+            Thread.Sleep(60);
+        }
+
+        public int SnapDpi(int dpi)
+        {
+            if (table.Count > 0) return table.OrderBy(e => Math.Abs(e.Key - dpi)).First().Key;
+            dpi = Math.Max(fam.Min, Math.Min(fam.Max, dpi));
+            return fam.Min + (int)Math.Round((dpi - fam.Min) / (double)fam.Step) * fam.Step;
+        }
+
+        byte[] Value(int dpi)
+        {
+            int v = table.Count > 0 ? table.First(e => e.Key == dpi).Value : dpi / fam.Div - fam.Sub;
+            var b = new byte[fam.Len];
+            for (int i = 0; i < fam.Len; i++) b[i] = (byte)(v >> (8 * i));   // little-endian
+            return b;
+        }
+
+        public int GetDpi() { return lastDpi; }
+        public int GetRate() { return lastRate; }
+
+        public void SetDpi(int dpi)
+        {
+            if (!HasDpi) throw new InvalidOperationException("GearDeck can't change the DPI of this SteelSeries mouse.");
+            dpi = SnapDpi(dpi);
+            var v = Value(dpi);
+            switch (fam.Kind)
+            {
+                case K.Range:
+                case K.Choice:
+                case K.Table2:
+                    // Two DPI presets (the button under the wheel switches them): set both, so it stays the same.
+                    Send(fam.Sens, v, fam.Suffix);
+                    Send(fam.Sens2, v, fam.Suffix);
+                    break;
+                case K.Multi:
+                case K.MultiTable:
+                    {
+                        // One preset, selected.
+                        var d = new List<byte> { (byte)(fam.Flag ? 0x01 : 1), (byte)fam.First };
+                        d.AddRange(v);
+                        Send(fam.Sens, d, fam.Suffix);
+                        break;
+                    }
+                case K.XyXy:
+                    {
+                        var d = new List<byte> { 1, (byte)fam.First };
+                        d.AddRange(v); d.AddRange(v);
+                        Send(fam.Sens, d, fam.Suffix);
+                        break;
+                    }
+                case K.XxYy:
+                    {
+                        var d = new List<byte> { 1, (byte)fam.First };
+                        for (int axis = 0; axis < 2; axis++)
+                        {
+                            d.AddRange(v);
+                            for (int i = 0; i < 4 * fam.Len; i++) d.Add(0);
+                        }
+                        Send(fam.Sens, d, fam.Suffix);
+                        break;
+                    }
+            }
+            Send(fam.Save, null, null);
+            lastDpi = dpi;
+        }
+
+        public void SetRate(int hz)
+        {
+            int i = Array.IndexOf(RateHz, hz);
+            if (i < 0) throw new ArgumentException("This mouse doesn't support " + hz + " Hz.");
+            byte code = (byte)((fam.Shifted ? 3 : 4) - i);
+            Send(fam.Poll, new[] { code }, null);
+            Send(fam.Save, null, null);
+            lastRate = hz;
+        }
+
+        public override string ToString() { return "SteelSeries " + Name; }
+
+        public void Dispose() { try { fs.Dispose(); } catch { } }
+    }
+
+    // Mice that can't be asked for their settings: GearDeck shows what it last set.
+    interface ISeedable { void Seed(int rate, int dpi); }
+
+    // Corsair mice: DPI and polling rate with the commands documented by the open-source ckb-next project.
+    // Older mice (NXP protocol) and newer ones (Bragi protocol, also through Slipstream receivers).
+    // GearDeck only uses a mouse after it answered a read-only question the way ckb-next says it should.
+    class CorsairMouse : IMouseCtl, IDisposable, ISeedable
+    {
+        // PID -> top DPI, protocol (N = NXP, B = Bragi, R = Bragi receiver), name
+        const string ModelList =
+            "1b70|12400|B|M55 RGB Pro;1b12|8200|N|M65;1b2e|12000|N|M65 Pro;1b5a|18000|N|M65 RGB Elite;" +
+            "1b14|6400|N|Sabre;1b19|8200|N|Sabre;1b2f|10000|N|Sabre RGB;1b32|6400|N|Sabre;" +
+            "1b1e|12000|N|Scimitar;1b3e|16000|N|Scimitar Pro;1b8b|18000|N|Scimitar Elite;1be3|26000|B|Scimitar Elite;" +
+            "1b34|16000|N|Glaive;1b74|18000|N|Glaive Pro;1b3c|6000|N|Harpoon;1b75|12000|N|Harpoon Pro;" +
+            "1b22|8000|N|Katar;1b93|12400|B|Katar Pro;1bac|18000|B|Katar Pro XT;1b5d|18000|N|Ironclaw;1b5c|18000|N|Nightsword;" +
+            "1b35|16000|N|Dark Core;1b4b|16000|N|Dark Core SE;1b64|16000|N|Dark Core;1b51|16000|N|Dark Core SE;" +
+            "1b4c|18000|B|Ironclaw Wireless;1b66|18000|R|Ironclaw Wireless;1b80|18000|B|Dark Core RGB Pro;1b81|18000|R|Dark Core RGB Pro;" +
+            "1b7e|18000|B|Dark Core RGB Pro SE;1b7f|18000|R|Dark Core RGB Pro SE;1b5e|10000|B|Harpoon Wireless;1b65|10000|R|Harpoon Wireless;" +
+            "1ba6|26000|R|wireless mouse;" +
+            "1b3d|0|N|K55;1ba4|0|B|K55 Pro;1ba1|0|B|K55 Pro XT;1b62|0|R|K57 Wireless;1b6e|0|B|K57 Wireless;" +
+            "1ba0|0|B|K60 Pro RGB;1bad|0|B|K60 Pro RGB Low Profile;1b8d|0|B|K60 Pro RGB SE;1b83|0|B|K60 Pro;1bc7|0|B|K60 Pro TKL;" +
+            "1b40|0|N|K63;1b45|0|N|K63 Wireless;1b50|0|N|K63 Wireless;1b8c|0|N|K63 Wireless;1b8f|0|N|K63 Wireless;" +
+            "1b17|0|N|K65;1b37|0|N|K65 Lux;1b39|0|N|K65 Rapidfire;1baf|0|B|K65 Mini;1b41|0|N|K66;1b4f|0|N|K68;1b3f|0|N|K68;" +
+            "1b13|0|N|K70;1b33|0|N|K70 Lux;1b36|0|N|K70 Lux;1b38|0|N|K70 Rapidfire;1b3a|0|N|K70 Rapidfire;" +
+            "1b49|0|N|K70 MK.2;1b6b|0|N|K70 MK.2 SE;1b55|0|N|K70 MK.2 Low Profile;1b73|0|B|K70 TKL;1bb9|0|B|K70 TKL Champion;" +
+            "1bb3|0|B|K70 Pro;1bd4|0|B|K70 Pro Optical;2b0a|0|B|K70 Core;1bff|0|B|K70 Core;1bfd|0|B|K70 Core;" +
+            "1b11|0|N|K95;1b2d|0|N|K95 Platinum;1b89|0|B|K95 Platinum XT;" +
+            "1b20|0|N|Strafe;1b15|0|N|Strafe;1b44|0|N|Strafe;1b48|0|N|Strafe MK.2;" +
+            "1b7c|0|B|K100;1b7d|0|B|K100;1bc5|0|B|K100";
+        static Dictionary<string, string[]> models;
+        static Dictionary<string, string[]> Models
+        {
+            get
+            {
+                if (models == null)
+                {
+                    var d = new Dictionary<string, string[]>();
+                    foreach (var e in ModelList.Split(';')) { var p = e.Split('|'); d[p[0]] = p; }
+                    models = d;
+                }
+                return models;
+            }
+        }
+
+        FileStream fs;
+        int inLen, outLen;
+        IAsyncResult pending;
+        byte[] pendingBuf;
+        bool bragi;
+        byte magic = 0x08;           // Bragi: 0x08, or 0x09.. for a mouse behind a receiver
+        int lastRate, lastDpi, maxRate = 1000;
+        public string Name;
+        public int DpiMax { get; private set; }
+        public int DpiMin { get { return 100; } }
+
+        public string Vendor { get { return "1b1c"; } }
+        public List<int> Rates { get { var l = new List<int>(); for (int hz = 125; hz <= maxRate; hz *= 2) l.Add(hz); return l; } }
+        public bool HasDpi { get { return !IsKeyboard; } }
+        public bool HasOnboardMemory { get { return false; } }
+        public bool InOnboardMode { get { return false; } }
+        public void UseOnboardMemory() { }
+
+        public void Seed(int rate, int dpi)
+        {
+            if (lastRate == 0 && Rates.Contains(rate)) lastRate = rate;
+            if (lastDpi == 0 && dpi > 0) lastDpi = SnapDpi(dpi);
+        }
+
+        public bool IsKeyboard { get { return DpiMax == 0; } }
+
+        public static CorsairMouse Open(bool keyboards = false)
+        {
+            foreach (var path in Hid.Paths())
+            {
+                string l = path.ToLowerInvariant();
+                var m = Regex.Match(l, "vid_1b1c&pid_([0-9a-f]{4})");
+                string[] model;
+                if (!m.Success || !Models.TryGetValue(m.Groups[1].Value, out model)) continue;
+                if ((model[1] == "0") != keyboards) continue;
+                Hid.HIDP_CAPS caps;
+                try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
+                // The settings channel: a vendor collection with 64-byte (Scimitar Elite: 128-byte) reports.
+                if (caps.UsagePage < 0xFF00 || caps.OutputReportByteLength < 65 || caps.InputReportByteLength < 65) continue;
+                var h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+                if (h.IsInvalid) { h.Dispose(); continue; }
+                var c = new CorsairMouse
+                {
+                    fs = new FileStream(h, FileAccess.ReadWrite, 1, true),
+                    inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength,
+                    bragi = model[2] != "N", DpiMax = int.Parse(model[1]), Name = model[3]
+                };
+                try { if (c.Check(model[2] == "R")) return c; } catch { }
+                c.Dispose();
+            }
+            return null;
+        }
+
+        // Read-only questions: does it answer like a Corsair mouse?
+        bool Check(bool receiver)
+        {
+            if (!bragi)
+            {
+                if (IsKeyboard)
+                {
+                    // Ident: echoes 0e 01, then the USB vendor id at bytes 12-13.
+                    var id = Ask(new byte[] { 0x0e, 0x01, 0x00 }, 2);
+                    int vid = id == null ? -1 : id[12] | (id[13] << 8);
+                    return id != null && (vid == 0x1b1c || vid == 0);
+                }
+                var r = Ask(new byte[] { 0x0e, 0x13, 0x02, 0x01 }, 4);    // which DPI stage is on
+                return r != null && r[4] <= 5;
+            }
+            // Bragi: the mouse itself, or (receiver) the first mouse connected to it.
+            var tries = new List<byte> { 0x08 };
+            if (receiver)
+            {
+                var sub = Ask(new byte[] { 0x08, 0x02, 0x36, 0x00 }, 2);
+                if (sub != null && sub[2] == 0)
+                    for (int i = 1; i < 8; i++) if ((sub[3] & (1 << i)) != 0) tries.Insert(0, (byte)(0x08 | i));
+            }
+            foreach (var mg in tries)
+            {
+                magic = mg;
+                int rate = GetRate();
+                if (rate == 0) continue;
+                var max = Ask(new byte[] { magic, 0x02, 0x96, 0x00 }, 2);   // fastest rate it can do
+                if (max != null && max[2] == 0 && max[3] >= 4 && max[3] <= 7) maxRate = 125 << (max[3] - 1);
+                maxRate = Math.Max(maxRate, rate);
+                return true;
+            }
+            return false;
+        }
+
+        byte[] ReadOne(int timeoutMs)
+        {
+            if (pending == null)
+            {
+                pendingBuf = new byte[inLen];
+                pending = fs.BeginRead(pendingBuf, 0, pendingBuf.Length, null, null);
+            }
+            if (!pending.AsyncWaitHandle.WaitOne(Math.Max(0, timeoutMs))) return null;
+            int n;
+            try { n = fs.EndRead(pending); }
+            finally { pending = null; }
+            if (n <= 1) return null;
+            var data = new byte[n - 1];
+            Array.Copy(pendingBuf, 1, data, 0, n - 1);   // drop the report id
+            return data;
+        }
+
+        // Sends one command and returns the answer whose first `match` bytes fit (Bragi: byte 1 = the command), or null.
+        byte[] Ask(byte[] cmd, int match, int timeoutMs = 600)
+        {
+            var buf = new byte[outLen];
+            Array.Copy(cmd, 0, buf, 1, Math.Min(cmd.Length, outLen - 1));
+            var w = fs.BeginWrite(buf, 0, buf.Length, null, null);
+            if (!w.AsyncWaitHandle.WaitOne(1000)) return null;
+            fs.EndWrite(w);
+            int deadline = Environment.TickCount + timeoutMs;
+            while (true)
+            {
+                int left = deadline - Environment.TickCount;
+                if (left <= 0) return null;
+                var r = ReadOne(left);
+                if (r == null) return null;
+                if (r.Length < 8) continue;
+                if (bragi) { if (r[1] == cmd[1]) return r; continue; }
+                bool ok = true;
+                for (int i = 0; i < match && i < cmd.Length; i++) if (r[i] != cmd[i]) { ok = false; break; }
+                if (ok) return r;
+            }
+        }
+
+        bool SetProp(byte prop, int value)
+        {
+            var r = Ask(new byte[] { magic, 0x01, prop, 0x00, (byte)value, (byte)(value >> 8) }, 2);
+            return r != null && r[2] == 0;
+        }
+
+        int GetProp(byte prop)
+        {
+            var r = Ask(new byte[] { magic, 0x02, prop, 0x00 }, 2);
+            return r == null || r[2] != 0 ? -1 : r[3] | (r[4] << 8) | (r[5] << 16);
+        }
+
+        public int SnapDpi(int dpi)
+        {
+            dpi = Math.Max(DpiMin, Math.Min(DpiMax, dpi));
+            return (int)Math.Round(dpi / 50.0) * 50;
+        }
+
+        public int GetRate()
+        {
+            if (!bragi)
+            {
+                // The ident answer carries the time between reports in ms (1, 2, 4 or 8).
+                var id = Ask(new byte[] { 0x0e, 0x01, 0x00 }, 2);
+                if (id != null && (id[16] == 1 || id[16] == 2 || id[16] == 4 || id[16] == 8)) return 1000 / id[16];
+                return lastRate;
+            }
+            int v = GetProp(0x01);
+            return v >= 1 && v <= 7 ? 125 << (v - 1) : 0;
+        }
+
+        public void SetRate(int hz)
+        {
+            if (!Rates.Contains(hz)) throw new ArgumentException("This mouse doesn't support " + hz + " Hz.");
+            int idx = 0; while ((125 << idx) != hz) idx++;
+            if (bragi)
+            {
+                if (!SetProp(0x01, idx + 1)) throw new TimeoutException("The mouse didn't take " + hz + " Hz.");
+            }
+            else
+            {
+                // 8, 4, 2, 1 ms between reports. Older mice may not answer a change, and the rate can't be read back.
+                Ask(new byte[] { 0x07, 0x0a, 0x00, 0x00, (byte)(1000 / hz) }, 2, 300);
+            }
+            lastRate = hz;
+        }
+
+        int Stage()
+        {
+            var r = Ask(new byte[] { 0x0e, 0x13, 0x02, 0x01 }, 4);
+            return r == null || r[4] > 5 ? -1 : r[4];
+        }
+
+        public int GetDpi()
+        {
+            if (bragi)
+            {
+                int v = GetProp(0x21);
+                return v > 0 ? v : lastDpi;
+            }
+            int st = Stage();
+            if (st < 0) return lastDpi;
+            var r = Ask(new byte[] { 0x0e, 0x13, (byte)(0xd0 | st), 0x01 }, 4);
+            if (r == null) return lastDpi;
+            int x = r[5] | (r[6] << 8);
+            return x > 0 ? x : lastDpi;
+        }
+
+        public void SetDpi(int dpi)
+        {
+            dpi = SnapDpi(dpi);
+            byte lo = (byte)dpi, hi = (byte)(dpi >> 8);
+            if (bragi)
+            {
+                bool ok = SetProp(0x21, dpi) & SetProp(0x22, dpi);
+                if (!ok) throw new TimeoutException("The mouse didn't take " + dpi + " DPI.");
+            }
+            else
+            {
+                // The DPI stage that is on now gets the new value (same for X and Y).
+                int st = Stage();
+                if (st < 0) throw new TimeoutException("The mouse didn't answer.");
+                Ask(new byte[] { 0x07, 0x13, (byte)(0xd0 | st), 0x00, 0x00, lo, hi, lo, hi }, 2, 300);
+                Ask(new byte[] { 0x07, 0x13, 0x02, 0x00, (byte)st }, 2, 300);
+                lastDpi = 0;
+                int now = GetDpi();
+                if (now != dpi) throw new InvalidOperationException("The mouse stayed at " + (now > 0 ? now + " DPI" : "its old DPI") + ". Close iCUE if it is open and try again.");
+            }
+            lastDpi = dpi;
+        }
+
+        public override string ToString() { return "Corsair " + Name; }
+
+        public void Dispose() { try { fs.Dispose(); } catch { } }
     }
 
     // What the DPI & Hz page needs from a mouse, whatever the brand.
@@ -1706,15 +2287,30 @@ namespace MouseSettingsApp
         byte[] pendingBuf;
         public string Path;
 
+        // Vendor and product id from a device path: "vid_046d&pid_c54d" (USB) or "VID&02046d_PID&b023" (Bluetooth).
+        public static string Vid(string path)
+        {
+            var m = Regex.Match(path ?? "", "vid[_&]([0-9a-f]{4,8})", RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value.Substring(m.Groups[1].Value.Length - 4).ToLowerInvariant() : null;
+        }
+        public static string Pid(string path)
+        {
+            var m = Regex.Match(path ?? "", "pid[_&]([0-9a-f]{4})", RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value.ToLowerInvariant() : null;
+        }
+
         public static List<HidppPort> OpenAll()
         {
             var ports = new List<HidppPort>();
             foreach (var path in Hid.Paths())
             {
-                if (path.IndexOf("vid_046d", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (Vid(path) != "046d") continue;
                 Hid.HIDP_CAPS caps;
                 try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
-                if (caps.UsagePage != 0xFF00 || caps.Usage != 0x0002 || caps.OutputReportByteLength != 20) continue;
+                // Receivers and cables: page FF00 usage 2. Bluetooth mice: page FF43 usage 0202.
+                bool usb = caps.UsagePage == 0xFF00 && caps.Usage == 0x0002;
+                bool bt = caps.UsagePage == 0xFF43 && caps.Usage == 0x0202;
+                if (!(usb || bt) || caps.OutputReportByteLength != 20) continue;
                 var h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero); // read/write, overlapped
                 if (h.IsInvalid) { h.Dispose(); continue; }
                 ports.Add(new HidppPort { fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength, Path = path });
@@ -1846,15 +2442,22 @@ namespace MouseSettingsApp
         bool dpiExtended;
         // Allowed DPI values: list of (from, step) segments; DpiMax is the top value.
         readonly List<int[]> dpiSegments = new List<int[]>();
+        readonly List<int> dpiValues = new List<int>();   // when the mouse has a fixed list (no steps)
         public int DpiMin = 100, DpiMax = 25600;
         public bool HasDpi { get { return dpiIndex != 0; } }
 
         void ReadDpiRanges()
         {
             dpiSegments.Clear();
-            if (!dpiExtended) { dpiSegments.Add(new[] { 100, 50 }); DpiMin = 100; DpiMax = 25600; return; }
+            dpiValues.Clear();
             var bytes = new List<byte>();
-            for (byte page = 0; page < 8; page++)
+            if (!dpiExtended)
+            {
+                // 0x2201 (MX and office mice, older G mice): one list.
+                var r = Port.Request(Dev, dpiIndex, 1, new byte[] { 0 }, 1000);
+                if (r != null) for (int i = 5; i < r.Length; i++) bytes.Add(r[i]);
+            }
+            else for (byte page = 0; page < 8; page++)
             {
                 var r = Port.Request(Dev, dpiIndex, 2, new byte[] { 0, 0, page }, 1000);
                 if (r == null) break;
@@ -1872,13 +2475,16 @@ namespace MouseSettingsApp
             }
             // values look like: 100, step 1, 200, step 2, 500, ... , 44000
             int from = -1;
+            bool steps = false;
             foreach (var v in values)
             {
-                if ((v >> 13) == 7) { if (from > 0) dpiSegments.Add(new[] { from, v & 0x1FFF }); }
+                if ((v >> 13) == 7) { steps = true; if (from > 0) dpiSegments.Add(new[] { from, v & 0x1FFF }); }
                 else from = v;
             }
             var plain = values.Where(v => (v >> 13) != 7).ToList();
             if (plain.Count > 0) { DpiMin = plain.Min(); DpiMax = plain.Max(); }
+            else { DpiMin = 100; DpiMax = 25600; }
+            if (!steps && plain.Count > 1) dpiValues.AddRange(plain.OrderBy(v => v));
             if (dpiSegments.Count == 0) dpiSegments.Add(new[] { DpiMin, 50 });
         }
 
@@ -1886,6 +2492,7 @@ namespace MouseSettingsApp
         public int SnapDpi(int dpi)
         {
             dpi = Math.Max(DpiMin, Math.Min(DpiMax, dpi));
+            if (dpiValues.Count > 0) { int want = dpi; return dpiValues.OrderBy(v => Math.Abs(v - want)).First(); }
             int step = 1, from = DpiMin;
             foreach (var s in dpiSegments) if (dpi >= s[0]) { from = s[0]; step = Math.Max(1, s[1]); }
             int snapped = from + (int)Math.Round((dpi - from) / (double)step) * step;
@@ -1970,18 +2577,20 @@ namespace MouseSettingsApp
                         }
                         catch { }
                         if (keyboards != m.IsKeyboard) continue;   // the mouse page wants mice, the keyboard page keyboards
+                        if (!keyboards && m.DeviceType > 5) continue;   // 3 mouse, 4 trackpad, 5 trackball; not headsets, wheels...
                         m.featIndex = FeatureIndex(port, dev, 0x8061);
                         m.extended = m.featIndex != 0;
                         if (!m.extended) m.featIndex = FeatureIndex(port, dev, 0x8060);
                         if (log != null) log.AppendLine("  name: " + m.Name + ", report-rate feature: " + (m.featIndex == 0 ? "none" : (m.extended ? "0x8061" : "0x8060") + " at index " + m.featIndex));
-                        if (m.featIndex == 0) continue;
+                        if (m.featIndex == 0 && keyboards) continue;
                         m.onboardIndex = FeatureIndex(port, dev, 0x8100);
                         m.dpiIndex = FeatureIndex(port, dev, 0x2202);
                         m.dpiExtended = m.dpiIndex != 0;
                         if (!m.dpiExtended) m.dpiIndex = FeatureIndex(port, dev, 0x2201);
+                        if (log != null) log.AppendLine("  DPI feature: " + (m.dpiIndex == 0 ? "none" : (m.dpiExtended ? "0x2202" : "0x2201")));
                         if (m.dpiIndex != 0) { try { m.ReadDpiRanges(); } catch { } }
-                        m.ReadRates(log);
-                        if (m.Rates.Count > 0) found.Add(m);
+                        if (m.featIndex != 0) m.ReadRates(log);
+                        if (m.Rates.Count > 0 || m.dpiIndex != 0) found.Add(m);
                     }
                     catch (HidppException ex) { if (log != null) log.AppendLine("Device slot " + dev + ": " + ex.Message); }
                     catch (Exception ex) { if (log != null) log.AppendLine("Device slot " + dev + ": " + ex.Message); }
@@ -2015,6 +2624,7 @@ namespace MouseSettingsApp
         // Current polling rate in Hz, or 0 when the mouse doesn't answer.
         public int GetRate()
         {
+            if (featIndex == 0) return 0;
             if (extended)
             {
                 var r = Port.Request(Dev, featIndex, 2, new byte[] { ConnType }, 1000);
@@ -3623,6 +4233,7 @@ namespace MouseSettingsApp
         }
 
         public static bool TrayMode { get { return GetFlag("tray"); } set { SetFlag("tray", value); } }
+        public static bool AskedInstall { get { return GetFlag("askedinstall"); } set { SetFlag("askedinstall", value); } }
         public static bool AutoSwitch { get { return GetFlag("auto"); } set { SetFlag("auto", value); } }
         // Ctrl+Alt is AltGr on many non-US keyboards (Ctrl+Alt+2 types @ in German), so the hotkeys start on only for US-style layouts.
         public static bool Hotkeys
@@ -5557,6 +6168,7 @@ namespace MouseSettingsApp
         IMouseCtl logi;              // the mouse the DPI & Hz page talks to (Logitech or Razer)
         string activeVid;            // vendor of the mouse you are moving ("046d", "1532", ...), null = not known yet
         string activeMouseName;      // its name, for the sidebar
+        string activePid;            // its product id (a receiver's id for wireless mice)
         IntPtr activeHandle, otherHandle;
         int otherMoves, otherSince;
         readonly Dictionary<IntPtr, string> rawPaths = new Dictionary<IntPtr, string>();
@@ -5641,6 +6253,7 @@ namespace MouseSettingsApp
             HandleCreated += delegate { RegisterProfileHotkeys(); };
             RegisterProfileHotkeys();
             CheckWhatsNew();
+            Shown += delegate { BeginInvoke((Action)OfferInstall); };
             batteryTimer = new System.Windows.Forms.Timer { Interval = 60000 };
             batteryTimer.Tick += delegate { CheckLowBattery(); };
             batteryTimer.Start();
@@ -5888,7 +6501,7 @@ namespace MouseSettingsApp
             AddTitle(p, "Mouse DPI & polling rate");
             p.Controls.Add(new Label
             {
-                Text = "These are stored inside your mouse. Works with Logitech and Razer mice: GearDeck uses the one you are moving.",
+                Text = "These are stored inside your mouse. Works with Logitech, Razer, SteelSeries and Corsair mice: GearDeck uses the one you are moving.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
             });
 
@@ -5943,7 +6556,7 @@ namespace MouseSettingsApp
             p.Controls.Add(new Label
             {
                 Text = "Logitech: changing these switches the mouse from its onboard memory to software mode, and \"Back to onboard memory\" (top right) undoes it. " +
-                       "Razer: saved in the mouse. GearDeck puts your choices back if the mouse resets. Close G HUB or Synapse while changing them.",
+                       "Razer: saved in the mouse. GearDeck puts your choices back if the mouse resets. Close G HUB, Synapse, GG or iCUE while changing them.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 404), Size = new Size(650, 64)
             });
             BuildBestCard(p);
@@ -6125,7 +6738,7 @@ namespace MouseSettingsApp
                 string who = activeMouseName ?? "this mouse";
                 sb.Append("Windows pointer set to speed 10 with acceleration off. ");
                 if (otherHz > 0) sb.Append("Your mouse sends about " + RoundHz(otherHz) + " readings a second. ");
-                sb.Append("GearDeck can't change DPI or polling rate on " + who + " (only Logitech and Razer), so set them in its own app: ");
+                sb.Append("GearDeck can't change DPI or polling rate on " + who + " (only Logitech, Razer, SteelSeries and Corsair), so set them in its own app: ");
                 sb.Append(otherHz > 0 && otherHz < 900 ? "raise the polling rate to 1000 Hz or more, " : "polling rate 1000 Hz or more, ");
                 sb.Append("and 1600 DPI (or 800 if it can't do 1600).");
             }
@@ -6280,7 +6893,7 @@ namespace MouseSettingsApp
             if (current > 0) kbRateNow.Text = "Now: " + (current >= 1000 ? (current / 1000) + "000" : current.ToString()) + " Hz";
         }
 
-        // Which kind of keyboard GearDeck can set: 1 GravaStar, 2 Logitech, 3 Razer (0 = none).
+        // Which kind of keyboard GearDeck can set: 1 GravaStar, 2 Logitech, 3 Razer, 4 Corsair (0 = none).
         int kbKind;
         List<int> kbRates = new List<int>();
 
@@ -6308,6 +6921,12 @@ namespace MouseSettingsApp
                         if (RazerKeyboard.Present())
                             using (var k = RazerKeyboard.Open())
                                 if (k != null) { found = true; kind = 3; rate = k.GetRate(); rates = k.Rates; continue; }
+                    }
+                    catch { }
+                    try
+                    {
+                        using (var k = CorsairMouse.Open(true))
+                            if (k != null) { found = true; kind = 4; rate = k.GetRate(); rates = k.Rates; continue; }
                     }
                     catch { }
                     try
@@ -6360,6 +6979,12 @@ namespace MouseSettingsApp
                         using (var k = RazerKeyboard.Open())
                         {
                             if (k == null) error = "The keyboard didn't answer.";
+                            else k.SetRate(hz);
+                        }
+                    else if (kbKind == 4)
+                        using (var k = CorsairMouse.Open(true))
+                        {
+                            if (k == null) error = "The keyboard didn't answer. Close iCUE if it is open.";
                             else k.SetRate(hz);
                         }
                     else if (kbKind == 2)
@@ -8319,7 +8944,7 @@ namespace MouseSettingsApp
             int current = 0;
             bool onboard = false;
             int dpi = 0;
-            string want = activeVid;
+            string want = activeVid, wantPid = activePid;
             RunInBackground(() =>
             {
                 lock (logiLock)
@@ -8328,11 +8953,21 @@ namespace MouseSettingsApp
                     if (want != "1532")
                     {
                         ports = HidppPort.OpenAll();
+                        // The receiver or cable of the mouse you are moving first.
+                        ports = ports.OrderBy(p => HidppPort.Pid(p.Path) == wantPid ? 0 : 1).ToList();
                         found = LogiMouse.FindAll(ports, null, true).FirstOrDefault();
                     }
-                    if (found == null && want != "046d")
+                    if (found == null && want != "046d" && want != "1038" && want != "1b1c")
                     {
                         try { found = RazerMouse.Open(); } catch { }
+                    }
+                    if (found == null && (want == null || want == "1038"))
+                    {
+                        try { found = SteelMouse.Open(); } catch { }
+                    }
+                    if (found == null && (want == null || want == "1b1c"))
+                    {
+                        try { found = CorsairMouse.Open(); } catch { }
                     }
                     if (found != null)
                     {
@@ -8346,12 +8981,12 @@ namespace MouseSettingsApp
                 logiSearching = false;
                 if (logiPorts != null && logiPorts != ports) foreach (var port in logiPorts) port.Dispose();
                 logiPorts = ports;
-                var oldRazer = logi as RazerMouse;
-                if (oldRazer != null && oldRazer != found) oldRazer.Dispose();
-                if (want != activeVid)
+                var oldOpen = logi as IDisposable;
+                if (oldOpen != null && logi != found) oldOpen.Dispose();
+                if (want != activeVid || (want == "046d" && wantPid != activePid))
                 {
                     // You switched mice while it was looking: look again for the new one.
-                    var r = found as RazerMouse; if (r != null) r.Dispose();
+                    var r = found as IDisposable; if (r != null) r.Dispose();
                     logi = null; lastSearchTick = int.MinValue / 2; StartLogiSearch(); return;
                 }
                 logi = found;
@@ -8365,16 +9000,28 @@ namespace MouseSettingsApp
                     if (activeMouseName != null) mouseLabel.Text = "Your mouse: " + activeMouseName;
                     bool logitech = ports != null && ports.Count > 0;
                     SetStatus(want == "1532" ? "Your Razer mouse didn't answer. Move it, and close Razer Synapse if it is open."
-                        : logitech && want != null ? "Your Logitech mouse didn't answer - it may be asleep. Move it over the box below and the buttons will turn on."
-                        : want != null && want != "046d" ? "GearDeck can change DPI and polling rate on Logitech and Razer mice. This mouse is a different brand."
-                        : "GearDeck can change DPI and polling rate on Logitech and Razer mice.");
+                        : want == "1038" ? "GearDeck doesn't know this SteelSeries mouse yet, so set DPI and polling rate in SteelSeries GG."
+                        : want == "1b1c" ? "Your Corsair mouse didn't answer. Close iCUE if it is open, then move the mouse."
+                        : logitech && want == "046d" ? "Your Logitech mouse didn't answer - it may be asleep. Move it over the box below and the buttons will turn on."
+                        : want != null && want != "046d" ? "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries and Corsair mice. This mouse is a different brand."
+                        : "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries and Corsair mice.");
                     return;
                 }
                 Store.MouseKey = logi.Vendor == "046d" ? "" : "_" + logi.Vendor;
+                var steel = logi as ISeedable;
+                if (steel != null)
+                {
+                    // SteelSeries and older Corsair mice can't be asked: show what GearDeck last set.
+                    steel.Seed(Store.PollRate, Store.MouseDpi);
+                    if (current == 0) current = logi.GetRate();
+                    if (dpi == 0) dpi = logi.GetDpi();
+                }
                 mouseLabel.Text = "Your mouse: " + logi;
                 navButtons[0].Sub = logi.ToString(); navButtons[0].Invalidate();
                 rateLabel.Text = "Polling rate:";
                 UpdateRateButtons(current);
+                if (logi.Rates.Count == 0) rateNow.Text = "Set by the mouse";
+                else if (steel != null && current == 0) rateNow.Text = "Pick one to set it";
                 UpdateOnboardButton(onboard);
                 if (logi.HasDpi)
                 {
@@ -8713,19 +9360,22 @@ namespace MouseSettingsApp
                 catch { }
                 rawPaths[dev] = path;
             }
-            var m = Regex.Match(path, "vid_([0-9a-f]{4})", RegexOptions.IgnoreCase);
-            if (!m.Success) return;
-            string vid = m.Groups[1].Value.ToLowerInvariant();
+            string vid = HidppPort.Vid(path);
+            if (vid == null) return;
+            string pid = HidppPort.Pid(path);
             string name = null;
             try { name = MouseDevice.FromPath(path).Short; } catch { }
-            bool changed = vid != activeVid;
+            bool changed = vid != activeVid || (vid == "046d" && pid != activePid);
             activeVid = vid;
+            activePid = pid;
             activeMouseName = name;
             if (!changed || navButtons == null) return;
-            // Another brand of mouse: drop the old one and find the new one.
-            if (logi != null && logi.Vendor != vid && !rateBusy)
+            // Another mouse: drop the old one and find the new one.
+            var oldLogi = logi as LogiMouse;
+            bool otherLogi = oldLogi != null && vid == "046d" && pid != null && HidppPort.Pid(oldLogi.Port.Path) != pid;
+            if (logi != null && (logi.Vendor != vid || otherLogi) && !rateBusy)
             {
-                var r = logi as RazerMouse; logi = null;
+                var r = logi as IDisposable; logi = null;
                 if (r != null) { var rr = r; RunInBackground(() => { lock (logiLock) rr.Dispose(); }, () => { }); }
                 lastSearchTick = int.MinValue / 2;
             }
@@ -8734,7 +9384,7 @@ namespace MouseSettingsApp
             if (logi == null)
             {
                 if (pages[PageHw].Visible) { mouseLabel.Text = "Your mouse: " + (name ?? "Mouse"); StartLogiSearch(); }
-                else if (vid == "046d" || vid == "1532") StartLogiSearch();
+                else if (vid == "046d" || vid == "1532" || vid == "1038" || vid == "1b1c") StartLogiSearch();
             }
         }
 
@@ -8760,7 +9410,7 @@ namespace MouseSettingsApp
             if (measuring) { sumX += dx; sumY += dy; }
 
             if (pages == null) return;
-            if ((pages[PageHw].Visible || pages[PageDpi].Visible) && logi == null && !logiSearching && (activeVid == "046d" || activeVid == "1532"))
+            if ((pages[PageHw].Visible || pages[PageDpi].Visible) && logi == null && !logiSearching && (activeVid == "046d" || activeVid == "1532" || activeVid == "1038" || activeVid == "1b1c"))
                 StartLogiSearch(); // the mouse is moving, so it's awake now: try again
             if (!pages[PageDpi].Visible) return;
             double now = clock.Elapsed.TotalMilliseconds;
@@ -10452,6 +11102,31 @@ namespace MouseSettingsApp
             RefreshPublishButton();
         }
 
+        // First start from a downloaded folder: offer to install, once, so people don't have to find the App page.
+        void OfferInstall()
+        {
+            try
+            {
+                if (Store.IsRunningInstalled || Installer.IsInstalled || Store.PublishDir != null || Store.AskedInstall) return;
+                Store.AskedInstall = true;
+            }
+            catch { return; }
+            var r = MessageBox.Show(this,
+                "Install GearDeck on this PC?\n\nIt adds GearDeck to your Start menu and desktop and keeps it up to date. " +
+                "You can then delete the downloaded folder.\n\nChoose No to just try it from this folder (App > Install on this PC installs it later).",
+                "Welcome to GearDeck", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r != DialogResult.Yes) return;
+            try { Installer.Install(); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not install: " + ex.Message, "GearDeck", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            SetStatus("Installed. Opening the installed GearDeck...");
+            LaunchInstalledAfterExit = true;
+            QuitApp();
+        }
+
         void DoInstall()
         {
             try { Installer.Install(); }
@@ -10548,9 +11223,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.7.7";
+        public const string Version = "1.7.8";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "New: Find the best settings (Mouse > DPI & Hz). It tests the fastest polling rate your PC keeps up with, then sets 1600 DPI and Windows speed 10 without acceleration. Works with any mouse, with Undo.\n\nWhen an update is found, a bar at the top tells you, with a Restart button. GearDeck knows 120 Razer mice and their top DPI.\n\nGearDeck now runs as its own GearDeck.exe, so Task Manager and the startup apps list show GearDeck with its icon instead of Windows PowerShell, and it starts faster.";
+        public const string WhatsNew = "New: GearDeck changes DPI and polling rate on SteelSeries and Corsair mice too, and on Logitech Bluetooth and MX mice.\n\nThe Keyboard page sets the polling rate on Razer and Corsair keyboards.\n\nEasier download: a tidy folder, and GearDeck offers to install itself the first time it opens.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
