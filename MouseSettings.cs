@@ -4199,6 +4199,7 @@ namespace MouseSettingsApp
 
         void UpdateKeyboardRateButtons(int current)
         {
+            foreach (var b in kbRateBtns) b.Visible = kbHasRate || kbBusy;
             foreach (var b in kbRateBtns)
             {
                 int hz = (int)b.Tag;
@@ -6068,9 +6069,14 @@ namespace MouseSettingsApp
 
         void UpdateRateButtons(int current)
         {
+            int x = 0;
             foreach (var b in rateBtns)
             {
                 int hz = (int)b.Tag;
+                // Once the mouse has said which rates it has, show only those (no 8K button on a 1K mouse).
+                bool show = logi == null || logi.Rates.Count == 0 || logi.Rates.Contains(hz);
+                b.Visible = show;
+                if (show) { b.Left = x; x += 93; }
                 bool ok = logi != null && logi.Rates.Contains(hz) && !rateBusy;
                 bool on = hz == current;
                 b.Enabled = ok;
@@ -6090,6 +6096,7 @@ namespace MouseSettingsApp
             {
                 int d = (int)b.Tag;
                 bool fits = ok && d >= logi.DpiMin && d <= logi.DpiMax;
+                b.Visible = logi == null || !logi.HasDpi || (d >= logi.DpiMin && d <= logi.DpiMax);
                 bool on = d == current;
                 b.Enabled = fits;
                 b.BackColor = on ? Ui.Accent : (fits ? Ui.ButtonBg : Ui.Gray);
@@ -7608,9 +7615,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.6.1";
+        public const string Version = "1.6.2";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Keyboard page: GearDeck now recognises Wooting, Razer, Corsair, SteelSeries, Logitech, ASUS ROG and Keychron keyboards, and its button opens that maker's official app, where 8K polling is set. GravaStar keyboards still change polling right inside GearDeck.";
+        public const string WhatsNew = "Polling rate and DPI buttons now only show what your mouse or keyboard actually supports, so a 1000 Hz device no longer shows 8K.\n\nOther keyboards: GearDeck recognises Wooting, Razer, Corsair, SteelSeries, Logitech, ASUS ROG and Keychron, and its button opens that maker's official app.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
