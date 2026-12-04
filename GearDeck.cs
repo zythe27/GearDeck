@@ -4963,6 +4963,14 @@ namespace MouseSettingsApp
         protected override void OnSelectedIndexChanged(EventArgs e) { Invalidate(); base.OnSelectedIndexChanged(e); }
         protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
         protected override void OnDropDownClosed(EventArgs e) { Invalidate(); base.OnDropDownClosed(e); }
+        // Only the rounded box belongs to the control, so Windows' own square edge can't show around it.
+        protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); ClipToBox(); }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); ClipToBox(); }
+        void ClipToBox()
+        {
+            if (Width < 4 || Height < 4) return;
+            using (var p = Ui.Round(new RectangleF(1, 1, Width - 2, Height - 2), 8)) Region = new Region(p);
+        }
 
         protected override void OnDrawItem(DrawItemEventArgs e)
         {
@@ -4976,17 +4984,29 @@ namespace MouseSettingsApp
         protected override void WndProc(ref Message m)
         {
             base.WndProc(ref m);
-            if (m.Msg == 0x000F && IsHandleCreated)                 // WM_PAINT: draw our own box on top
-                using (var g = Graphics.FromHwnd(Handle)) PaintBox(g);
+            // WM_PAINT / WM_NCPAINT: draw our own box on top, over the whole window so no light Windows edge peeks out.
+            if ((m.Msg == 0x000F || m.Msg == 0x0085) && IsHandleCreated)
+            {
+                IntPtr dc = GetWindowDC(Handle);
+                if (dc == IntPtr.Zero) return;
+                try { using (var g = Graphics.FromHdc(dc)) PaintBox(g); }
+                finally { ReleaseDC(Handle, dc); }
+            }
+            // WM_PRINT / WM_PRINTCLIENT (DrawToBitmap, window previews): same box.
+            else if ((m.Msg == 0x0317 || m.Msg == 0x0318) && m.WParam != IntPtr.Zero)
+                using (var g = Graphics.FromHdc(m.WParam)) PaintBox(g);
         }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetWindowDC(IntPtr hWnd);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
 
         void PaintBox(Graphics g)
         {
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            using (var b = new SolidBrush(Parent != null ? Parent.BackColor : Ui.Page)) g.FillRectangle(b, ClientRectangle);
+            using (var b = new SolidBrush(Parent != null ? Parent.BackColor : Ui.Page)) g.FillRectangle(b, 0, 0, Width, Height);
             var fill = !Enabled ? Ui.Mix(Ui.Input, Ui.Page, 0.5) : hover || DroppedDown ? Ui.Mix(Ui.Input, Ui.Text, 0.06) : Ui.Input;
             var edge = Focused || DroppedDown ? Ui.Accent : Ui.Border;
-            using (var p = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 8))
+            using (var p = Ui.Round(new RectangleF(1.5f, 1.5f, Width - 3.5f, Height - 3.5f), 8))
             {
                 using (var b = new SolidBrush(fill)) g.FillPath(b, p);
                 using (var pen = new Pen(edge)) g.DrawPath(pen, p);
@@ -6102,6 +6122,19 @@ namespace MouseSettingsApp
     }
 
     // A titled slider with a value on the right and "slower / faster" hints under it.
+    // A label that greys out flatly when turned off, instead of Windows' blurry etched look.
+    class PlainLabel : Label
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Enabled) { base.OnPaint(e); return; }
+            var flags = TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis;
+            if (TextAlign == ContentAlignment.TopRight || TextAlign == ContentAlignment.MiddleRight || TextAlign == ContentAlignment.BottomRight) flags |= TextFormatFlags.Right;
+            else if (TextAlign == ContentAlignment.TopCenter || TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.BottomCenter) flags |= TextFormatFlags.HorizontalCenter;
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Ui.Mix(Ui.Muted, BackColor.A == 0 && Parent != null ? Parent.BackColor : BackColor, 0.35), flags);
+        }
+    }
+
     class SliderRow : Panel
     {
         public readonly TrackBar Bar;
@@ -6113,15 +6146,15 @@ namespace MouseSettingsApp
         {
             format = fmt;
             Size = new Size(640, 96);
-            var t = new Label { Text = title, Font = Ui.Bold, Location = new Point(0, 0), Size = new Size(460, 28) };
-            valueLabel = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(460, 0), Size = new Size(180, 28), TextAlign = ContentAlignment.TopRight };
+            var t = new PlainLabel { Text = title, Font = Ui.Bold, Location = new Point(0, 0), Size = new Size(460, 28) };
+            valueLabel = new PlainLabel { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(460, 0), Size = new Size(180, 28), TextAlign = ContentAlignment.TopRight };
             Bar = new TrackBar
             {
                 Minimum = min, Maximum = max, TickFrequency = 1, SmallChange = 1, LargeChange = 1,
                 AutoSize = false, Location = new Point(0, 28), Size = new Size(640, 42), Cursor = Cursors.Hand
             };
-            var l = new Label { Text = left, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(6, 70), Size = new Size(200, 22) };
-            var r = new Label { Text = right, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(434, 70), Size = new Size(200, 22), TextAlign = ContentAlignment.TopRight };
+            var l = new PlainLabel { Text = left, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(6, 70), Size = new Size(200, 22) };
+            var r = new PlainLabel { Text = right, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(434, 70), Size = new Size(200, 22), TextAlign = ContentAlignment.TopRight };
             Controls.AddRange(new Control[] { t, valueLabel, Bar, l, r });
             Bar.ValueChanged += delegate
             {
@@ -6210,6 +6243,7 @@ namespace MouseSettingsApp
         Button keepBtn, undoBtn, defaultsBtn, installBtn, uninstallBtn;
         Button useBtn, saveNewBtn, updateBtn, renameBtn, deleteBtn;
         ListBox profileList;
+        Label noProfiles;
 
         public MainForm(bool hidden)
         {
@@ -9603,6 +9637,14 @@ namespace MouseSettingsApp
             profileList.DrawItem += DrawProfile;
             profileList.SelectedIndexChanged += delegate { UpdateProfileButtons(); };
             profileList.DoubleClick += delegate { UseSelectedProfile(); };
+            noProfiles = new Label
+            {
+                Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Font = Ui.Small, ForeColor = Ui.Muted, BackColor = profileList.BackColor,
+                Text = "No profiles yet.\n\nSet everything up the way you like it,\nthen click \"Save current as new\"."
+            };
+            profileList.Controls.Add(noProfiles);
+            // Follow the list's colors when light/dark mode or the theme changes.
+            profileList.BackColorChanged += delegate { noProfiles.BackColor = profileList.BackColor; noProfiles.ForeColor = Ui.Muted; };
             p.Controls.Add(Ui.Framed(profileList));
 
             useBtn = Ui.MakeButton("Use selected", new Rectangle(446, 166, 196, 44), true);
@@ -10201,6 +10243,9 @@ namespace MouseSettingsApp
             groupLast[grpIdx] = index;
             for (int i = 0; i < navButtons.Length; i++) navButtons[i].Selected = i == grpIdx;
             UpdateTabBar(index);
+            // Undo / Windows defaults only where they do something: the pages with Windows mouse and keyboard settings.
+            bool winPage = index <= 2 || index == 10 || index == 11 || index == PageKb;
+            if (undoBtn != null) undoBtn.Visible = defaultsBtn.Visible = winPage;
             if (index == PageApp) RefreshAppPage();
             if (index == PageKb) { RefreshKeyboardInfo(); RefreshKeyboardRate(); }
             if (index == PageKr && !krBusy) LoadKeyResponse();
@@ -10935,6 +10980,7 @@ namespace MouseSettingsApp
             foreach (var p in profiles) profileList.Items.Add(p);
             if (sel != null && profiles.Contains((Profile)sel)) profileList.SelectedItem = sel;
             profileList.EndUpdate();
+            if (noProfiles != null) { noProfiles.ForeColor = Ui.Muted; noProfiles.Visible = profiles.Count == 0; }
             UpdateProfileButtons();
             RebuildTrayMenu();
             FillRuleProfiles();
@@ -11223,9 +11269,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.7.8";
+        public const string Version = "1.7.9";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "New: GearDeck changes DPI and polling rate on SteelSeries and Corsair mice too, and on Logitech Bluetooth and MX mice.\n\nThe Keyboard page sets the polling rate on Razer and Corsair keyboards.\n\nEasier download: a tidy folder, and GearDeck offers to install itself the first time it opens.";
+        public const string WhatsNew = "Tidier look: the Undo and Windows defaults buttons only show on pages where they do something, drop-down boxes have clean rounded edges, and greyed-out sliders are easier to read.\n\nThe Profiles page tells you how to make your first profile.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
