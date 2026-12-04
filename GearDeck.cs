@@ -1,0 +1,7544 @@
+﻿// GearDeck - change, try and save your mouse, keyboard and controller settings.
+// Build with build.ps1 (uses the C# compiler that ships with Windows).
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("GearDeck")]
+[assembly: AssemblyProduct("GearDeck")]
+[assembly: AssemblyDescription("Change and save your Windows mouse settings")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+
+namespace MouseSettingsApp
+{
+    // ------------------------------------------------------------------ Windows calls
+    static class Native
+    {
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
+        public static extern bool SpiGetInt(uint action, uint param, ref int value, uint flags);
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
+        public static extern bool SpiSet(uint action, uint param, IntPtr value, uint flags);
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
+        public static extern bool SpiArr(uint action, uint param, int[] value, uint flags);
+        [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+        [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeout, out IntPtr result);
+
+        // ---- Raw input (reads the mouse's own movement counts, before Windows speed/acceleration)
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUTDEVICE { public ushort UsagePage; public ushort Usage; public uint Flags; public IntPtr Target; }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUTDEVICELIST { public IntPtr Device; public uint Type; }
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] devices, uint count, uint size);
+        [DllImport("user32.dll")]
+        public static extern uint GetRawInputData(IntPtr hRawInput, uint command, IntPtr data, ref uint size, uint headerSize);
+        [DllImport("user32.dll")]
+        public static extern uint GetRawInputDeviceList([Out] RAWINPUTDEVICELIST[] list, ref uint count, uint size);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint GetRawInputDeviceInfo(IntPtr device, uint command, StringBuilder data, ref uint size);
+
+        // ---- Reading a device's product name
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sec, uint disposition, uint flags, IntPtr template);
+        [DllImport("hid.dll", CharSet = CharSet.Unicode)]
+        public static extern bool HidD_GetProductString(Microsoft.Win32.SafeHandles.SafeFileHandle device, StringBuilder buffer, int length);
+    }
+
+    // ------------------------------------------------------------------ Button tester
+    class ButtonTester : Control
+    {
+        readonly HashSet<MouseButtons> down = new HashSet<MouseButtons>();
+        readonly Dictionary<MouseButtons, int> counts = new Dictionary<MouseButtons, int>();
+        readonly Dictionary<MouseButtons, long> lastDown = new Dictionary<MouseButtons, long>();
+        readonly Stopwatch sw = Stopwatch.StartNew();
+        int wheelUp, wheelDown, tiltLeft, tiltRight;
+        public int Chatter;
+        public string LastEvent = "";
+        public event EventHandler Updated;
+
+        static readonly MouseButtons[] All = { MouseButtons.Left, MouseButtons.Right, MouseButtons.Middle, MouseButtons.XButton1, MouseButtons.XButton2 };
+
+        public ButtonTester()
+        {
+            SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Ui.Surface;
+            Cursor = Cursors.Hand;
+        }
+
+        public static string NameOf(MouseButtons b)
+        {
+            switch (b)
+            {
+                case MouseButtons.Left: return "Left";
+                case MouseButtons.Right: return "Right";
+                case MouseButtons.Middle: return "Wheel click";
+                case MouseButtons.XButton1: return "Back (side)";
+                case MouseButtons.XButton2: return "Forward (side)";
+            }
+            return b.ToString();
+        }
+
+        public void Reset()
+        {
+            down.Clear(); counts.Clear(); lastDown.Clear();
+            wheelUp = wheelDown = tiltLeft = tiltRight = Chatter = 0;
+            LastEvent = "";
+            Invalidate();
+            Raise();
+        }
+
+        void Raise() { if (Updated != null) Updated(this, EventArgs.Empty); }
+
+        protected override void OnMouseEnter(EventArgs e) { Focus(); base.OnMouseEnter(e); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            Focus();
+            down.Add(e.Button);
+            int c; counts.TryGetValue(e.Button, out c); counts[e.Button] = c + 1;
+            long now = sw.ElapsedMilliseconds;
+            long prev;
+            if (lastDown.TryGetValue(e.Button, out prev) && now - prev < 50)
+            {
+                Chatter++;
+                LastEvent = NameOf(e.Button) + " clicked twice in only " + (now - prev) + " ms. If you only clicked once, this button may be double-clicking by itself.";
+            }
+            else LastEvent = NameOf(e.Button) + " pressed.";
+            lastDown[e.Button] = now;
+            Invalidate(); Raise();
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            down.Remove(e.Button);
+            Invalidate();
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (e.Delta > 0) wheelUp++; else wheelDown++;
+            LastEvent = e.Delta > 0 ? "Wheel rolled up." : "Wheel rolled down.";
+            Invalidate(); Raise();
+            base.OnMouseWheel(e);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x020E) // WM_MOUSEHWHEEL (wheel tilt)
+            {
+                int delta = (short)(((long)m.WParam >> 16) & 0xFFFF);
+                if (delta > 0) tiltRight++; else tiltLeft++;
+                LastEvent = delta > 0 ? "Wheel tilted right." : "Wheel tilted left.";
+                Invalidate(); Raise();
+                m.Result = (IntPtr)1;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        static System.Drawing.Drawing2D.GraphicsPath Round(RectangleF r, float rad)
+        {
+            var p = new System.Drawing.Drawing2D.GraphicsPath();
+            float d = rad * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            float s = Height / 320f;                 // scale with DPI
+            float bx = 90 * s, by = 30 * s, bw = 150 * s, bh = 250 * s;
+            var body = new RectangleF(bx, by, bw, bh);
+            Color idle = Ui.Input, on = Ui.Accent, line = Ui.Border;
+
+            using (var bodyPath = Round(body, 70 * s))
+            {
+                using (var ib = new SolidBrush(idle)) g.FillPath(ib, bodyPath);
+                var old = g.Clip;
+                g.SetClip(bodyPath);
+                using (var b = new SolidBrush(down.Contains(MouseButtons.Left) ? on : Ui.ButtonBg))
+                    g.FillRectangle(b, bx, by, bw / 2, 100 * s);
+                using (var b = new SolidBrush(down.Contains(MouseButtons.Right) ? on : Ui.ButtonBg))
+                    g.FillRectangle(b, bx + bw / 2, by, bw / 2, 100 * s);
+                g.Clip = old;
+                using (var pen = new Pen(line, 2 * s))
+                {
+                    g.DrawPath(pen, bodyPath);
+                    g.DrawLine(pen, bx + bw / 2, by, bx + bw / 2, by + 100 * s);
+                    g.DrawLine(pen, bx, by + 100 * s, bx + bw, by + 100 * s);
+                }
+            }
+            using (var wheel = Round(new RectangleF(bx + bw / 2 - 10 * s, by + 26 * s, 20 * s, 46 * s), 9 * s))
+            using (var b = new SolidBrush(down.Contains(MouseButtons.Middle) ? on : Color.FromArgb(148, 163, 184)))
+                g.FillPath(b, wheel);
+            // Side buttons on the left edge
+            var fwd = new RectangleF(bx - 12 * s, by + 120 * s, 16 * s, 34 * s);
+            var back = new RectangleF(bx - 12 * s, by + 160 * s, 16 * s, 34 * s);
+            using (var p1 = Round(fwd, 6 * s))
+            using (var b1 = new SolidBrush(down.Contains(MouseButtons.XButton2) ? on : Ui.ToggleOff))
+                g.FillPath(b1, p1);
+            using (var p2 = Round(back, 6 * s))
+            using (var b2 = new SolidBrush(down.Contains(MouseButtons.XButton1) ? on : Ui.ToggleOff))
+                g.FillPath(b2, p2);
+            TextRenderer.DrawText(g, "Forward", Ui.Small, new Rectangle(0, (int)(fwd.Y + 6 * s), (int)(bx - 16 * s), 24), Ui.Muted, TextFormatFlags.Right);
+            TextRenderer.DrawText(g, "Back", Ui.Small, new Rectangle(0, (int)(back.Y + 6 * s), (int)(bx - 16 * s), 24), Ui.Muted, TextFormatFlags.Right);
+
+            // Counters on the right
+            int x = (int)(bx + bw + 50 * s), y = (int)(30 * s), lh = Ui.Base.Height + 8;
+            TextRenderer.DrawText(g, "Presses", Ui.Bold, new Point(x, y), Ui.Text);
+            y += lh;
+            foreach (var btn in All)
+            {
+                int c; counts.TryGetValue(btn, out c);
+                TextRenderer.DrawText(g, NameOf(btn), Ui.Base, new Point(x, y), down.Contains(btn) ? Ui.Accent : Ui.BodyText);
+                TextRenderer.DrawText(g, c.ToString(), Ui.Bold, new Point(x + (int)(170 * s), y), c > 0 ? Ui.Green : Ui.Muted);
+                y += lh;
+            }
+            y += 6;
+            TextRenderer.DrawText(g, "Wheel  ↑ " + wheelUp + "   ↓ " + wheelDown, Ui.Base, new Point(x, y), Ui.BodyText);
+            y += lh;
+            TextRenderer.DrawText(g, "Tilt   ← " + tiltLeft + "   → " + tiltRight, Ui.Base, new Point(x, y), Ui.BodyText);
+            using (var pen = new Pen(line) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash })
+                g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        }
+    }
+
+    // ------------------------------------------------------------------ Key tester (any keyboard)
+    class KeyTester : Control
+    {
+        class K { public int Id; public string Label; public float X, Y, W; }
+        static readonly List<K> KeyMap = BuildLayout();
+        readonly HashSet<int> down = new HashSet<int>();
+        readonly HashSet<int> tested = new HashSet<int>();
+        readonly Dictionary<int, long> lastUp = new Dictionary<int, long>();
+        readonly Stopwatch sw = Stopwatch.StartNew();
+        public int MaxTogether, Chatter, Presses;
+        public string LastEvent = "";
+        public event EventHandler Updated;
+
+        static readonly Font Tiny = new Font("Segoe UI", 7F);
+
+        public KeyTester()
+        {
+            SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Ui.Surface;
+            Cursor = Cursors.Hand;
+        }
+
+        public int Total { get { return KeyMap.Count; } }
+        public int Tested { get { return KeyMap.Count(k => tested.Contains(k.Id)); } }
+
+        static List<K> BuildLayout()
+        {
+            var l = new List<K>();
+            Action<int, string, float, float, float> add = (id, label, x, y, w) => l.Add(new K { Id = id, Label = label, X = x, Y = y, W = w });
+            add(0x1B, "Esc", 0, 0, 1);
+            for (int i = 0; i < 12; i++) add(0x70 + i, "F" + (i + 1), 2 + i + (i / 4) * 0.5f, 0, 1);
+            add(0x2C, "PrtSc", 15.25f, 0, 1); add(0x91, "ScrLk", 16.25f, 0, 1); add(0x13, "Pause", 17.25f, 0, 1);
+            int[] r1 = { 0xC0, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xBD, 0xBB };
+            string[] n1 = { "`", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=" };
+            for (int i = 0; i < r1.Length; i++) add(r1[i], n1[i], i, 1.5f, 1);
+            add(0x08, "Backspace", 13, 1.5f, 2);
+            add(0x2D, "Ins", 15.25f, 1.5f, 1); add(0x24, "Home", 16.25f, 1.5f, 1); add(0x21, "PgUp", 17.25f, 1.5f, 1);
+            add(0x09, "Tab", 0, 2.5f, 1.5f);
+            string q = "QWERTYUIOP";
+            for (int i = 0; i < q.Length; i++) add(q[i], q[i].ToString(), 1.5f + i, 2.5f, 1);
+            add(0xDB, "[", 11.5f, 2.5f, 1); add(0xDD, "]", 12.5f, 2.5f, 1); add(0xDC, "\\", 13.5f, 2.5f, 1.5f);
+            add(0x2E, "Del", 15.25f, 2.5f, 1); add(0x23, "End", 16.25f, 2.5f, 1); add(0x22, "PgDn", 17.25f, 2.5f, 1);
+            add(0x14, "Caps", 0, 3.5f, 1.75f);
+            string a = "ASDFGHJKL";
+            for (int i = 0; i < a.Length; i++) add(a[i], a[i].ToString(), 1.75f + i, 3.5f, 1);
+            add(0xBA, ";", 10.75f, 3.5f, 1); add(0xDE, "'", 11.75f, 3.5f, 1); add(0x0D, "Enter", 12.75f, 3.5f, 2.25f);
+            add(0xA0, "Shift", 0, 4.5f, 2.25f);
+            string z = "ZXCVBNM";
+            for (int i = 0; i < z.Length; i++) add(z[i], z[i].ToString(), 2.25f + i, 4.5f, 1);
+            add(0xBC, ",", 9.25f, 4.5f, 1); add(0xBE, ".", 10.25f, 4.5f, 1); add(0xBF, "/", 11.25f, 4.5f, 1);
+            add(0xA1, "Shift", 12.25f, 4.5f, 2.75f);
+            add(0x26, "↑", 16.25f, 4.5f, 1);
+            add(0xA2, "Ctrl", 0, 5.5f, 1.25f); add(0x5B, "Win", 1.25f, 5.5f, 1.25f); add(0xA4, "Alt", 2.5f, 5.5f, 1.25f);
+            add(0x20, "Space", 3.75f, 5.5f, 6.25f);
+            add(0xA5, "Alt", 10, 5.5f, 1.25f); add(0x5C, "Win", 11.25f, 5.5f, 1.25f); add(0x5D, "Menu", 12.5f, 5.5f, 1.25f); add(0xA3, "Ctrl", 13.75f, 5.5f, 1.25f);
+            add(0x25, "←", 15.25f, 5.5f, 1); add(0x28, "↓", 16.25f, 5.5f, 1); add(0x27, "→", 17.25f, 5.5f, 1);
+            return l;
+        }
+
+        // Turns a key message into one id per physical key (left and right Shift/Ctrl/Alt apart, numpad apart).
+        static int IdOf(Message m)
+        {
+            int vk = (int)((long)m.WParam & 0xFF);
+            long lp = (long)m.LParam;
+            int scan = (int)((lp >> 16) & 0xFF);
+            bool ext = ((lp >> 24) & 1) != 0;
+            if (vk == 0x10) return scan == 0x36 ? 0xA1 : 0xA0;
+            if (vk == 0x11) return ext ? 0xA3 : 0xA2;
+            if (vk == 0x12) return ext ? 0xA5 : 0xA4;
+            if (vk == 0x0D && ext) return 0x100D;
+            if (!ext && ((vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E)) return 0x1000 + vk;   // numpad with Num Lock off
+            return vk;
+        }
+
+        public static string NameOf(int id)
+        {
+            foreach (var k in KeyMap) if (k.Id == id) return k.Id == 0xA0 || k.Id == 0xA2 || k.Id == 0xA4 ? "Left " + k.Label : k.Id == 0xA1 || k.Id == 0xA3 || k.Id == 0xA5 ? "Right " + k.Label : k.Label;
+            if (id == 0x100D) return "Numpad Enter";
+            if (id >= 0x60 && id <= 0x69) return "Numpad " + (id - 0x60);
+            if (id > 0x1000) return "Numpad key";
+            if (id >= 0x6A && id <= 0x6F) return "Numpad " + "*+ -./"[id - 0x6A];
+            if (id == 0x90) return "Num Lock";
+            if (id >= 0x7C && id <= 0x87) return "F" + (id - 0x6F);
+            if (id >= 0xA6 && id <= 0xB7) return "Media key";
+            return "Key " + id;
+        }
+
+        public void Reset()
+        {
+            down.Clear(); tested.Clear(); lastUp.Clear();
+            MaxTogether = Chatter = Presses = 0;
+            LastEvent = "";
+            Invalidate(); Raise();
+        }
+
+        void Raise() { if (Updated != null) Updated(this, EventArgs.Empty); }
+
+        protected override bool IsInputKey(Keys keyData) { return true; }
+        protected override void OnMouseDown(MouseEventArgs e) { Focus(); base.OnMouseDown(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); Raise(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { down.Clear(); Invalidate(); Raise(); base.OnLostFocus(e); }
+
+        void Press(int id)
+        {
+            long now = sw.ElapsedMilliseconds, up;
+            Presses++;
+            tested.Add(id);
+            if (lastUp.TryGetValue(id, out up) && now - up < 30)
+            {
+                Chatter++;
+                LastEvent = NameOf(id) + " pressed again only " + (now - up) + " ms after letting go. If you pressed it once, this key may be chattering.";
+            }
+            else LastEvent = NameOf(id) + " pressed.";
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            int msg = m.Msg;
+            if (msg == 0x0100 || msg == 0x0104)          // WM_KEYDOWN, WM_SYSKEYDOWN
+            {
+                int id = IdOf(m);
+                bool repeat = (((long)m.LParam >> 30) & 1) != 0;
+                if (!repeat && !down.Contains(id))
+                {
+                    down.Add(id);
+                    Press(id);
+                    if (down.Count > MaxTogether) MaxTogether = down.Count;
+                    Invalidate(); Raise();
+                }
+                m.Result = IntPtr.Zero;
+                return;                                   // keeps Alt, F10 and Alt+F4 from acting on the window
+            }
+            if (msg == 0x0101 || msg == 0x0105)          // WM_KEYUP, WM_SYSKEYUP
+            {
+                int id = IdOf(m);
+                if (!down.Remove(id)) Press(id);          // Print Screen only sends key-up
+                lastUp[id] = sw.ElapsedMilliseconds;
+                Invalidate(); Raise();
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (msg == 0x0102 || msg == 0x0106) { m.Result = IntPtr.Zero; return; }   // WM_CHAR, WM_SYSCHAR
+            base.WndProc(ref m);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            float u = Math.Min((Width - 16) / 18.25f, (Height - 16) / 6.5f);
+            float ox = (Width - u * 18.25f) / 2, oy = (Height - u * 6.5f) / 2;
+            Color testedColor = Ui.Mix(Ui.Green, Ui.Input, 0.55);
+            foreach (var k in KeyMap)
+            {
+                var r = new RectangleF(ox + k.X * u + 2, oy + k.Y * u + 2, k.W * u - 4, u - 4);
+                bool on = down.Contains(k.Id), done = tested.Contains(k.Id);
+                Color fill = on ? Ui.Accent : done ? testedColor : Ui.Input;
+                using (var p = new System.Drawing.Drawing2D.GraphicsPath())
+                {
+                    float d = Math.Min(8, r.Height / 3);
+                    p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                    p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+                    p.CloseFigure();
+                    using (var b = new SolidBrush(fill)) g.FillPath(b, p);
+                    using (var pen = new Pen(on ? Ui.Accent : Ui.Border)) g.DrawPath(pen, p);
+                }
+                Color tc = on ? Color.White : Ui.Text;
+                var font = TextRenderer.MeasureText(k.Label, Ui.Small).Width > r.Width - 2 ? Tiny : Ui.Small;
+                TextRenderer.DrawText(g, k.Label, font, Rectangle.Round(r), tc,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+       }
+    }
+
+    // ------------------------------------------------------------------ Logitech polling rate (HID++ 2.0)
+    static class Hid
+    {
+        [DllImport("hid.dll")] public static extern void HidD_GetHidGuid(out Guid g);
+        [DllImport("hid.dll")] public static extern bool HidD_GetPreparsedData(Microsoft.Win32.SafeHandles.SafeFileHandle h, out IntPtr pp);
+        [DllImport("hid.dll")] public static extern bool HidD_FreePreparsedData(IntPtr pp);
+        [DllImport("hid.dll")] public static extern bool HidD_SetNumInputBuffers(Microsoft.Win32.SafeHandles.SafeFileHandle h, int n);
+        [DllImport("hid.dll")] public static extern int HidP_GetCaps(IntPtr pp, ref HIDP_CAPS caps);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HIDP_CAPS
+        {
+            public ushort Usage, UsagePage, InputReportByteLength, OutputReportByteLength, FeatureReportByteLength;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)] public ushort[] Reserved;
+            public ushort NumberLinkCollectionNodes, NumberInputButtonCaps, NumberInputValueCaps, NumberInputDataIndices,
+                NumberOutputButtonCaps, NumberOutputValueCaps, NumberOutputDataIndices,
+                NumberFeatureButtonCaps, NumberFeatureValueCaps, NumberFeatureDataIndices;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_DEVICE_INTERFACE_DATA { public int cbSize; public Guid InterfaceClassGuid; public int Flags; public IntPtr Reserved; }
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr enumerator, IntPtr hwnd, uint flags);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr devInfo, ref Guid g, uint index, ref SP_DEVICE_INTERFACE_DATA data);
+        [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "SetupDiGetDeviceInterfaceDetailW")]
+        public static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref SP_DEVICE_INTERFACE_DATA data, IntPtr detail, int size, out int required, IntPtr devInfo);
+        [DllImport("setupapi.dll")] public static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+
+        public static List<string> Paths()
+        {
+            var list = new List<string>();
+            Guid g;
+            HidD_GetHidGuid(out g);
+            IntPtr set = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12); // PRESENT | DEVICEINTERFACE
+            if (set == IntPtr.Zero || set == (IntPtr)(-1)) return list;
+            try
+            {
+                var d = new SP_DEVICE_INTERFACE_DATA();
+                d.cbSize = Marshal.SizeOf(d);
+                for (uint i = 0; SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref d); i++)
+                {
+                    int req;
+                    SetupDiGetDeviceInterfaceDetail(set, ref d, IntPtr.Zero, 0, out req, IntPtr.Zero);
+                    if (req <= 0) continue;
+                    IntPtr buf = Marshal.AllocHGlobal(req);
+                    try
+                    {
+                        Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                        if (SetupDiGetDeviceInterfaceDetail(set, ref d, buf, req, out req, IntPtr.Zero))
+                            list.Add(Marshal.PtrToStringUni(buf + 4));
+                    }
+                    finally { Marshal.FreeHGlobal(buf); }
+                }
+            }
+            finally { SetupDiDestroyDeviceInfoList(set); }
+            return list;
+        }
+
+        public static bool GetCaps(string path, out HIDP_CAPS caps)
+        {
+            caps = new HIDP_CAPS();
+            using (var h = Native.CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+            {
+                if (h.IsInvalid) return false;
+                IntPtr pp;
+                if (!HidD_GetPreparsedData(h, out pp)) return false;
+                try { return HidP_GetCaps(pp, ref caps) == 0x00110000; } // HIDP_STATUS_SUCCESS
+                finally { HidD_FreePreparsedData(pp); }
+            }
+        }
+    }
+
+    // GameSir Tarantula CE, G7 Pro 8K and K2 8K: talks the same way GameSir Connect does.
+    // Messages are 64-byte reports with id 15 on the 0xFFF0 channel: [15, command, ...].
+    // Settings live in profiles (1-4, Shift = 5). Each profile is 1935 bytes:
+    // 32-byte name, then 32 bytes of "function data" whose byte 14 is the polling rate gear.
+    class GameSirPad : IDisposable
+    {
+        // GameSir models that use this exact protocol and profile layout (checked against GameSir Connect 1.14.5).
+        internal static readonly Dictionary<string, string> Supported = new Dictionary<string, string>
+        {
+            { "103d", "GameSir Tarantula CE" }, { "090d", "GameSir Tarantula CE" },
+            { "10b7", "GameSir G7 Pro 8K" }, { "10b9", "GameSir G7 Pro 8K" }, { "10cd", "GameSir G7 Pro 8K" }, { "10ce", "GameSir G7 Pro 8K" },
+            { "10c5", "GameSir G7 Pro 8K" }, { "10c6", "GameSir G7 Pro 8K" }, { "10fd", "GameSir G7 Pro 8K" }, { "10fe", "GameSir G7 Pro 8K" },
+            { "10c7", "GameSir G7 Pro 8K" }, { "10c8", "GameSir G7 Pro 8K" }, { "10c9", "GameSir G7 Pro 8K" }, { "10ca", "GameSir G7 Pro 8K" },
+            { "10cb", "GameSir G7 Pro 8K" }, { "10cc", "GameSir G7 Pro 8K" }, { "1032", "GameSir G7 Pro 8K" }, { "1033", "GameSir G7 Pro 8K" },
+            { "1034", "GameSir G7 Pro 8K" }, { "1035", "GameSir G7 Pro 8K" }, { "10fb", "GameSir G7 Pro 8K" }, { "10fc", "GameSir G7 Pro 8K" },
+            { "108e", "GameSir K2 8K" }, { "109f", "GameSir K2 8K" },
+        };
+        // Other GameSir models: shown by name, but their settings are stored differently.
+        internal static readonly Dictionary<string, string> OtherModels = new Dictionary<string, string>
+        {
+            { "100f", "GameSir Nova 2 Lite" }, { "1141", "GameSir Nova Vision" }, { "10bd", "GameSir Nova Vision" },
+            { "101d", "GameSir Cyclone 2" }, { "102a", "GameSir Cyclone 2" }, { "1053", "GameSir Cyclone 2" }, { "100b", "GameSir Cyclone 2" },
+            { "1050", "GameSir Tarantula Pro" }, { "103e", "GameSir Tarantula Pro / Nova Pro" }, { "100e", "GameSir Nova Pro" },
+            { "1093", "GameSir Tegenaria Lite" }, { "105a", "GameSir T3XS" }, { "10be", "GameSir T3XS" },
+        };
+        internal static IEnumerable<string> Ids { get { return Supported.Keys.Select(p => "vid_3537&pid_" + p); } }
+
+        // Name for a GameSir found in a device path, and whether its settings can be changed here.
+        public static string ModelName(IEnumerable<string> lowerPaths, out bool supported)
+        {
+            supported = false;
+            string other = null;
+            foreach (var p in lowerPaths)
+            {
+                var m = Regex.Match(p, "vid_3537&pid_([0-9a-f]{4})");
+                if (!m.Success) continue;
+                string name;
+                if (Supported.TryGetValue(m.Groups[1].Value, out name)) { supported = true; return name; }
+                if (other == null && OtherModels.TryGetValue(m.Groups[1].Value, out name)) other = name;
+            }
+            return other;
+        }
+        public const int ProfileLength = 1935, RateOffset = 32 + 14, ShiftProfile = 5;
+        // Gear numbers used by GameSir: 0 = 250 Hz, 1 = 500 Hz, 2 = 1000 Hz (8K models add 3-5).
+        public static readonly int[] GearHz = { 250, 500, 1000, 2000, 4000, 8000 };
+
+        FileStream fs;
+        int inLen, outLen;
+        IAsyncResult pending;
+        byte[] pendingBuf;
+        bool beat;
+
+        public static GameSirPad Open()
+        {
+            foreach (var path in Hid.Paths())
+            {
+                string p = path.ToLowerInvariant();
+                if (!Ids.Any(id => p.Contains(id))) continue;
+                Hid.HIDP_CAPS caps;
+                try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
+                if (caps.UsagePage != 0xFFF0 || caps.OutputReportByteLength < 16) continue;
+                var h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+                if (h.IsInvalid) { h.Dispose(); continue; }
+                return new GameSirPad { fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength };
+            }
+            return null;
+        }
+
+        void Write(byte[] cmd)
+        {
+            var msg = new byte[outLen];
+            Array.Copy(cmd, msg, Math.Min(cmd.Length, outLen));
+            var w = fs.BeginWrite(msg, 0, msg.Length, null, null);
+            if (!w.AsyncWaitHandle.WaitOne(1000)) throw new TimeoutException("The controller did not accept the message.");
+            fs.EndWrite(w);
+        }
+
+        byte[] ReadOne(int timeoutMs)
+        {
+            if (pending == null)
+            {
+                pendingBuf = new byte[inLen];
+                pending = fs.BeginRead(pendingBuf, 0, pendingBuf.Length, null, null);
+            }
+            if (!pending.AsyncWaitHandle.WaitOne(Math.Max(0, timeoutMs))) return null;
+            int n;
+            try { n = fs.EndRead(pending); }
+            finally { pending = null; }
+            return n > 0 ? (byte[])pendingBuf.Clone() : null;
+        }
+
+        // Sends a command and waits for the answer that "match" accepts (gamepad state reports are skipped).
+        byte[] Exchange(byte[] cmd, Func<byte[], bool> match, int timeoutMs = 800)
+        {
+            while (ReadOne(0) != null) { }
+            if (!beat) { beat = true; HeartBeat(); Thread.Sleep(30); while (ReadOne(0) != null) { } }
+            Write(cmd);
+            int deadline = Environment.TickCount + timeoutMs;
+            while (true)
+            {
+                int left = deadline - Environment.TickCount;
+                if (left <= 0) return null;
+                var r = ReadOne(left);
+                if (r == null) return null;
+                if (r.Length > 2 && r[0] == 16 && match(r)) return r;   // answers come back as report 16
+            }
+        }
+
+        public string FirmwareVersion()
+        {
+            var r = Exchange(new byte[] { 15, 9 }, a => a[1] == 10);
+            if (r == null || r.Length < 9) return null;
+            var sb = new StringBuilder();
+            for (int i = 2; i < Math.Min(r.Length, 16); i++) if (r[i] >= 32 && r[i] < 127) sb.Append((char)r[i]);
+            string v = sb.ToString();
+            if (v.Length == 4 && v[0] == '0') v = v[1] + "." + v[2] + "." + v[3];
+            return v;
+        }
+
+        public int CurrentProfile()
+        {
+            var r = Exchange(new byte[] { 15, 11 }, a => a[1] == 12);
+            return r == null ? -1 : r[2];
+        }
+
+        // Reads part of a profile (at most 58 bytes).
+        public byte[] ReadProfile(int profile, int offset, int length)
+        {
+            length = Math.Min(58, length);
+            var r = Exchange(new byte[] { 15, 4, (byte)profile, (byte)(offset >> 8), (byte)(offset & 255), (byte)length },
+                a => a[1] == 5 && a[2] == profile && a[3] == (byte)(offset >> 8) && a[4] == (byte)(offset & 255));
+            if (r == null || r.Length < 6 + r[5]) return null;
+            var data = new byte[r[5]];
+            Array.Copy(r, 6, data, 0, data.Length);
+            return data;
+        }
+
+        // Writes bytes into a profile, the same way GameSir Connect saves a changed setting.
+        public bool WriteProfile(int profile, int offset, byte[] data)
+        {
+            for (int tries = 0; tries < 5; tries++)
+            {
+                var cmd = new byte[6 + data.Length];
+                cmd[0] = 15; cmd[1] = 3; cmd[2] = (byte)profile; cmd[3] = (byte)(offset >> 8); cmd[4] = (byte)(offset & 255); cmd[5] = (byte)data.Length;
+                Array.Copy(data, 0, cmd, 6, data.Length);
+                var r = Exchange(cmd, a => a[1] == 6, 1000);
+                if (r == null) return false;
+                if (r[2] != 1) return true;           // 1 = busy, try again
+                Thread.Sleep(100);
+            }
+            return false;
+        }
+
+        public int GetRateGear(int profile)
+        {
+            var d = ReadProfile(profile, 0, 58);
+            return d == null || d.Length <= RateOffset ? -1 : d[RateOffset];
+        }
+
+        // Sets the polling rate in every profile so it stays the same when you switch profiles.
+        public bool SetRateGear(int gear)
+        {
+            bool ok = true;
+            for (int p = 1; p <= ShiftProfile; p++)
+                ok &= WriteProfile(p, RateOffset, new[] { (byte)gear });
+            return ok;
+        }
+
+        public List<byte[]> SendAndCollect(byte[] cmd, int ms)
+        {
+            var list = new List<byte[]>();
+            Write(cmd);
+            int deadline = Environment.TickCount + ms;
+            while (true)
+            {
+                int left = deadline - Environment.TickCount;
+                if (left <= 0) break;
+                var r = ReadOne(left);
+                if (r == null) break;
+                list.Add(r);
+            }
+            return list;
+        }
+
+        public void HeartBeat() { Write(new byte[] { 15, 242, 0 }); }
+
+        // Counts the controller's live state reports (id 18) for a while.
+        // Returns reports per second; gaps holds the time between reports in microseconds.
+        public double MeasureReports(int ms, List<double> gaps)
+        {
+            try { Hid.HidD_SetNumInputBuffers(fs.SafeFileHandle, 512); } catch { }
+            if (!beat) { beat = true; HeartBeat(); }
+            while (ReadOne(0) != null) { }
+            var sw = Stopwatch.StartNew();
+            long first = -1, last = -1;
+            int count = 0;
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                var r = ReadOne(200);
+                if (r == null || r[0] != 18) continue;
+                long now = sw.ElapsedTicks;
+                if (first < 0) first = now;
+                else if (gaps != null) gaps.Add((now - last) * 1000000.0 / Stopwatch.Frequency);
+                last = now;
+                count++;
+            }
+            if (count < 2) return 0;
+            return (count - 1) / ((last - first) / (double)Stopwatch.Frequency);
+        }
+
+        // Calibration, the same steps GameSir Connect uses. parts: 1 = left stick, 2 = right stick, 4 = LT, 8 = RT.
+        public void CalibrationStart(int parts) { Write(new byte[] { 15, 254, 0, (byte)parts }); }
+        public void CalibrationFinish() { Write(new byte[] { 15, 254, 1, 0 }); }
+        public void CalibrationCancel() { Write(new byte[] { 15, 254, 2, 0 }); }
+
+        // Reads the latest state report: which parts have passed calibration (same bits as above), or -1.
+        public int CalibrationPassed(int timeoutMs)
+        {
+            int deadline = Environment.TickCount + timeoutMs, result = -1;
+            while (true)
+            {
+                int left = deadline - Environment.TickCount;
+                var r = ReadOne(Math.Max(0, left));
+                if (r == null) return result;
+                if (r[0] == 18 && r.Length > 26) { result = r[26] & 15; if (ReadOne(0) == null) return result; }
+                if (left <= 0) return result;
+            }
+        }
+        public static int GearToHz(int gear) { return gear >= 0 && gear < GearHz.Length ? GearHz[gear] : 0; }
+
+        public void Dispose() { try { fs.Dispose(); } catch { } }
+    }
+
+    public static class GameSirProbe
+    {
+        public static string RateTest(int ms)
+        {
+            using (var k = GameSirPad.Open())
+            {
+                if (k == null) return "not opened";
+                var gaps = new List<double>();
+                double hz = k.MeasureReports(ms, gaps);
+                gaps.Sort();
+                string s = string.Format("{0:N0} reports/s from {1} gaps", hz, gaps.Count);
+                if (gaps.Count > 10) s += string.Format("; median {0:N0} us, p10 {1:N0}, p90 {2:N0}, max {3:N0}", gaps[gaps.Count / 2], gaps[gaps.Count / 10], gaps[gaps.Count * 9 / 10], gaps[gaps.Count - 1]);
+                s += "; cal bits " + k.CalibrationPassed(300);
+                var w = new List<double>(); int calls; double xi = Pad.MeasureChanges(0, 2000, w, out calls);
+                s += string.Format("; xinput idle {0:N0} changes/s, {1:N0} reads/s", xi, calls / 2);
+                return s;
+            }
+        }
+        public static string ReadAll()
+        {
+            var sb = new StringBuilder();
+            foreach (var path in Hid.Paths())
+            {
+                if (!path.ToLowerInvariant().Contains("vid_3537")) continue;
+                Hid.HIDP_CAPS c;
+                if (Hid.GetCaps(path, out c)) sb.AppendLine(string.Format("page={0:X4} usage={1:X4} in={2} out={3} feat={4}", c.UsagePage, c.Usage, c.InputReportByteLength, c.OutputReportByteLength, c.FeatureReportByteLength));
+            }
+            using (var k = GameSirPad.Open())
+            {
+                if (k == null) { sb.AppendLine("not opened"); return sb.ToString(); }
+                sb.AppendLine("firmware: " + k.FirmwareVersion());
+                sb.AppendLine("current profile: " + k.CurrentProfile());
+                for (int p = 1; p <= 5; p++)
+                {
+                    var d = k.ReadProfile(p, 0, 58);
+                    sb.AppendLine("profile " + p + ": " + (d == null ? "no answer" : BitConverter.ToString(d)));
+                }
+            }
+            return sb.ToString();
+        }
+    }
+
+    // GravaStar keyboards (Mercury V75 and similar): talks the same way GravaStar's web software does.
+    // Messages: [0x5C, length, 0, checksum, data...] padded to 64 bytes on the 0xFFA0 channel.
+    class GravaKeyboard : IDisposable
+    {
+        public static readonly int[] Rates = { 8000, 4000, 2000, 1000, 500, 250, 125 };   // the keyboard's own numbering: 0..6
+        internal static readonly string[] Ids = { "vid_1ca2&pid_2201", "vid_1ca5&pid_2201", "vid_1ca5&pid_2202", "vid_31e3&pid_1320" };
+        const byte RateCommand = 80;
+
+        FileStream fs;
+        int inLen, outLen;
+        IAsyncResult pending;
+        byte[] pendingBuf;
+
+        public static GravaKeyboard Open()
+        {
+            foreach (var path in Hid.Paths())
+            {
+                string p = path.ToLowerInvariant();
+                if (!Ids.Any(id => p.Contains(id))) continue;
+                Hid.HIDP_CAPS caps;
+                try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
+                if (caps.UsagePage != 0xFFA0 || caps.Usage != 1 || caps.OutputReportByteLength < 33) continue;
+                var h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+                if (h.IsInvalid) { h.Dispose(); continue; }
+                return new GravaKeyboard { fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength };
+            }
+            return null;
+        }
+
+        // Layout slots for per-key values (GravaStar numbering)
+        public const byte SlotActuation = 4, SlotMode = 8, SlotRtPress = 20, SlotRtRelease = 21;
+        public const int ModeGlobal = 0, ModeSingle = 1, ModeRapid = 2;
+
+        byte[] Packet(byte type, byte[] data)
+        {
+            var msg = new byte[outLen];          // msg[0] = report id 0
+            int len = data.Length;
+            int sum = 53 + 92 + len + type + (len > 0 && len <= 252 ? data[len - 1] : 0);
+            msg[1] = 92; msg[2] = (byte)len; msg[3] = type; msg[4] = (byte)(sum & 255);
+            Array.Copy(data, 0, msg, 5, Math.Min(len, outLen - 5));
+            return msg;
+        }
+
+        void Write(byte type, byte[] data)
+        {
+            var msg = Packet(type, data);
+            var w = fs.BeginWrite(msg, 0, msg.Length, null, null);
+            if (!w.AsyncWaitHandle.WaitOne(1000)) throw new TimeoutException("The keyboard did not accept the message.");
+            fs.EndWrite(w);
+        }
+
+        byte[] ReadOne(int timeoutMs)
+        {
+            if (pending == null)
+            {
+                pendingBuf = new byte[inLen];
+                pending = fs.BeginRead(pendingBuf, 0, pendingBuf.Length, null, null);
+            }
+            if (!pending.AsyncWaitHandle.WaitOne(Math.Max(0, timeoutMs))) return null;
+            int n;
+            try { n = fs.EndRead(pending); }
+            finally { pending = null; }
+            return n > 0 ? (byte[])pendingBuf.Clone() : null;
+        }
+
+        // Sends a command and returns the answer without its 4-byte header (or null).
+        // Some answers span several reports; those are joined together.
+        public byte[] Exchange(byte type, byte[] data, int reports = 1, int timeoutMs = 800)
+        {
+            while (ReadOne(0) != null) { }       // drop anything old
+            Write(type, data);
+            int deadline = Environment.TickCount + timeoutMs;
+            var all = new List<byte>();
+            int got = 0;
+            while (got < reports)
+            {
+                int left = deadline - Environment.TickCount;
+                if (left <= 0) return null;
+                var r = ReadOne(left);
+                if (r == null) return null;
+                if (got == 0)
+                {
+                    if (r.Length < 6 || r[1] != 92 || r[3] != (byte)(type | 0x80)) continue;
+                    if (r[3] == 0xFF) return null;
+                }
+                for (int i = 1; i < r.Length; i++) all.Add(r[i]);
+                got++;
+            }
+            return all.Skip(4).ToArray();
+        }
+
+        // ---- polling rate
+        public int GetRate()
+        {
+            var p = Exchange(0, new byte[] { RateCommand, 255, 255 });
+            if (p != null && p.Length > 2 && p[1] == RateCommand && p[2] < Rates.Length) return Rates[p[2]];
+            return 0;
+        }
+
+        // Changes the polling rate. The keyboard restarts itself afterwards.
+        public void SetRate(int hz)
+        {
+            int idx = Array.IndexOf(Rates, hz);
+            if (idx < 0) throw new ArgumentException("Unsupported rate");
+            Write(0, new byte[] { RateCommand, (byte)idx, 255, 255 });
+            ReadOne(300);
+        }
+
+        // ---- key travel
+        // Smallest step and the actuation range, in micrometres (1000 = 1 mm).
+        public bool GetTravelRange(out int stepUm, out int minUm, out int maxUm)
+        {
+            stepUm = 100; minUm = 100; maxUm = 4000;
+            var p = Exchange(0, new byte[] { 37, 255, 255 });
+            if (p == null || p.Length < 7 || p[1] != 37) return false;
+            stepUm = Math.Max(1, (int)p[2]);
+            minUm = p[4] << 8 | p[3];
+            maxUm = p[6] << 8 | p[5];
+            return maxUm > minUm;
+        }
+
+        // Key codes of every key, by position: [row, col], 0 = no key.
+        public int[,] KeyMatrix()
+        {
+            var m = new int[6, 21];
+            for (int pair = 0; pair < 3; pair++)
+            {
+                var p = Exchange(43, new byte[] { 0, (byte)(pair * 2), (byte)(pair * 2 + 1) });
+                if (p == null || p.Length < 45) return null;
+                int r1 = p[1], r2 = p[23];
+                for (int c = 0; c < 21; c++)
+                {
+                    if (r1 < 6) m[r1, c] = p[2 + c];
+                    if (r2 < 6) m[r2, c] = p[24 + c];
+                }
+            }
+            return m;
+        }
+
+        public int GetKeyValue(int key, byte slot)
+        {
+            var p = Exchange(35, new byte[] { 0, (byte)key, slot, 0, 0 });
+            if (p == null || p.Length < 5 || p[1] != key || p[2] != slot) return -1;
+            return p[4] << 8 | p[3];
+        }
+
+        public bool SetKeyValue(int key, byte slot, int value)
+        {
+            var p = Exchange(35, new byte[] { 1, (byte)key, slot, (byte)(value & 255), (byte)(value >> 8 & 255) });
+            return p != null && p.Length >= 5 && p[1] == key && p[2] == slot;
+        }
+
+        // Live key depth in micrometres, by position [row, col].
+        public int[,] Travels()
+        {
+            var m = new int[6, 21];
+            for (int part = 1; part <= 2; part++)
+            {
+                var p = Exchange(18, new byte[] { 2, (byte)part, 255, 255 }, 3, 500);
+                if (p == null || p.Length < 2 + 126 || p[1] != 2) return null;
+                for (int r = 0; r < 3; r++)
+                    for (int c = 0; c < 21; c++)
+                    {
+                        int o = 2 + 2 * r * 21 + 2 * c;
+                        m[(part - 1) * 3 + r, c] = p[o + 1] << 8 | p[o];
+                    }
+            }
+            return m;
+        }
+
+        // ---- lighting (key backlight = region 0)
+        // Layout: [0]=read/write, [1]=region, [2..37]=9 colors as B,G,R,255, [38]=selected color,
+        // [39]=flags (1 on, 2 direction), [40]=brightness 0-4, [41]=effect 0-15, [42]=speed 0-4, [43]=sleep
+        public byte[] GetLighting()
+        {
+            var p = Exchange(46, new byte[] { 0, 0 });
+            if (p == null || p.Length < 44) return null;
+            return p.Take(44).ToArray();
+        }
+
+        public bool SetLighting(byte[] light)
+        {
+            var d = (byte[])light.Clone();
+            d[0] = 1; d[1] = 0;
+            var p = Exchange(46, d);
+            return p != null;
+        }
+
+        public void Dispose() { try { fs.Dispose(); } catch { } }
+    }
+
+    public static class GravaProbe
+    {
+        public static string ReadAll()
+        {
+            var sb = new StringBuilder();
+            var t = new Thread(() =>
+            {
+                try
+                {
+                    using (var k = GravaKeyboard.Open())
+                    {
+                        if (k == null) { sb.AppendLine("keyboard channel not found"); return; }
+                        sb.AppendLine("rate: " + k.GetRate());
+                        int st, mn, mx;
+                        sb.AppendLine("range ok=" + k.GetTravelRange(out st, out mn, out mx) + " step=" + st + " min=" + mn + " max=" + mx);
+                        var m = k.KeyMatrix();
+                        if (m == null) sb.AppendLine("matrix: none");
+                        else for (int r = 0; r < 6; r++) { var row = new List<string>(); for (int c = 0; c < 21; c++) row.Add(m[r, c].ToString()); sb.AppendLine("row " + r + ": " + string.Join(",", row)); }
+                        foreach (int key in new[] { 4, 26, 41 })
+                            sb.AppendLine("key " + key + ": mode=" + k.GetKeyValue(key, GravaKeyboard.SlotMode) + " act=" + k.GetKeyValue(key, GravaKeyboard.SlotActuation) +
+                                " rtp=" + k.GetKeyValue(key, GravaKeyboard.SlotRtPress) + " rtr=" + k.GetKeyValue(key, GravaKeyboard.SlotRtRelease));
+                        var tr = k.Travels();
+                        if (tr == null) sb.AppendLine("travels: none");
+                        else { int max = 0; foreach (var v in tr) max = Math.Max(max, v); sb.AppendLine("travels ok, max now " + max); }
+                        var l = k.GetLighting();
+                        sb.AppendLine("light: " + (l == null ? "none" : BitConverter.ToString(l)));
+                    }
+                }
+                catch (Exception ex) { sb.AppendLine("error: " + ex); }
+            });
+            t.IsBackground = true; t.Start();
+            return t.Join(20000) ? sb.ToString() : "timed out: " + sb;
+        }
+    }
+
+    class HidppException : Exception
+    {
+        public readonly int Code;
+        public HidppException(int code) : base("The mouse answered with error " + code) { Code = code; }
+    }
+
+    // One open connection to a Logitech receiver or wired mouse (the "long message" channel).
+    class HidppPort : IDisposable
+    {
+        FileStream fs;
+        int inLen, outLen;
+        IAsyncResult pending;
+        byte[] pendingBuf;
+        public string Path;
+
+        public static List<HidppPort> OpenAll()
+        {
+            var ports = new List<HidppPort>();
+            foreach (var path in Hid.Paths())
+            {
+                if (path.IndexOf("vid_046d", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                Hid.HIDP_CAPS caps;
+                try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
+                if (caps.UsagePage != 0xFF00 || caps.Usage != 0x0002 || caps.OutputReportByteLength != 20) continue;
+                var h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero); // read/write, overlapped
+                if (h.IsInvalid) { h.Dispose(); continue; }
+                ports.Add(new HidppPort { fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength, Path = path });
+            }
+            return ports;
+        }
+
+        byte[] ReadOne(int timeoutMs)
+        {
+            if (pending == null)
+            {
+                pendingBuf = new byte[inLen];
+                pending = fs.BeginRead(pendingBuf, 0, pendingBuf.Length, null, null);
+            }
+            if (!pending.AsyncWaitHandle.WaitOne(Math.Max(0, timeoutMs))) return null;
+            int n;
+            try { n = fs.EndRead(pending); }
+            finally { pending = null; }
+            return n > 0 ? pendingBuf : null;
+        }
+
+        // Sends one request and waits for its answer. Returns null when nothing answers in time.
+        public byte[] Request(byte dev, byte feature, int func, byte[] args, int timeoutMs)
+        {
+            var msg = new byte[outLen];
+            msg[0] = 0x11; msg[1] = dev; msg[2] = feature; msg[3] = (byte)((func << 4) | 0x0B);
+            if (args != null) Array.Copy(args, 0, msg, 4, Math.Min(args.Length, outLen - 4));
+            var w = fs.BeginWrite(msg, 0, msg.Length, null, null);
+            if (!w.AsyncWaitHandle.WaitOne(1000)) throw new TimeoutException("The receiver did not accept the message.");
+            fs.EndWrite(w);
+            int deadline = Environment.TickCount + timeoutMs;
+            while (true)
+            {
+                int left = deadline - Environment.TickCount;
+                if (left <= 0) return null;
+                var r = ReadOne(left);
+                if (r == null) return null;
+                if (r.Length < 7 || r[0] != 0x11 || r[1] != dev) continue;
+                if (r[2] == 0xFF && r[3] == feature && r[4] == msg[3]) throw new HidppException(r[5]);
+                if (r[2] == feature && r[3] == msg[3]) return r;
+            }
+        }
+
+        // Debug helper: send a ping and return every raw report that arrives for a while.
+        public string RawPing(byte dev, int listenMs)
+        {
+            var sb = new StringBuilder();
+            var msg = new byte[outLen];
+            msg[0] = 0x11; msg[1] = dev; msg[2] = 0; msg[3] = 0x1B; msg[6] = 0x5A;
+            try
+            {
+                var w = fs.BeginWrite(msg, 0, msg.Length, null, null);
+                sb.AppendLine("  write to slot " + dev + ": " + (w.AsyncWaitHandle.WaitOne(1000) ? "sent" : "TIMEOUT"));
+                fs.EndWrite(w);
+            }
+            catch (Exception ex) { sb.AppendLine("  write error: " + ex.Message); return sb.ToString(); }
+            int deadline = Environment.TickCount + listenMs;
+            while (Environment.TickCount < deadline)
+            {
+                var r = ReadOne(deadline - Environment.TickCount);
+                if (r == null) break;
+                sb.AppendLine("  got: " + BitConverter.ToString(r));
+            }
+            return sb.ToString();
+        }
+
+        public string Info { get { return "in=" + inLen + " out=" + outLen + " path=" + Path; } }
+
+        public List<string> Listen(int ms)
+        {
+            var list = new List<string>();
+            int deadline = Environment.TickCount + ms;
+            while (Environment.TickCount < deadline)
+            {
+                var r = ReadOne(deadline - Environment.TickCount);
+                if (r == null) break;
+                list.Add(BitConverter.ToString(r, 0, 10));
+            }
+            return list;
+        }
+
+        public void Dispose()
+        {
+            try { fs.Dispose(); } catch { }
+        }
+    }
+
+    // A Logitech mouse that lets us read and change its polling rate.
+    class LogiMouse
+    {
+        public HidppPort Port;
+        public byte Dev;
+        public string Name;
+        byte featIndex;
+        bool extended;          // feature 0x8061 (up to 8000 Hz) instead of 0x8060
+        byte onboardIndex;      // feature 0x8100 (onboard memory profiles), 0 if none
+        public List<int> Rates = new List<int>();
+
+        // 0x8061 keeps a rate per connection: 0 = cable, 1 = wireless (through the receiver).
+        byte ConnType { get { return (byte)(Dev == 0xFF ? 0 : 1); } }
+
+        // True when the mouse uses its own saved profile (it then ignores rate changes from software).
+        public bool InOnboardMode
+        {
+            get
+            {
+                if (onboardIndex == 0) return false;
+                var r = Port.Request(Dev, onboardIndex, 2, null, 1000);
+                return r != null && r[4] == 1;
+            }
+        }
+
+        public void UseOnboardMemory()
+        {
+            if (onboardIndex == 0) return;
+            Port.Request(Dev, onboardIndex, 1, new byte[] { 1 }, 1000);
+        }
+
+        public bool HasOnboardMemory { get { return onboardIndex != 0; } }
+
+        // ---- DPI (feature 0x2202 "extended adjustable DPI", or older 0x2201)
+        byte dpiIndex;
+        bool dpiExtended;
+        // Allowed DPI values: list of (from, step) segments; DpiMax is the top value.
+        readonly List<int[]> dpiSegments = new List<int[]>();
+        public int DpiMin = 100, DpiMax = 25600;
+        public bool HasDpi { get { return dpiIndex != 0; } }
+
+        void ReadDpiRanges()
+        {
+            dpiSegments.Clear();
+            if (!dpiExtended) { dpiSegments.Add(new[] { 100, 50 }); DpiMin = 100; DpiMax = 25600; return; }
+            var bytes = new List<byte>();
+            for (byte page = 0; page < 8; page++)
+            {
+                var r = Port.Request(Dev, dpiIndex, 2, new byte[] { 0, 0, page }, 1000);
+                if (r == null) break;
+                for (int i = 7; i < r.Length; i++) bytes.Add(r[i]);
+                bool end = false;
+                for (int i = 0; i + 1 < bytes.Count; i += 2) if (bytes[i] == 0 && bytes[i + 1] == 0) { end = true; break; }
+                if (end) break;
+            }
+            var values = new List<int>();
+            for (int i = 0; i + 1 < bytes.Count; i += 2)
+            {
+                int v = (bytes[i] << 8) | bytes[i + 1];
+                if (v == 0) break;
+                values.Add(v);
+            }
+            // values look like: 100, step 1, 200, step 2, 500, ... , 44000
+            int from = -1;
+            foreach (var v in values)
+            {
+                if ((v >> 13) == 7) { if (from > 0) dpiSegments.Add(new[] { from, v & 0x1FFF }); }
+                else from = v;
+            }
+            var plain = values.Where(v => (v >> 13) != 7).ToList();
+            if (plain.Count > 0) { DpiMin = plain.Min(); DpiMax = plain.Max(); }
+            if (dpiSegments.Count == 0) dpiSegments.Add(new[] { DpiMin, 50 });
+        }
+
+        // Rounds to a value the sensor accepts.
+        public int SnapDpi(int dpi)
+        {
+            dpi = Math.Max(DpiMin, Math.Min(DpiMax, dpi));
+            int step = 1, from = DpiMin;
+            foreach (var s in dpiSegments) if (dpi >= s[0]) { from = s[0]; step = Math.Max(1, s[1]); }
+            int snapped = from + (int)Math.Round((dpi - from) / (double)step) * step;
+            return Math.Max(DpiMin, Math.Min(DpiMax, snapped));
+        }
+
+        public int GetDpi()
+        {
+            if (dpiIndex == 0) return 0;
+            var r = Port.Request(Dev, dpiIndex, dpiExtended ? 5 : 2, new byte[] { 0 }, 1000);
+            return r == null ? 0 : (r[5] << 8) | r[6];
+        }
+
+        public void SetDpi(int dpi)
+        {
+            if (dpiIndex == 0) throw new InvalidOperationException("This mouse doesn't let software change its DPI.");
+            dpi = SnapDpi(dpi);
+            if (InOnboardMode)
+            {
+                Port.Request(Dev, onboardIndex, 1, new byte[] { 2 }, 1000);
+                Thread.Sleep(100);
+            }
+            byte hi = (byte)(dpi >> 8), lo = (byte)dpi;
+            byte[] r;
+            if (dpiExtended)
+            {
+                var cur = Port.Request(Dev, dpiIndex, 5, new byte[] { 0 }, 1000);
+                byte lod = cur == null ? (byte)2 : cur[13];
+                r = Port.Request(Dev, dpiIndex, 6, new byte[] { 0, hi, lo, hi, lo, lod }, 1500);
+            }
+            else r = Port.Request(Dev, dpiIndex, 3, new byte[] { 0, hi, lo }, 1500);
+            if (r == null) throw new TimeoutException("The mouse didn't answer.");
+        }
+
+        static byte FeatureIndex(HidppPort port, byte dev, ushort feature)
+        {
+            var r = port.Request(dev, 0x00, 0, new[] { (byte)(feature >> 8), (byte)feature }, 1000);
+            return r == null ? (byte)0 : r[4];
+        }
+
+        static string ReadName(HidppPort port, byte dev)
+        {
+            try
+            {
+                byte f = FeatureIndex(port, dev, 0x0005);
+                if (f == 0) return null;
+                var c = port.Request(dev, f, 0, null, 400);
+                if (c == null) return null;
+                int len = c[4];
+                var sb = new StringBuilder();
+                while (sb.Length < len)
+                {
+                    var part = port.Request(dev, f, 1, new[] { (byte)sb.Length }, 400);
+                    if (part == null) break;
+                    for (int i = 4; i < part.Length && sb.Length < len; i++) if (part[i] != 0) sb.Append((char)part[i]); else { len = sb.Length; break; }
+                }
+                return sb.Length > 0 ? sb.ToString() : null;
+            }
+            catch { return null; }
+        }
+
+        // Finds Logitech mice that support changing the polling rate. Slow-ish (asks each slot), so run it off the UI thread.
+        public static List<LogiMouse> FindAll(List<HidppPort> ports, StringBuilder log, bool stopAtFirst = false)
+        {
+            var found = new List<LogiMouse>();
+            foreach (var port in ports)
+            {
+                foreach (byte dev in new byte[] { 1, 2, 3, 4, 5, 6, 0xFF })
+                {
+                    if (stopAtFirst && found.Count > 0) return found;
+                    try
+                    {
+                        var ping = port.Request(dev, 0x00, 1, new byte[] { 0, 0, 0x5A }, dev == 1 ? 1000 : 400);
+                        if (ping == null) continue;
+                        if (log != null) log.AppendLine("Device slot " + dev + ": HID++ " + ping[4] + "." + ping[5]);
+                        var m = new LogiMouse { Port = port, Dev = dev, Name = ReadName(port, dev) };
+                        m.featIndex = FeatureIndex(port, dev, 0x8061);
+                        m.extended = m.featIndex != 0;
+                        if (!m.extended) m.featIndex = FeatureIndex(port, dev, 0x8060);
+                        if (log != null) log.AppendLine("  name: " + m.Name + ", report-rate feature: " + (m.featIndex == 0 ? "none" : (m.extended ? "0x8061" : "0x8060") + " at index " + m.featIndex));
+                        if (m.featIndex == 0) continue;
+                        m.onboardIndex = FeatureIndex(port, dev, 0x8100);
+                        m.dpiIndex = FeatureIndex(port, dev, 0x2202);
+                        m.dpiExtended = m.dpiIndex != 0;
+                        if (!m.dpiExtended) m.dpiIndex = FeatureIndex(port, dev, 0x2201);
+                        if (m.dpiIndex != 0) { try { m.ReadDpiRanges(); } catch { } }
+                        m.ReadRates(log);
+                        if (m.Rates.Count > 0) found.Add(m);
+                    }
+                    catch (HidppException ex) { if (log != null) log.AppendLine("Device slot " + dev + ": " + ex.Message); }
+                    catch (Exception ex) { if (log != null) log.AppendLine("Device slot " + dev + ": " + ex.Message); }
+                }
+            }
+            return found;
+        }
+
+        void ReadRates(StringBuilder log)
+        {
+            Rates.Clear();
+            if (extended)
+            {
+                var r = Port.Request(Dev, featIndex, 1, new byte[] { ConnType }, 1000);
+                if (r == null) return;
+                if (log != null) log.AppendLine("  rate list raw: " + BitConverter.ToString(r, 4, 4));
+                int mask = (r[4] << 8) | r[5];
+                for (int i = 0; i < 7; i++) if ((mask & (1 << i)) != 0) Rates.Add(125 << i);
+            }
+            else
+            {
+                var r = Port.Request(Dev, featIndex, 0, null, 1000);
+                if (r == null) return;
+                if (log != null) log.AppendLine("  rate list raw: " + BitConverter.ToString(r, 4, 4));
+                for (int i = 0; i < 8; i++)
+                    if ((r[4] & (1 << i)) != 0 && 1000 % (i + 1) == 0) Rates.Add(1000 / (i + 1));
+                Rates.Sort();
+            }
+        }
+
+        // Current polling rate in Hz, or 0 when the mouse doesn't answer.
+        public int GetRate()
+        {
+            if (extended)
+            {
+                var r = Port.Request(Dev, featIndex, 2, new byte[] { ConnType }, 1000);
+                return r == null || r[4] > 6 ? 0 : 125 << r[4];
+            }
+            else
+            {
+                var r = Port.Request(Dev, featIndex, 1, null, 1000);
+                return r == null || r[4] == 0 ? 0 : 1000 / r[4];
+            }
+        }
+
+        string Try(byte feat, int func, byte[] args)
+        {
+            try
+            {
+                var r = Port.Request(Dev, feat, func, args, 1000);
+                return r == null ? "(no answer)" : BitConverter.ToString(r, 0, 10);
+            }
+            catch (HidppException ex) { return "ERROR code " + ex.Code; }
+            catch (Exception ex) { return ex.Message; }
+        }
+
+        public string DiagInfo(int setTo)
+        {
+            var sb = new StringBuilder();
+            byte onboard = FeatureIndex(Port, Dev, 0x8100);
+            sb.AppendLine("report-rate feature index " + featIndex + (extended ? " (0x8061)" : " (0x8060)"));
+            sb.AppendLine("onboard-profiles feature index " + onboard);
+            if (onboard != 0) sb.AppendLine("  getOnboardMode (func2): " + Try(onboard, 2, null) + "   [1=onboard memory, 2=host/software]");
+            sb.AppendLine("func0 (capabilities): " + Try(featIndex, 0, null));
+            sb.AppendLine("func1 list(0): " + Try(featIndex, 1, new byte[] { 0 }));
+            sb.AppendLine("func2 get rate: " + Try(featIndex, 2, null));
+            if (setTo > 0)
+            {
+                byte arg = 0;
+                while ((125 << arg) != setTo && arg < 7) arg++;
+                int before = GetRate();
+                sb.AppendLine("rate before: " + before + " Hz");
+                sb.AppendLine("func3 set rate index " + arg + " (" + setTo + " Hz): " + Try(featIndex, 3, new[] { arg }));
+                Thread.Sleep(300);
+                sb.AppendLine("func2 get rate after: " + Try(featIndex, 2, null));
+                if (before > 0 && before != setTo)
+                {
+                    byte back = 0;
+                    while ((125 << back) != before && back < 7) back++;
+                    sb.AppendLine("restore to " + before + " Hz: " + Try(featIndex, 3, new[] { back }));
+                    Thread.Sleep(300);
+                    sb.AppendLine("rate at end: " + Try(featIndex, 2, null));
+                }
+            }
+            return sb.ToString();
+        }
+
+        // Read-only look at the DPI features.
+        public string DpiProbe()
+        {
+            var sb = new StringBuilder();
+            byte f2201 = FeatureIndex(Port, Dev, 0x2201);
+            byte f2202 = FeatureIndex(Port, Dev, 0x2202);
+            sb.AppendLine("0x2201 idx " + f2201 + ", 0x2202 idx " + f2202);
+            sb.AppendLine("mode: " + Try(onboardIndex, 2, null));
+            if (f2202 != 0)
+            {
+                sb.AppendLine("2202 f0 sensorCount: " + Try(f2202, 0, null));
+                sb.AppendLine("2202 f1 caps(0): " + Try(f2202, 1, new byte[] { 0 }));
+                sb.AppendLine("2202 f2 ranges(0,0,0): " + TryLong(f2202, 2, new byte[] { 0, 0, 0 }));
+                sb.AppendLine("2202 f5 getDpi(0): " + TryLong(f2202, 5, new byte[] { 0 }));
+            }
+            if (f2201 != 0)
+            {
+                sb.AppendLine("2201 f1 list(0): " + TryLong(f2201, 1, new byte[] { 0 }));
+                sb.AppendLine("2201 f2 get(0): " + TryLong(f2201, 2, new byte[] { 0 }));
+            }
+            return sb.ToString();
+        }
+
+        public string DpiSetTest(int dpi)
+        {
+            var sb = new StringBuilder();
+            byte f = FeatureIndex(Port, Dev, 0x2202);
+            for (byte page = 0; page < 4; page++)
+                sb.AppendLine("ranges page " + page + ": " + TryLong(f, 2, new byte[] { 0, 0, page }));
+            var before = TryLong(f, 5, new byte[] { 0 });
+            sb.AppendLine("dpi before: " + before);
+            sb.AppendLine("mode: " + Try(onboardIndex, 2, null));
+            sb.AppendLine("set " + dpi + ": " + TryLong(f, 6, new byte[] { 0, (byte)(dpi >> 8), (byte)dpi, (byte)(dpi >> 8), (byte)dpi, 2 }));
+            Thread.Sleep(200);
+            sb.AppendLine("dpi now: " + TryLong(f, 5, new byte[] { 0 }));
+            sb.AppendLine("set back 800: " + TryLong(f, 6, new byte[] { 0, 0x03, 0x20, 0x03, 0x20, 2 }));
+            Thread.Sleep(200);
+            sb.AppendLine("dpi at end: " + TryLong(f, 5, new byte[] { 0 }));
+            return sb.ToString();
+        }
+
+        string TryLong(byte feat, int func, byte[] args)
+        {
+            try
+            {
+                var r = Port.Request(Dev, feat, func, args, 1000);
+                return r == null ? "(no answer)" : BitConverter.ToString(r);
+            }
+            catch (HidppException ex) { return "ERROR code " + ex.Code; }
+            catch (Exception ex) { return ex.Message; }
+        }
+
+        // Test: host mode + rate change, then put everything back.
+        public string HostModeTest(int setTo)
+        {
+            var sb = new StringBuilder();
+            byte onboard = FeatureIndex(Port, Dev, 0x8100);
+            byte dpiF = FeatureIndex(Port, Dev, 0x2201);
+            sb.AppendLine("onboard idx " + onboard + ", dpi idx " + dpiF);
+            sb.AppendLine("mode: " + Try(onboard, 2, null));
+            sb.AppendLine("dpi: " + Try(dpiF, 2, new byte[] { 0 }));
+            sb.AppendLine("switch to host mode: " + Try(onboard, 1, new byte[] { 2 }));
+            Thread.Sleep(200);
+            sb.AppendLine("mode now: " + Try(onboard, 2, null));
+            sb.AppendLine("dpi now: " + Try(dpiF, 2, new byte[] { 0 }));
+            byte arg = 0; while ((125 << arg) != setTo && arg < 7) arg++;
+            sb.AppendLine("list(1): " + Try(featIndex, 1, new byte[] { 1 }));
+            sb.AppendLine("get(1) before: " + Try(featIndex, 2, new byte[] { 1 }));
+            sb.AppendLine("set " + setTo + " Hz: " + Try(featIndex, 3, new[] { arg }));
+            foreach (var ev in Port.Listen(1500)) sb.AppendLine("  event: " + ev);
+            sb.AppendLine("rate now get(): " + Try(featIndex, 2, null));
+            sb.AppendLine("rate now get(1): " + Try(featIndex, 2, new byte[] { 1 }));
+            sb.AppendLine("try set(1, idx): " + Try(featIndex, 3, new byte[] { 1, arg }));
+            foreach (var ev in Port.Listen(1000)) sb.AppendLine("  event: " + ev);
+            sb.AppendLine("rate now get(): " + Try(featIndex, 2, null));
+            // put back
+            sb.AppendLine("set 1000 Hz: " + Try(featIndex, 3, new byte[] { 3 }));
+            sb.AppendLine("back to onboard mode: " + Try(onboard, 1, new byte[] { 1 }));
+            Thread.Sleep(200);
+            sb.AppendLine("mode at end: " + Try(onboard, 2, null));
+            sb.AppendLine("rate at end: " + Try(featIndex, 2, null));
+            sb.AppendLine("dpi at end: " + Try(dpiF, 2, new byte[] { 0 }));
+            return sb.ToString();
+        }
+
+        public string RawGetRate()
+        {
+            try
+            {
+                var r = Port.Request(Dev, featIndex, extended ? 2 : 1, null, 1000);
+                return r == null ? "(no answer)" : BitConverter.ToString(r, 0, 8);
+            }
+            catch (Exception ex) { return ex.Message; }
+        }
+
+        public void SetRate(int hz)
+        {
+            if (!Rates.Contains(hz)) throw new ArgumentException("This mouse doesn't support " + hz + " Hz.");
+            byte arg;
+            if (extended) { arg = 0; while ((125 << arg) != hz) arg++; }
+            else arg = (byte)(1000 / hz);
+            // In onboard memory mode the mouse refuses changes: switch it to software (host) mode first.
+            if (InOnboardMode)
+            {
+                Port.Request(Dev, onboardIndex, 1, new byte[] { 2 }, 1000);
+                Thread.Sleep(100);
+            }
+            var r = Port.Request(Dev, featIndex, extended ? 3 : 2, new[] { arg }, 1500);
+            if (r == null) throw new TimeoutException("The mouse didn't answer.");
+        }
+
+        public override string ToString() { return string.IsNullOrEmpty(Name) ? "Logitech mouse" : "Logitech " + Name; }
+    }
+
+    // Read-only check used while building the app.
+    public static class HidppProbe
+    {
+        public static string RunWithTimeout(int ms)
+        {
+            string result = null;
+            var t = new Thread(() => { try { result = Run(); } catch (Exception ex) { result = "Error: " + ex; } });
+            t.IsBackground = true;
+            t.Start();
+            return t.Join(ms) ? result : "Timed out after " + ms + " ms";
+        }
+
+        public static string Raw()
+        {
+            var log = new StringBuilder();
+            var ports = HidppPort.OpenAll();
+            foreach (var p in ports)
+            {
+                log.AppendLine(p.Info);
+                foreach (byte dev in new byte[] { 0xFF, 1, 2 }) log.Append(p.RawPing(dev, 600));
+                p.Dispose();
+            }
+            foreach (var path in Hid.Paths().Where(x => x.IndexOf("vid_046d", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                Hid.HIDP_CAPS c;
+                if (Hid.GetCaps(path, out c)) log.AppendLine(string.Format("collection page={0:X4} usage={1:X4} in={2} out={3}", c.UsagePage, c.Usage, c.InputReportByteLength, c.OutputReportByteLength));
+            }
+            return log.ToString();
+        }
+
+        // setTo = 0: read only. Otherwise also sends one "set rate" and reports what happens.
+        public static string Diag(int setTo)
+        {
+            var log = new StringBuilder();
+            var ports = HidppPort.OpenAll();
+            try
+            {
+                LogiMouse m = null;
+                var until = Environment.TickCount + 75000;
+                while (m == null && Environment.TickCount < until)
+                {
+                    m = LogiMouse.FindAll(ports, null, true).FirstOrDefault();
+                    if (m == null) Thread.Sleep(1500);
+                }
+                if (m == null) { log.AppendLine("No mouse answered (asleep?)"); return log.ToString(); }
+                if (setTo == -1) log.Append(m.DpiProbe());
+                else if (setTo <= -2) log.Append(m.DpiSetTest(-setTo));
+                else log.Append(m.DiagInfo(setTo));
+            }
+            catch (Exception ex) { log.AppendLine("Error: " + ex.Message); }
+            finally { foreach (var p in ports) p.Dispose(); }
+            return log.ToString();
+        }
+
+        public static string DiagWithTimeout(int setTo, int ms)
+        {
+            string result = null;
+            var t = new Thread(() => { try { result = Diag(setTo); } catch (Exception ex) { result = "Error: " + ex; } });
+            t.IsBackground = true;
+            t.Start();
+            return t.Join(ms) ? result : "Timed out";
+        }
+
+        public static string RawWithTimeout(int ms)
+        {
+            string result = null;
+            var t = new Thread(() => { try { result = Raw(); } catch (Exception ex) { result = "Error: " + ex; } });
+            t.IsBackground = true;
+            t.Start();
+            return t.Join(ms) ? result : "Timed out";
+        }
+
+        public static string Run()
+        {
+            var log = new StringBuilder();
+            var ports = HidppPort.OpenAll();
+            log.AppendLine("Logitech HID++ connections found: " + ports.Count);
+            try
+            {
+                foreach (var m in LogiMouse.FindAll(ports, log))
+                {
+                    log.AppendLine("=> " + m + ": supports " + string.Join(", ", m.Rates) + " Hz; current " + m.GetRate() + " Hz");
+                    log.AppendLine("   raw current-rate reply: " + m.RawGetRate());
+                }
+            }
+            finally { foreach (var p in ports) p.Dispose(); }
+            return log.ToString();
+        }
+    }
+
+    class AutoRule
+    {
+        public string Exe, ProfileName;
+        public override string ToString() { return "When " + Exe + " is in front   →   use \"" + ProfileName + "\""; }
+    }
+
+    // ------------------------------------------------------------------ Connected mice
+    class MouseDevice
+    {
+        public string Brand, Product, Software;
+
+        static readonly Dictionary<string, string[]> Vendors = new Dictionary<string, string[]>
+        {
+            { "046D", new[] { "Logitech", "Logitech G HUB" } },
+            { "1532", new[] { "Razer", "Razer Synapse" } },
+            { "1B1C", new[] { "Corsair", "Corsair iCUE" } },
+            { "1038", new[] { "SteelSeries", "SteelSeries GG" } },
+            { "0951", new[] { "HyperX", "HyperX NGENUITY" } },
+            { "03F0", new[] { "HP / HyperX", "HyperX NGENUITY" } },
+            { "1E7D", new[] { "ROCCAT / Turtle Beach", "Turtle Beach Swarm" } },
+            { "0B05", new[] { "ASUS", "ASUS Armoury Crate" } },
+            { "045E", new[] { "Microsoft", "Microsoft Mouse and Keyboard Center" } },
+            { "3367", new[] { "Endgame Gear", "Endgame Gear software" } },
+            { "258A", new[] { "Glorious / other", "your mouse maker's software" } },
+        };
+
+        // type 0 = mice, 1 = keyboards
+        public static List<MouseDevice> Find(uint type = 0)
+        {
+            var found = new List<MouseDevice>();
+            try
+            {
+                uint count = 0;
+                uint itemSize = (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICELIST));
+                Native.GetRawInputDeviceList(null, ref count, itemSize);
+                if (count == 0) return found;
+                var list = new Native.RAWINPUTDEVICELIST[count];
+                Native.GetRawInputDeviceList(list, ref count, itemSize);
+                foreach (var d in list)
+                {
+                    if (d.Type != type) continue; // RIM_TYPEMOUSE / RIM_TYPEKEYBOARD
+                    uint len = 0;
+                    Native.GetRawInputDeviceInfo(d.Device, 0x20000007, null, ref len); // RIDI_DEVICENAME
+                    if (len == 0) continue;
+                    var sb = new StringBuilder((int)len + 1);
+                    Native.GetRawInputDeviceInfo(d.Device, 0x20000007, sb, ref len);
+                    var path = sb.ToString();
+                    var m = Regex.Match(path, @"VID_([0-9A-Fa-f]{4})");
+                    if (!m.Success) continue;
+                    var vid = m.Groups[1].Value.ToUpperInvariant();
+                    string[] v;
+                    var dev = new MouseDevice { Brand = "Unknown brand", Software = "your mouse maker's software" };
+                    if (Vendors.TryGetValue(vid, out v)) { dev.Brand = v[0]; dev.Software = v[1]; }
+                    dev.Product = ProductName(path);
+                    if (!found.Any(x => x.Brand == dev.Brand && x.Product == dev.Product)) found.Add(dev);
+                }
+            }
+            catch { }
+            return found;
+        }
+
+        static string ProductName(string path)
+        {
+            try
+            {
+                using (var h = Native.CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                {
+                    if (h.IsInvalid) return null;
+                    var sb = new StringBuilder(256);
+                    if (Native.HidD_GetProductString(h, sb, 512)) return sb.ToString().Trim();
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public override string ToString()
+        {
+            return string.IsNullOrEmpty(Product) ? Brand : Product + "  (" + Brand + ")";
+        }
+    }
+
+    // ------------------------------------------------------------------ PlayStation controllers
+    // DualSense, DualSense Edge and DualShock 4 over USB: lights, rumble, triggers, live input,
+    // stick calibration and firmware info. Calibration commands follow the open-source
+    // dualshock-tools project (MIT licence, Copyright (c) dualshock-tools contributors).
+    class PsPad : IDisposable
+    {
+        [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_SetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
+        [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
+        [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_SetOutputReport(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
+
+        public enum Kind { DualSense, Edge, DualShock4 }
+        public Kind Model;
+        public string Path;
+        public bool Usb;
+        public bool IsDualSense { get { return Model != Kind.DualShock4; } }
+        public string Name { get { return Model == Kind.Edge ? "DualSense Edge" : Model == Kind.DualSense ? "DualSense" : "DualShock 4"; } }
+
+        Microsoft.Win32.SafeHandles.SafeFileHandle hRead, hCmd;
+        FileStream fs;
+        Hid.HIDP_CAPS caps;
+        Thread reader;
+        volatile bool stop;
+        readonly object gate = new object();
+        Pad.State state;
+        public volatile bool Alive;
+        public volatile int Battery = -1;     // percent, -1 = unknown
+        public volatile bool Charging;
+        public DateTime LastInput;
+
+        // Live output state (sent together in one report).
+        public Color Light = Color.FromArgb(0, 0, 64);
+        public bool LightSet;
+        public int PlayerLeds = -1, MicLed = -1, Trigger = -1;
+        public byte RumbleL, RumbleR;
+        bool fadeReleased;
+
+        // Left = strong motor, right = gentle motor, 0..100 %.
+        public bool Rumble(int left, int right)
+        {
+            RumbleL = (byte)(Math.Max(0, Math.Min(100, left)) * 255 / 100);
+            RumbleR = (byte)(Math.Max(0, Math.Min(100, right)) * 255 / 100);
+            return Send();
+        }
+
+        public static string FindPath(out Kind kind)
+        {
+            kind = Kind.DualSense;
+            List<string> paths;
+            try { paths = Hid.Paths(); } catch { return null; }
+            foreach (var p in paths)
+            {
+                string lp = p.ToLowerInvariant();
+                if (!lp.Contains("vid_054c")) continue;
+                Kind k;
+                if (lp.Contains("pid_0ce6")) k = Kind.DualSense;
+                else if (lp.Contains("pid_0df2")) k = Kind.Edge;
+                else if (lp.Contains("pid_05c4") || lp.Contains("pid_09cc")) k = Kind.DualShock4;
+                else continue;
+                Hid.HIDP_CAPS c;
+                try { if (!Hid.GetCaps(p, out c) || c.UsagePage != 1 || (c.Usage != 4 && c.Usage != 5)) continue; } catch { continue; }
+                kind = k;
+                return p;
+            }
+            return null;
+        }
+
+        public static PsPad Open()
+        {
+            Kind k;
+            string p = FindPath(out k);
+            if (p == null) return null;
+            var pad = new PsPad { Model = k, Path = p };
+            if (!Hid.GetCaps(p, out pad.caps)) return null;
+            pad.Usb = pad.caps.InputReportByteLength == 64;
+            pad.hCmd = Native.CreateFile(p, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            if (pad.hCmd.IsInvalid) { pad.hCmd.Dispose(); return null; }
+            return pad;
+        }
+
+        // Starts reading the controller's input in the background (for the test page and calibration).
+        public void StartReading()
+        {
+            if (reader != null) return;
+            hRead = Native.CreateFile(Path, 0x80000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+            if (hRead.IsInvalid) return;
+            try { Hid.HidD_SetNumInputBuffers(hRead, 8); } catch { }
+            fs = new FileStream(hRead, FileAccess.Read, 1, true);
+            Alive = true;
+            reader = new Thread(ReadLoop) { IsBackground = true, Name = "PsPad" };
+            reader.Start();
+        }
+
+        void ReadLoop()
+        {
+            var buf = new byte[caps.InputReportByteLength];
+            uint packet = 0;
+            try
+            {
+                while (!stop)
+                {
+                    var ar = fs.BeginRead(buf, 0, buf.Length, null, null);
+                    while (!ar.AsyncWaitHandle.WaitOne(200)) if (stop) return;
+                    int n = fs.EndRead(ar);
+                    if (n < 11) continue;
+                    var s = Parse(buf, n, ++packet);
+                    lock (gate) { state = s; LastInput = DateTime.Now; }
+                }
+            }
+            catch { Alive = false; }
+        }
+
+        static short Axis(byte v, bool flip)
+        {
+            int x = (v - 128) * 258;
+            if (flip) x = -x - 1;
+            return (short)Math.Max(-32768, Math.Min(32767, x));
+        }
+
+        Pad.State Parse(byte[] b, int n, uint packet)
+        {
+            var s = new Pad.State { Packet = packet };
+            int o = Usb ? 1 : 1;   // USB reports start right after the report id
+            if (!Usb && b[0] == 0x31) o = 2;   // DualSense over Bluetooth
+            if (!Usb && b[0] == 0x11) o = 3;   // DualShock 4 over Bluetooth
+            s.Pad.LX = Axis(b[o], false); s.Pad.LY = Axis(b[o + 1], true);
+            s.Pad.RX = Axis(b[o + 2], false); s.Pad.RY = Axis(b[o + 3], true);
+            int face, shoulder;
+            if (IsDualSense) { s.Pad.LT = b[o + 4]; s.Pad.RT = b[o + 5]; face = b[o + 7]; shoulder = b[o + 8]; }
+            else { face = b[o + 4]; shoulder = b[o + 5]; s.Pad.LT = b[o + 7]; s.Pad.RT = b[o + 8]; }
+            int btn = 0;
+            switch (face & 0x0F)
+            {
+                case 0: btn |= Pad.Up; break;
+                case 1: btn |= Pad.Up | Pad.Right; break;
+                case 2: btn |= Pad.Right; break;
+                case 3: btn |= Pad.Down | Pad.Right; break;
+                case 4: btn |= Pad.Down; break;
+                case 5: btn |= Pad.Down | Pad.Left; break;
+                case 6: btn |= Pad.Left; break;
+                case 7: btn |= Pad.Up | Pad.Left; break;
+            }
+            if ((face & 0x10) != 0) btn |= Pad.X;
+            if ((face & 0x20) != 0) btn |= Pad.A;
+            if ((face & 0x40) != 0) btn |= Pad.B;
+            if ((face & 0x80) != 0) btn |= Pad.Y;
+            if ((shoulder & 0x01) != 0) btn |= Pad.LB;
+            if ((shoulder & 0x02) != 0) btn |= Pad.RB;
+            if ((shoulder & 0x10) != 0) btn |= Pad.Back;
+            if ((shoulder & 0x20) != 0) btn |= Pad.Start;
+            if ((shoulder & 0x40) != 0) btn |= Pad.LS;
+            if ((shoulder & 0x80) != 0) btn |= Pad.RS;
+            s.Pad.Buttons = (ushort)btn;
+
+            int at = IsDualSense ? o + 52 : o + 29;
+            if (at < n)
+            {
+                int v = b[at];
+                if (IsDualSense) { Battery = Math.Min(100, (v & 0x0F) * 10 + 5); Charging = ((v >> 4) & 0x0F) == 1; }
+                else { bool cable = (v & 0x10) != 0; int lvl = v & 0x0F; Battery = Math.Min(100, cable ? lvl * 10 : lvl * 10 + 5); Charging = cable && lvl < 11; }
+            }
+            return s;
+        }
+
+        public Pad.State State { get { lock (gate) return state; } }
+
+        // ---- feature reports
+        byte[] Feature(byte id)
+        {
+            var b = new byte[Math.Max(64, (int)caps.FeatureReportByteLength)];
+            b[0] = id;
+            return HidD_GetFeature(hCmd, b, caps.FeatureReportByteLength) ? b : null;
+        }
+
+        bool SetFeature(byte id, params byte[] data)
+        {
+            var b = new byte[caps.FeatureReportByteLength];
+            b[0] = id;
+            Array.Copy(data, 0, b, 1, Math.Min(data.Length, b.Length - 1));
+            return HidD_SetFeature(hCmd, b, b.Length);
+        }
+
+        static uint U32(byte[] b) { return b == null ? 0 : (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]); }
+
+        // DualSense: command on 0x82, answer on 0x83.  DualShock 4: command on 0x90, answers on 0x91 and 0x92.
+        bool Cal(byte a, byte b, byte c, uint want, uint want2)
+        {
+            if (IsDualSense)
+            {
+                if (!SetFeature(0x82, a, b, c)) return false;
+                return U32(Feature(0x83)) == want;
+            }
+            if (!SetFeature(0x90, a, b, c)) return false;
+            Thread.Sleep(200);
+            uint r1 = U32(Feature(0x91)), r2 = U32(Feature(0x92));
+            return r1 == want && r2 == want2;
+        }
+
+        public bool CenterBegin() { return IsDualSense ? Cal(1, 1, 1, 0x83010101, 0) : Cal(1, 1, 1, 0x91010101, 0x920101ff); }
+        public bool CenterSample() { return IsDualSense ? Cal(3, 1, 1, 0x83010101, 0) : Cal(3, 1, 1, 0x91010101, 0x920101ff); }
+        public bool CenterEnd()
+        {
+            if (Model == Kind.DualShock4) return Cal(2, 1, 1, 0x91010102, 0x92010101);
+            if (Model == Kind.DualSense) return Cal(2, 1, 1, 0x83010102, 0);
+            if (!SetFeature(0x82, 2, 1, 1)) return false;
+            Feature(0x83);
+            if (!SetFeature(0x82, 2, 1, 1)) return false;
+            uint r = U32(Feature(0x83));
+            return r == 0x83010103 || r == 0x83010312;
+        }
+        public bool RangeBegin() { return IsDualSense ? Cal(1, 1, 2, 0x83010201, 0) : Cal(1, 1, 2, 0x91010201, 0x920102ff); }
+        public bool RangeEnd()
+        {
+            if (Model == Kind.DualShock4) return Cal(2, 1, 2, 0x91010202, 0x92010201);
+            if (Model == Kind.DualSense) return Cal(2, 1, 2, 0x83010202, 0);
+            if (!SetFeature(0x82, 2, 1, 2)) return false;
+            Feature(0x83);
+            if (!SetFeature(0x82, 2, 1, 2)) return false;
+            uint r = U32(Feature(0x83));
+            return r == 0x83010203 || r == 0x83010201 || r == 0x83010202;
+        }
+
+        // Stores the new calibration so it stays after the controller is unplugged.
+        public bool SaveToController()
+        {
+            if (IsDualSense)
+            {
+                if (!SetFeature(0x80, 3, 2, 101, 50, 64, 12)) return false;
+                Feature(0x81);
+                Thread.Sleep(50);
+                if (!SetFeature(0x80, 3, 1)) return false;
+                Feature(0x81);
+                return true;
+            }
+            if (!SetFeature(0xa0, 10, 2, 0x3e, 0x71, 0x7f, 0x89)) return false;
+            Thread.Sleep(50);
+            return SetFeature(0xa0, 10, 1, 0);
+        }
+
+        public string FirmwareInfo()
+        {
+            try
+            {
+                if (IsDualSense)
+                {
+                    var b = Feature(0x20);
+                    if (b == null || b[0] != 0x20) return null;
+                    string date = Encoding.ASCII.GetString(b, 1, 11).Trim('\0', ' ');
+                    int upd = b[44] | b[45] << 8;
+                    return "firmware " + (upd >> 8).ToString("X2") + "." + (upd & 0xFF).ToString("X2") + " (" + date + ")";
+                }
+                var d = Feature(0xa3);
+                if (d == null || d[0] != 0xa3) return null;
+                string k1 = Encoding.ASCII.GetString(d, 1, 15).Trim('\0', ' ');
+                return "firmware from " + k1;
+            }
+            catch { return null; }
+        }
+
+        // ---- output: lights, rumble and trigger feel
+        static readonly byte[] PlayerBits = { 0x00, 0x04, 0x0A, 0x15, 0x1B, 0x1F };
+
+        static byte[] TriggerEffect(int level)
+        {
+            var e = new byte[11];
+            if (level <= 0) { e[0] = 0x05; return e; }
+            int[] force = { 0, 70, 150, 255 };
+            e[0] = 0x01; e[1] = 40; e[2] = (byte)force[Math.Min(3, level)];
+            return e;
+        }
+
+        public bool Send()
+        {
+            int len = Math.Max(caps.OutputReportByteLength, (ushort)(IsDualSense ? 48 : 32));
+            var b = new byte[len];
+            if (IsDualSense)
+            {
+                if (!Usb) return false;
+                b[0] = 0x02;
+                b[1] = 0x01 | 0x02;                     // rumble
+                b[3] = RumbleR; b[4] = RumbleL;
+                if (Trigger >= 0)
+                {
+                    b[1] |= 0x04 | 0x08;
+                    Array.Copy(TriggerEffect(Trigger), 0, b, 11, 11);
+                    Array.Copy(TriggerEffect(Trigger), 0, b, 22, 11);
+                }
+                if (MicLed >= 0) { b[2] |= 0x01; b[9] = (byte)MicLed; }
+                if (LightSet) { b[2] |= 0x04; b[45] = Light.R; b[46] = Light.G; b[47] = Light.B; }
+                if (PlayerLeds >= 0) { b[2] |= 0x10; b[44] = PlayerBits[Math.Min(5, PlayerLeds)]; }
+                if (!fadeReleased) { b[39] |= 0x02; b[42] = 0x02; fadeReleased = true; }
+            }
+            else
+            {
+                if (!Usb) return false;
+                b[0] = 0x05; b[1] = (byte)(LightSet ? 0x03 : 0x01); b[2] = 0x04;
+                b[4] = RumbleR; b[5] = RumbleL;
+                if (LightSet) { b[6] = Light.R; b[7] = Light.G; b[8] = Light.B; }
+            }
+            try
+            {
+                uint written;
+                if (WriteFile(hCmd, b, (uint)caps.OutputReportByteLength, out written, IntPtr.Zero)) return true;
+            }
+            catch { }
+            return HidD_SetOutputReport(hCmd, b, caps.OutputReportByteLength);
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool WriteFile(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] buf, uint len, out uint written, IntPtr overlapped);
+
+        public void Dispose()
+        {
+            stop = true;
+            Alive = false;
+            try { if (fs != null) fs.Dispose(); } catch { }
+            try { if (hCmd != null) hCmd.Dispose(); } catch { }
+        }
+    }
+
+    // Polling rate for PlayStation controllers through the hidusbf driver (by SweetLow, signed by Battle Beaver).
+    // GearDeck never installs the driver: the user does that with its own Setup.exe. Once the driver is set on
+    // the controller ("Filter On Device"), GearDeck changes the rate the same way Setup does:
+    //  - bInterval (DWORD) in the controller's driver key: 1 = 8000 Hz, 2 = 4000, 3 = 2000, 4 = 1000 (USB high speed)
+    //  - PatchUSBXHCI (DWORD) in Services\hidusbf\Parameters: 1 = up to 1K, 2 = 2K-4K, 3 = 4K-8K
+    // then restarts the controller. Writing these needs administrator rights, so Windows asks first.
+    static class PsOverclock
+    {
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Locate_DevNodeW(out uint inst, string id, int flags);
+
+        const string SvcKey = @"SYSTEM\CurrentControlSet\Services\hidusbf";
+        public static readonly int[] Rates = { 1000, 2000, 4000, 8000 };
+
+        public class Info
+        {
+            public bool DriverInstalled, FilterOn;
+            public string InstanceId, DriverKey;
+            public int Interval = -1, Patch = -1, SetHz;
+        }
+
+        public static int IntervalFor(int hz) { return hz >= 8000 ? 1 : hz >= 4000 ? 2 : hz >= 2000 ? 3 : 4; }
+        public static int PatchFor(int hz) { return hz >= 4000 ? 3 : hz >= 2000 ? 2 : 1; }
+        static int CapOf(int patch) { return patch >= 3 ? 8000 : patch == 2 ? 4000 : patch == 1 ? 1000 : 1000; }
+        static int HzOf(int interval) { return interval == 1 ? 8000 : interval == 2 ? 4000 : interval == 3 ? 2000 : 1000; }
+
+        public static Info Read()
+        {
+            var r = new Info();
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(SvcKey))
+                    r.DriverInstalled = k != null && File.Exists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\hidusbf.sys"));
+                using (var usb = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB"))
+                {
+                    if (usb == null) return r;
+                    foreach (var dev in usb.GetSubKeyNames())
+                    {
+                        string u = dev.ToUpperInvariant();
+                        if (!u.StartsWith("VID_054C&PID_") || u.Contains("&MI_")) continue;
+                        if (!(u.Contains("PID_0CE6") || u.Contains("PID_0DF2"))) continue;
+                        using (var dk = usb.OpenSubKey(dev))
+                            foreach (var inst in dk.GetSubKeyNames())
+                            {
+                                string id = @"USB\" + dev + @"\" + inst;
+                                uint h;
+                                if (CM_Locate_DevNodeW(out h, id, 0) != 0) continue;   // not plugged in
+                                using (var ik = dk.OpenSubKey(inst))
+                                {
+                                    r.InstanceId = id;
+                                    r.DriverKey = ik.GetValue("Driver") as string;
+                                    var lf = ik.GetValue("LowerFilters") as string[];
+                                    r.FilterOn = lf != null && lf.Any(x => string.Equals(x, "hidusbf", StringComparison.OrdinalIgnoreCase));
+                                }
+                                break;
+                            }
+                        if (r.InstanceId != null) break;
+                    }
+                }
+                if (r.DriverKey != null)
+                    using (var ck = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\" + r.DriverKey))
+                    {
+                        var v = ck == null ? null : ck.GetValue("bInterval");
+                        if (v is int) r.Interval = (int)v;
+                    }
+                using (var pk = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(SvcKey + @"\Parameters"))
+                {
+                    var v = pk == null ? null : pk.GetValue("PatchUSBXHCI");
+                    if (v is int) r.Patch = (int)v;
+                }
+                if (r.Patch < 0 && r.DriverInstalled)
+                {
+                    // Not set: the driver file decides (1KHz / 2KHz-4KHz builds).
+                    try
+                    {
+                        string desc = FileVersionInfo.GetVersionInfo(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\hidusbf.sys")).FileDescription ?? "";
+                        r.Patch = desc.Contains("4KHz-8KHz") ? 3 : desc.Contains("2KHz-4KHz") ? 2 : desc.Contains("No Patching") ? 0 : 1;
+                    }
+                    catch { r.Patch = 1; }
+                }
+                r.SetHz = r.FilterOn && r.Interval > 0 ? Math.Min(HzOf(r.Interval), CapOf(r.Patch)) : 0;
+            }
+            catch { }
+            return r;
+        }
+
+        // Sets the rate and restarts the controller. Returns null when done, or what went wrong.
+        public static string Apply(int hz)
+        {
+            var r = Read();
+            if (!r.DriverInstalled) return "The overclock driver isn't installed.";
+            if (r.InstanceId == null) return "Plug in your DualSense with the USB cable.";
+            if (!r.FilterOn) return "The driver isn't set on this controller yet. Open its Setup.exe, tick \"Filter On Device\" for the controller, and click Restart once.";
+            if (r.DriverKey == null || r.DriverKey.IndexOf('\'') >= 0 || r.InstanceId.IndexOf('\'') >= 0) return "Couldn't find the controller's settings.";
+            string script =
+                "$ErrorActionPreference = 'Stop'\r\n" +
+                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\" + r.DriverKey + "' -Name bInterval -Value " + IntervalFor(hz) + " -Type DWord\r\n" +
+                "New-Item -Path 'HKLM:\\" + SvcKey + "\\Parameters' -Force | Out-Null\r\n" +
+                "Set-ItemProperty -Path 'HKLM:\\" + SvcKey + "\\Parameters' -Name PatchUSBXHCI -Value " + PatchFor(hz) + " -Type DWord\r\n" +
+                "& pnputil.exe /restart-device '" + r.InstanceId + "' | Out-Null\r\n" +
+                "exit 0\r\n";
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            try
+            {
+                var psi = new ProcessStartInfo(Store.PowerShellExe, "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded)
+                { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
+                using (var p = Process.Start(psi))
+                {
+                    if (!p.WaitForExit(30000)) return "Windows took too long. Unplug the controller and plug it back in.";
+                    if (p.ExitCode != 0) return "Windows didn't accept the change (code " + p.ExitCode + ").";
+                }
+            }
+            catch (System.ComponentModel.Win32Exception) { return "Cancelled. Windows needs your OK to change the polling rate."; }
+            return null;
+        }
+    }
+
+    public static class PsProbe
+    {
+        public static string Overclock()
+        {
+            var r = PsOverclock.Read();
+            return "driver=" + r.DriverInstalled + " dev=" + r.InstanceId + " drvkey=" + r.DriverKey + " filter=" + r.FilterOn + " interval=" + r.Interval + " patch=" + r.Patch + " setHz=" + r.SetHz;
+        }
+        public static string SetRate(int hz) { return PsOverclock.Apply(hz) ?? "ok"; }
+        public static string Info()
+        {
+            using (var p = PsPad.Open())
+            {
+                if (p == null) return "none";
+                p.StartReading();
+                Thread.Sleep(400);
+                var s = p.State;
+                return p.Name + " usb=" + p.Usb + " " + p.FirmwareInfo() + " packets=" + s.Packet + " LX=" + s.Pad.LX + " LY=" + s.Pad.LY + " battery=" + p.Battery + " charging=" + p.Charging;
+            }
+        }
+        public static string Light(int r, int g, int b)
+        {
+            using (var p = PsPad.Open())
+            {
+                if (p == null) return "none";
+                p.Light = Color.FromArgb(r, g, b); p.LightSet = true;
+                return "sent=" + p.Send();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ App logo
+    // A white gear on the accent colour; also used to write app.ico.
+    public static class Logo
+    {
+        public static Bitmap Draw(int s)
+        {
+            var bmp = new Bitmap(s, s, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var gr = Graphics.FromImage(bmp))
+            {
+                gr.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                gr.Clear(Color.Transparent);
+                using (var bg = Ui.Round(new Rectangle(0, 0, s - 1, s - 1), Math.Max(2, s / 4)))
+                using (var br = new SolidBrush(Ui.Accent)) gr.FillPath(br, bg);
+                float c = (s - 1) / 2f, R = s * 0.37f, r = s * 0.28f, hole = s * 0.11f;
+                int n = 8;
+                double step = Math.PI * 2 / n, tip = step * 0.17, root = step * 0.25;
+                var pts = new List<PointF>();
+                for (int i = 0; i < n; i++)
+                {
+                    double a = i * step - Math.PI / 2;
+                    double[] angs = { a - root, a - tip, a + tip, a + root, a + step / 2 };
+                    float[] rads = { r, R, R, r, r };
+                    for (int k = 0; k < 5; k++)
+                        pts.Add(new PointF(c + (float)(Math.Cos(angs[k]) * rads[k]), c + (float)(Math.Sin(angs[k]) * rads[k])));
+                }
+                using (var gp = new System.Drawing.Drawing2D.GraphicsPath(System.Drawing.Drawing2D.FillMode.Alternate))
+                {
+                    gp.AddPolygon(pts.ToArray());
+                    gp.AddEllipse(c - hole, c - hole, hole * 2, hole * 2);
+                    using (var w = new SolidBrush(Color.White)) gr.FillPath(w, gp);
+                }
+            }
+            return bmp;
+        }
+
+        // Writes a multi-size .ico (PNG images inside, Windows Vista and later).
+        public static void SaveIco(string path)
+        {
+            int[] sizes = { 16, 24, 32, 48, 64, 256 };
+            var pngs = new List<byte[]>();
+            foreach (int sz in sizes)
+                using (var b = Draw(sz))
+                using (var ms = new MemoryStream()) { b.Save(ms, System.Drawing.Imaging.ImageFormat.Png); pngs.Add(ms.ToArray()); }
+            using (var fs = new FileStream(path, FileMode.Create))
+            using (var w = new BinaryWriter(fs))
+            {
+                w.Write((short)0); w.Write((short)1); w.Write((short)sizes.Length);
+                int offset = 6 + 16 * sizes.Length;
+                for (int i = 0; i < sizes.Length; i++)
+                {
+                    w.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i])); w.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i]));
+                    w.Write((byte)0); w.Write((byte)0); w.Write((short)1); w.Write((short)32);
+                    w.Write(pngs[i].Length); w.Write(offset);
+                    offset += pngs[i].Length;
+                }
+                foreach (var p in pngs) w.Write(p);
+            }
+        }
+    }
+    // ------------------------------------------------------------------ What's plugged in
+    // Looks at the connected mouse, keyboard and controller so the app can show only what fits them.
+    class Devices
+    {
+        public string Mouse, Keyboard, Controller;   // names to show, null = nothing found
+        public bool MouseLogitech, KeyboardGrava, PadXInput, PadGameSir, PadTarantula, PadOther, PadSony;
+        public string PadHidPath;
+
+        public static Devices Detect()
+        {
+            var d = new Devices();
+            List<string> paths;
+            try { paths = Hid.Paths(); } catch { paths = new List<string>(); }
+            var lower = paths.Select(x => x.ToLowerInvariant()).ToList();
+
+            try
+            {
+                var mice = MouseDevice.Find(0);
+                d.MouseLogitech = mice.Any(m => m.Brand == "Logitech");
+                var best = mice.FirstOrDefault(m => m.Brand != "Unknown brand" && m.Brand != "Microsoft") ??
+                           mice.FirstOrDefault(m => m.Brand != "Unknown brand") ?? mice.FirstOrDefault();
+                if (best != null)
+                {
+                    string brand = best.Brand == "Unknown brand" ? "" : best.Brand;
+                    string p = best.Product;
+                    if (string.IsNullOrEmpty(p) || p.IndexOf("Receiver", StringComparison.OrdinalIgnoreCase) >= 0 || p.IndexOf("Controller", StringComparison.OrdinalIgnoreCase) >= 0)
+                        d.Mouse = brand.Length > 0 ? brand + " mouse" : "Mouse";
+                    else
+                        d.Mouse = brand.Length == 0 || p.IndexOf(brand, StringComparison.OrdinalIgnoreCase) >= 0 ? p : brand + " " + p;
+                }
+            }
+            catch { }
+
+            try
+            {
+                d.KeyboardGrava = lower.Any(p => GravaKeyboard.Ids.Any(id => p.Contains(id)));
+                var kbs = MouseDevice.Find(1)
+                    .Where(k => k.Product == null || (k.Product.IndexOf("Receiver", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                                      k.Product.IndexOf("Controller", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                                      k.Product.IndexOf("GameSir", StringComparison.OrdinalIgnoreCase) < 0))
+                    .ToList();
+                MouseDevice kb = null;
+                if (d.KeyboardGrava) kb = kbs.FirstOrDefault(k => k.Product != null && k.Product.IndexOf("GravaStar", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (kb == null) kb = kbs.FirstOrDefault(k => !string.IsNullOrEmpty(k.Product)) ?? kbs.FirstOrDefault();
+                if (kb != null) d.Keyboard = kb.Product ?? (kb.Brand == "Unknown brand" ? "Keyboard" : kb.Brand + " keyboard");
+                if (d.KeyboardGrava && (d.Keyboard == null || d.Keyboard.IndexOf("GravaStar", StringComparison.OrdinalIgnoreCase) < 0)) d.Keyboard = "GravaStar keyboard";
+            }
+            catch { }
+
+            bool supported;
+            string gsName = GameSirPad.ModelName(lower, out supported);
+            d.PadTarantula = supported;
+            d.PadGameSir = supported || lower.Any(p => p.Contains("vid_3537"));
+            try { for (int i = 0; i < 4 && !d.PadXInput; i++) { Pad.State s; if (Pad.GetState(i, out s) == 0) d.PadXInput = true; } } catch { }
+            try
+            {
+                PsPad.Kind kind;
+                string sp = PsPad.FindPath(out kind);
+                if (sp != null)
+                {
+                    d.PadSony = true;
+                    d.PadOther = true;
+                    d.PadHidPath = sp;
+                    d.Controller = kind == PsPad.Kind.Edge ? "DualSense Edge (PS5)" : kind == PsPad.Kind.DualSense ? "DualSense (PS5)" : "DualShock 4 (PS4)";
+                }
+            }
+            catch { }
+            if (d.PadSony) { }
+            else if (d.PadGameSir) d.Controller = gsName ?? "GameSir controller";
+           else if (d.PadXInput) d.Controller = "Xbox-style controller";
+            if (d.Controller == null)
+            {
+                // Any other game controller (PlayStation, Switch and others) shows by name.
+                foreach (var path in paths)
+                {
+                    Hid.HIDP_CAPS c;
+                    try { if (!Hid.GetCaps(path, out c)) continue; } catch { continue; }
+                    if (c.UsagePage != 1 || (c.Usage != 4 && c.Usage != 5)) continue;
+                    string name = null;
+                    try
+                    {
+                        using (var h = Native.CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                        {
+                            var sb = new StringBuilder(256);
+                            if (!h.IsInvalid && Native.HidD_GetProductString(h, sb, 512)) name = sb.ToString().Trim();
+                        }
+                    }
+                    catch { }
+                    string lp = path.ToLowerInvariant();
+                    if (lp.Contains("vid_054c&pid_0ce6")) name = "DualSense (PS5)";
+                    else if (lp.Contains("vid_054c&pid_0df2")) name = "DualSense Edge (PS5)";
+                    else if (lp.Contains("vid_054c&pid_05c4") || lp.Contains("vid_054c&pid_09cc")) name = "DualShock 4 (PS4)";
+                    else if (lp.Contains("vid_054c")) name = "PlayStation controller";
+                    else if (lp.Contains("vid_057e")) name = "Nintendo Switch controller";
+                    d.Controller = string.IsNullOrEmpty(name) ? "Game controller" : name;
+                    d.PadOther = true;
+                    d.PadHidPath = path;
+                    break;
+                }
+            }            return d;
+        }
+
+        public bool SameAs(Devices o)
+        {
+            return o != null && Mouse == o.Mouse && Keyboard == o.Keyboard && Controller == o.Controller &&
+                   MouseLogitech == o.MouseLogitech && KeyboardGrava == o.KeyboardGrava && PadXInput == o.PadXInput && PadTarantula == o.PadTarantula && PadSony == o.PadSony && PadHidPath == o.PadHidPath;
+        }
+
+        public override string ToString()
+        {
+            return "mouse=" + Mouse + " (logitech " + MouseLogitech + ")  keyboard=" + Keyboard + " (grava " + KeyboardGrava + ")  controller=" + Controller +
+                   " (xinput " + PadXInput + ", tarantula " + PadTarantula + ")";
+        }
+    }
+
+    public static class DeviceProbe
+    {
+        public static string Describe() { return Devices.Detect().ToString(); }
+        public static string HidGamepadRate()
+        {
+            foreach (var path in Hid.Paths())
+            {
+                Hid.HIDP_CAPS c;
+                if (!Hid.GetCaps(path, out c) || c.UsagePage != 1 || (c.Usage != 4 && c.Usage != 5)) continue;
+                var w = new List<double>();
+                double hz = HidRate.Measure(path, 2000, w);
+                return path.Substring(0, Math.Min(60, path.Length)) + " -> " + hz.ToString("N0") + " reports/s, windows " + w.Count + ", best " + (w.Count > 0 ? w.Max() : 0);
+            }
+            return "no HID gamepad";
+        }
+    }
+
+    // ------------------------------------------------------------------ Settings model
+    class MouseState
+    {
+        public int Speed = 10, DoubleClick = 500, Wheel = 3, WheelChars = 3;
+        public bool Precision = true, Trails, Swap, Vanish = true, Sonar, SnapToDefault, ClickLock;
+        public int HoverTime = 400, DblClickArea = 4, DragDist = 4;
+        public bool FocusFollows, Shadow = true, ScrollInactive = true;
+        // Keyboard: repeat delay 0 (short) - 3 (long), repeat speed 0 (slow) - 31 (fast)
+        public int KeyDelay = 1, KeyRate = 31;
+        public bool StickyHotkey = true, FilterHotkey = true, ToggleHotkey = true;
+
+        // Accessibility structs (STICKYKEYS / FILTERKEYS / TOGGLEKEYS): [size, flags, ...]
+        static int[] GetStruct(uint action, int ints)
+        {
+            var a = new int[ints];
+            a[0] = ints * 4;
+            Native.SpiArr(action, (uint)(ints * 4), a, 0);
+            return a;
+        }
+        static bool HotkeyOn(uint getAction, int ints) { return (GetStruct(getAction, ints)[1] & 4) != 0; }
+        static void SetHotkey(uint getAction, uint setAction, int ints, bool on, uint f)
+        {
+            var a = GetStruct(getAction, ints);
+            int flags = on ? (a[1] | 4) : (a[1] & ~4);
+            if (flags == a[1]) return;
+            a[1] = flags;
+            Native.SpiArr(setAction, (uint)(ints * 4), a, f);
+        }
+
+        const string DesktopKey = @"Control Panel\Desktop";
+
+        static bool ReadScrollInactive()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(DesktopKey))
+                {
+                    var v = k == null ? null : k.GetValue("MouseWheelRouting");
+                    return v == null || Convert.ToInt32(v) != 0;
+                }
+            }
+            catch { return true; }
+        }
+
+        static void WriteScrollInactive(bool on)
+        {
+            if (ReadScrollInactive() == on) return;
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(DesktopKey))
+                    k.SetValue("MouseWheelRouting", on ? 2 : 0, RegistryValueKind.DWord);
+                IntPtr res;
+                Native.SendMessageTimeout((IntPtr)0xFFFF, 0x001A, IntPtr.Zero, "Control Panel\\Desktop", 2, 500, out res);
+            }
+            catch { }
+        }
+
+        // Windows pointer-speed multiplier for each notch of the speed slider.
+        public static readonly double[] SpeedMultiplier =
+            { 0, 0.03125, 0.0625, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5 };
+
+        public MouseState Clone() { return (MouseState)MemberwiseClone(); }
+
+        static int Get(uint action) { int v = 0; Native.SpiGetInt(action, 0, ref v, 0); return v; }
+        static int Clamp(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
+
+        public static MouseState ReadFromWindows()
+        {
+            var s = new MouseState();
+            s.Speed = Get(0x70);                       // SPI_GETMOUSESPEED
+            s.Wheel = Get(0x68);                       // SPI_GETWHEELSCROLLLINES
+            s.WheelChars = Get(0x6C);                  // SPI_GETWHEELSCROLLCHARS
+            s.Trails = Get(0x5E) > 1;                  // SPI_GETMOUSETRAILS
+            var acc = new int[3];
+            Native.SpiArr(0x03, 0, acc, 0);            // SPI_GETMOUSE
+            s.Precision = acc[2] != 0;
+            s.Swap = Native.GetSystemMetrics(23) != 0; // SM_SWAPBUTTON
+            s.DoubleClick = (int)Native.GetDoubleClickTime();
+            s.SnapToDefault = Get(0x5F) != 0;          // SPI_GETSNAPTODEFBUTTON
+            s.Vanish = Get(0x1020) != 0;               // SPI_GETMOUSEVANISH
+            s.Sonar = Get(0x101C) != 0;                // SPI_GETMOUSESONAR
+            s.ClickLock = Get(0x101E) != 0;            // SPI_GETMOUSECLICKLOCK
+            s.HoverTime = Get(0x66);                   // SPI_GETMOUSEHOVERTIME
+            s.DblClickArea = Native.GetSystemMetrics(36); // SM_CXDOUBLECLK
+            s.DragDist = Native.GetSystemMetrics(68);  // SM_CXDRAG
+            s.FocusFollows = Get(0x1000) != 0;         // SPI_GETACTIVEWINDOWTRACKING
+            s.Shadow = Get(0x101A) != 0;               // SPI_GETCURSORSHADOW
+            s.ScrollInactive = ReadScrollInactive();
+            s.KeyDelay = Get(0x16);                    // SPI_GETKEYBOARDDELAY
+            s.KeyRate = Get(0x0A);                     // SPI_GETKEYBOARDSPEED
+            s.StickyHotkey = HotkeyOn(0x3A, 2);        // SPI_GETSTICKYKEYS
+            s.FilterHotkey = HotkeyOn(0x32, 6);        // SPI_GETFILTERKEYS
+            s.ToggleHotkey = HotkeyOn(0x34, 2);        // SPI_GETTOGGLEKEYS
+            return s;
+        }
+
+        // Fit values to what the sliders can show.
+        public MouseState Normalized()
+        {
+            var s = Clone();
+            s.Speed = Clamp(s.Speed, 1, 20);
+            int step = Clamp((int)Math.Round((950 - s.DoubleClick) / 50.0), 1, 15);
+            s.DoubleClick = 950 - 50 * step;
+            s.Wheel = Clamp(s.Wheel, 1, 20);
+            s.WheelChars = Clamp(s.WheelChars, 1, 20);
+            s.HoverTime = 50 * Clamp((int)Math.Round(s.HoverTime / 50.0), 2, 30);
+            s.DblClickArea = Clamp(s.DblClickArea, 2, 30);
+            s.DragDist = Clamp(s.DragDist, 2, 30);
+            s.KeyDelay = Clamp(s.KeyDelay, 0, 3);
+            s.KeyRate = Clamp(s.KeyRate, 0, 31);
+            return s;
+        }
+
+        // persist = true saves it so it survives a restart; false only tries it out.
+        public void ApplyToWindows(bool persist)
+        {
+            uint f = persist ? 3u : 2u; // SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+            Native.SpiSet(0x71, 0, (IntPtr)Clamp(Speed, 1, 20), f);
+            Native.SpiSet(0x20, (uint)DoubleClick, IntPtr.Zero, f);
+            Native.SpiSet(0x69, (uint)Wheel, IntPtr.Zero, f);
+            Native.SpiSet(0x6D, (uint)WheelChars, IntPtr.Zero, f);
+            Native.SpiArr(0x04, 0, Precision ? new[] { 6, 10, 1 } : new[] { 0, 0, 0 }, f);
+            Native.SpiSet(0x5D, (uint)(Trails ? 7 : 0), IntPtr.Zero, f);
+            Native.SpiSet(0x21, (uint)(Swap ? 1 : 0), IntPtr.Zero, f);
+            Native.SpiSet(0x60, (uint)(SnapToDefault ? 1 : 0), IntPtr.Zero, f);
+            Native.SpiSet(0x1021, 0, (IntPtr)(Vanish ? 1 : 0), f);
+            Native.SpiSet(0x101D, 0, (IntPtr)(Sonar ? 1 : 0), f);
+            Native.SpiSet(0x101F, 0, (IntPtr)(ClickLock ? 1 : 0), f);
+            Native.SpiSet(0x67, (uint)HoverTime, IntPtr.Zero, f);              // SPI_SETMOUSEHOVERTIME
+            Native.SpiSet(0x1D, (uint)DblClickArea, IntPtr.Zero, f);           // SPI_SETDOUBLECLKWIDTH
+            Native.SpiSet(0x1E, (uint)DblClickArea, IntPtr.Zero, f);           // SPI_SETDOUBLECLKHEIGHT
+            Native.SpiSet(0x4C, (uint)DragDist, IntPtr.Zero, f);               // SPI_SETDRAGWIDTH
+            Native.SpiSet(0x4D, (uint)DragDist, IntPtr.Zero, f);               // SPI_SETDRAGHEIGHT
+            Native.SpiSet(0x1001, 0, (IntPtr)(FocusFollows ? 1 : 0), f);       // SPI_SETACTIVEWINDOWTRACKING
+            Native.SpiSet(0x101B, 0, (IntPtr)(Shadow ? 1 : 0), f);             // SPI_SETCURSORSHADOW
+            WriteScrollInactive(ScrollInactive);
+            Native.SpiSet(0x17, (uint)KeyDelay, IntPtr.Zero, f);               // SPI_SETKEYBOARDDELAY
+            Native.SpiSet(0x0B, (uint)KeyRate, IntPtr.Zero, f);                // SPI_SETKEYBOARDSPEED
+            SetHotkey(0x3A, 0x3B, 2, StickyHotkey, f);
+            SetHotkey(0x32, 0x33, 6, FilterHotkey, f);
+            SetHotkey(0x34, 0x35, 2, ToggleHotkey, f);
+        }
+
+        static string B(bool b) { return b ? "1" : "0"; }
+
+        public string ToLine()
+        {
+            return string.Format("speed={0};dbl={1};wheel={2};hwheel={3};precision={4};trails={5};swap={6};vanish={7};sonar={8};snap={9};clicklock={10}" +
+                ";hover={11};dblarea={12};drag={13};focus={14};shadow={15};scrollinactive={16}" +
+                ";kdelay={17};krate={18};sticky={19};filterk={20};togglek={21}",
+                Speed, DoubleClick, Wheel, WheelChars, B(Precision), B(Trails), B(Swap), B(Vanish), B(Sonar), B(SnapToDefault), B(ClickLock),
+                HoverTime, DblClickArea, DragDist, B(FocusFollows), B(Shadow), B(ScrollInactive),
+                KeyDelay, KeyRate, B(StickyHotkey), B(FilterHotkey), B(ToggleHotkey));
+        }
+
+        public static MouseState FromLine(string line)
+        {
+            var s = new MouseState();
+            foreach (var part in line.Split(';'))
+            {
+                var kv = part.Split(new[] { '=' }, 2);
+                if (kv.Length != 2) continue;
+                int n;
+                if (!int.TryParse(kv[1].Trim(), out n)) continue;
+                bool b = n != 0;
+                switch (kv[0].Trim().ToLowerInvariant())
+                {
+                    case "speed": s.Speed = n; break;
+                    case "dbl": s.DoubleClick = n; break;
+                    case "wheel": s.Wheel = n; break;
+                    case "hwheel": s.WheelChars = n; break;
+                    case "precision": s.Precision = b; break;
+                    case "trails": s.Trails = b; break;
+                    case "swap": s.Swap = b; break;
+                    case "vanish": s.Vanish = b; break;
+                    case "sonar": s.Sonar = b; break;
+                    case "snap": s.SnapToDefault = b; break;
+                    case "clicklock": s.ClickLock = b; break;
+                    case "hover": s.HoverTime = n; break;
+                    case "dblarea": s.DblClickArea = n; break;
+                    case "drag": s.DragDist = n; break;
+                    case "focus": s.FocusFollows = b; break;
+                    case "shadow": s.Shadow = b; break;
+                    case "scrollinactive": s.ScrollInactive = b; break;
+                    case "kdelay": s.KeyDelay = n; break;
+                    case "krate": s.KeyRate = n; break;
+                    case "sticky": s.StickyHotkey = b; break;
+                    case "filterk": s.FilterHotkey = b; break;
+                    case "togglek": s.ToggleHotkey = b; break;
+                }
+            }
+            return s.Normalized();
+        }
+
+        public bool SameAs(MouseState o) { return o != null && ToLine() == o.ToLine(); }
+
+        public string Summary()
+        {
+            const string dot = "  ·  ";
+            var t = "Speed " + Speed + dot + "Double-click " + DoubleClick + " ms" + dot + "Scroll " + Wheel;
+            var extra = new List<string>();
+            if (!Precision) extra.Add("no acceleration");
+            if (Swap) extra.Add("left-handed");
+            if (Trails) extra.Add("trails");
+            if (ClickLock) extra.Add("ClickLock");
+            if (extra.Count > 0) t += dot + string.Join(", ", extra);
+            return t;
+        }
+
+        public static MouseState Preset(string name)
+        {
+            var s = new MouseState(); // Windows defaults
+            switch (name)
+            {
+                case "Gaming": s.Precision = false; break;
+                case "Slow & steady": s.Speed = 6; s.DoubleClick = 700; break;
+                case "Fast": s.Speed = 15; s.Wheel = 5; break;
+                case "Left-handed": s.Swap = true; break;
+            }
+            return s;
+        }
+    }
+
+    class Profile
+    {
+        public string Name;
+        public MouseState State;
+        public override string ToString() { return Name; }
+    }
+
+    // ------------------------------------------------------------------ Saving to disk
+    static class Store
+    {
+        public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MouseSettingsApp");
+        static string ProfilesFile { get { return Path.Combine(DataDir, "profiles.txt"); } }
+        static string OptionsFile { get { return Path.Combine(DataDir, "options.txt"); } }
+        public static readonly string InstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "GearDeck");
+        public static string InstalledLauncher { get { return Path.Combine(InstallDir, LauncherName); } }
+        public const string LauncherName = "GearDeck.ps1";
+        // Before version 1.5 the files were called MouseSettings.* and lived in this folder.
+        public static readonly string OldInstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Mouse Settings");
+        public static readonly string[] AppFiles = { LauncherName, "GearDeck.cs", "app.ico" };
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+        // Folder the app was started from (passed in by the launcher script).
+        public static string AppDir = Application.StartupPath;
+
+        public static string PowerShellExe
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"); }
+        }
+        public static string LauncherArgs(string launcher, string extra)
+        {
+            return "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + launcher + "\"" + (extra == null ? "" : " " + extra);
+        }
+
+        public static bool IsRunningInstalled
+        {
+            get
+            {
+                return string.Equals(Path.GetFullPath(AppDir).TrimEnd('\\'), Path.GetFullPath(InstallDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        public static List<Profile> LoadProfiles()
+        {
+            var list = new List<Profile>();
+            try
+            {
+                if (File.Exists(ProfilesFile))
+                {
+                    foreach (var line in File.ReadAllLines(ProfilesFile))
+                    {
+                        int tab = line.IndexOf('\t');
+                        if (tab <= 0) continue;
+                        list.Add(new Profile { Name = line.Substring(0, tab), State = MouseState.FromLine(line.Substring(tab + 1)) });
+                    }
+                }
+                else ImportOldSlots(list);
+            }
+            catch { }
+            return list;
+        }
+
+        // Bring over profiles saved by the earlier PowerShell version of this app.
+        static void ImportOldSlots(List<Profile> list)
+        {
+            var old = Path.Combine(DataDir, "profiles.json");
+            if (!File.Exists(old)) return;
+            var text = File.ReadAllText(old);
+            foreach (Match m in Regex.Matches(text, @"\{[^{}]*\}"))
+            {
+                var o = m.Value;
+                var s = new MouseState();
+                s.Speed = JInt(o, "Speed", s.Speed);
+                s.DoubleClick = JInt(o, "DoubleClick", s.DoubleClick);
+                s.Wheel = JInt(o, "Wheel", s.Wheel);
+                s.Precision = JBool(o, "Precision", s.Precision);
+                s.Trails = JBool(o, "Trails", s.Trails);
+                s.Swap = JBool(o, "Swap", s.Swap);
+                list.Add(new Profile { Name = "Profile " + (list.Count + 1), State = s.Normalized() });
+            }
+            if (list.Count > 0) SaveProfiles(list);
+        }
+        static int JInt(string o, string key, int def)
+        {
+            var m = Regex.Match(o, "\"" + key + "\"\\s*:\\s*(-?\\d+)");
+            return m.Success ? int.Parse(m.Groups[1].Value) : def;
+        }
+        static bool JBool(string o, string key, bool def)
+        {
+            var m = Regex.Match(o, "\"" + key + "\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value.ToLowerInvariant() == "true" : def;
+        }
+
+        public static void SaveProfiles(List<Profile> list)
+        {
+            Directory.CreateDirectory(DataDir);
+            File.WriteAllLines(ProfilesFile, list.Select(p => p.Name.Replace("\t", " ") + "\t" + p.State.ToLine()).ToArray());
+        }
+
+        static Dictionary<string, string> ReadOptions()
+        {
+            var d = new Dictionary<string, string>();
+            try
+            {
+                if (File.Exists(OptionsFile))
+                    foreach (var line in File.ReadAllLines(OptionsFile))
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq > 0) d[line.Substring(0, eq)] = line.Substring(eq + 1);
+                    }
+            }
+            catch { }
+            return d;
+        }
+        static bool GetFlag(string key)
+        {
+            string v;
+            return ReadOptions().TryGetValue(key, out v) && v == "1";
+        }
+        static void SetFlag(string key, bool on)
+        {
+            var d = ReadOptions();
+            d[key] = on ? "1" : "0";
+            Directory.CreateDirectory(DataDir);
+            File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray());
+        }
+
+        public static bool TrayMode { get { return GetFlag("tray"); } set { SetFlag("tray", value); } }
+        public static bool AutoSwitch { get { return GetFlag("auto"); } set { SetFlag("auto", value); } }
+
+        static int GetInt(string key)
+        {
+            string v; int n;
+            return ReadOptions().TryGetValue(key, out v) && int.TryParse(v, out n) ? n : 0;
+        }
+        static void SetInt(string key, int value)
+        {
+            var d = ReadOptions();
+            d[key] = value.ToString();
+            Directory.CreateDirectory(DataDir);
+            File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray());
+        }
+
+        public static int PollRate { get { return GetInt("pollrate"); } set { SetInt("pollrate", value); } }
+        public static int MouseDpi { get { return GetInt("dpi"); } set { SetInt("dpi", value); } }
+        public static int Theme { get { return GetInt("theme"); } set { SetInt("theme", value); } }
+        public static int Mode { get { return GetInt("mode"); } set { SetInt("mode", value); } }
+        // Color picked on the color wheel, as RGB (0 = none yet).
+        public static int CustomColor { get { return GetInt("customcolor"); } set { SetInt("customcolor", value); } }
+        // PlayStation controller choices (0 = not set; otherwise value + 1, or RGB + 0x1000000 for the light).
+        public static int LastPage { get { return GetInt("lastpage"); } set { SetInt("lastpage", value); } }
+        public static bool AutoUpdate { get { return GetInt("noautoupdate") == 0; } set { SetInt("noautoupdate", value ? 0 : 1); } }
+        public static string UpdateUrl
+        {
+            get { try { string v; return ReadOptions().TryGetValue("updateurl", out v) ? v.Trim() : null; } catch { return null; } }
+        }
+        // Folder with Publish-GearDeck.ps1 (only on the owner's PC): shows the Publish button.
+        public static string PublishDir
+        {
+            get { string v; return ReadOptions().TryGetValue("publishdir", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["publishdir"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
+        // The version whose "what's new" was already shown.
+        public static string SeenVersion
+        {
+            get { string v; return ReadOptions().TryGetValue("seenversion", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["seenversion"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
+        public static int PsLight { get { return GetInt("pslight"); } set { SetInt("pslight", value); } }
+        public static int PsLeds { get { return GetInt("psleds"); } set { SetInt("psleds", value); } }
+        public static int PsMic { get { return GetInt("psmic"); } set { SetInt("psmic", value); } }
+        public static int PsTrigger { get { return GetInt("pstrig"); } set { SetInt("pstrig", value); } }
+
+        static string RulesFile { get { return Path.Combine(DataDir, "autoswitch.txt"); } }
+
+        public static List<AutoRule> LoadRules()
+        {
+            var list = new List<AutoRule>();
+            try
+            {
+                if (File.Exists(RulesFile))
+                    foreach (var line in File.ReadAllLines(RulesFile))
+                    {
+                        var parts = line.Split('\t');
+                        if (parts.Length == 2) list.Add(new AutoRule { Exe = parts[0], ProfileName = parts[1] });
+                    }
+            }
+            catch { }
+            return list;
+        }
+
+        public static void SaveRules(List<AutoRule> rules)
+        {
+            Directory.CreateDirectory(DataDir);
+            File.WriteAllLines(RulesFile, rules.Select(r => r.Exe + "\t" + r.ProfileName.Replace("\t", " ")).ToArray());
+        }
+
+        public static bool StartWithWindows
+        {
+            get
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
+                    return k != null && (k.GetValue("GearDeck") != null || k.GetValue("MouseSettings") != null);
+            }
+            set
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (value) k.SetValue("GearDeck", "\"" + PowerShellExe + "\" " + LauncherArgs(InstalledLauncher, "tray"));
+                    else k.DeleteValue("GearDeck", false);
+                    k.DeleteValue("MouseSettings", false);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Install / remove
+    static class Installer
+    {
+        static string StartMenuLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "GearDeck.lnk"); } }
+        static string DesktopLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "GearDeck.lnk"); } }
+        // Shortcuts from before the app was renamed.
+        static string[] OldLinks { get { return new[] { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Mouse Settings.lnk"), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Mouse Settings.lnk") }; } }
+
+        public static bool IsInstalled { get { return File.Exists(Store.InstalledLauncher); } }
+
+        public static void Install()
+        {
+            Directory.CreateDirectory(Store.InstallDir);
+            if (!Store.IsRunningInstalled)
+                foreach (var f in Store.AppFiles)
+                    File.Copy(Path.Combine(Store.AppDir, f), Path.Combine(Store.InstallDir, f), true);
+            MakeShortcut(StartMenuLink);
+            MakeShortcut(DesktopLink);
+            foreach (var old in OldLinks) try { File.Delete(old); } catch { }
+            try { if (Store.StartWithWindows) Store.StartWithWindows = true; } catch { }
+            try
+            {
+                if (Directory.Exists(Store.OldInstallDir) &&
+                    !string.Equals(Path.GetFullPath(Store.AppDir).TrimEnd('\\'), Path.GetFullPath(Store.OldInstallDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                    Directory.Delete(Store.OldInstallDir, true);
+            }
+            catch { }
+        }
+
+        // After the folder moved: point the shortcuts at the new place.
+        public static void RefreshShortcuts()
+        {
+            try { MakeShortcut(StartMenuLink); } catch { }
+            try { if (File.Exists(DesktopLink)) MakeShortcut(DesktopLink); } catch { }
+            foreach (var old in OldLinks) try { File.Delete(old); } catch { }
+        }
+
+        static void MakeShortcut(string lnk)
+        {
+            var t = Type.GetTypeFromProgID("WScript.Shell");
+            object shell = Activator.CreateInstance(t);
+            object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+            var st = sc.GetType();
+            st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { Store.PowerShellExe });
+            st.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { Store.LauncherArgs(Store.InstalledLauncher, null) });
+            st.InvokeMember("WindowStyle", BindingFlags.SetProperty, null, sc, new object[] { 7 }); // minimized
+            st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { Store.InstallDir });
+            st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { "Change and save your mouse, keyboard and controller settings" });
+            st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { Path.Combine(Store.InstallDir, "app.ico") + ",0" });
+            st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+            Marshal.FinalReleaseComObject(sc);
+            Marshal.FinalReleaseComObject(shell);
+        }
+
+        // Returns true when the program folder must be deleted after this app exits.
+        public static bool Uninstall()
+        {
+            try { File.Delete(StartMenuLink); } catch { }
+            try { File.Delete(DesktopLink); } catch { }
+            foreach (var old in OldLinks) try { File.Delete(old); } catch { }
+            try { Store.StartWithWindows = false; } catch { }
+            if (!Directory.Exists(Store.InstallDir)) return false;
+            if (Store.IsRunningInstalled) return true;
+            Directory.Delete(Store.InstallDir, true);
+            return false;
+        }
+
+        public static void DeleteFolderLater()
+        {
+            var psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 4 > nul & rmdir /s /q \"" + Store.InstallDir + "\"");
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            Process.Start(psi);
+        }
+    }
+
+    // ------------------------------------------------------------------ Look and feel
+    static class Ui
+    {
+        public static readonly Font Base = new Font("Segoe UI", 11F);
+        public static readonly Font Bold = new Font("Segoe UI", 11F, FontStyle.Bold);
+        public static readonly Font Small = new Font("Segoe UI", 9.5F);
+        public static readonly Font Title = new Font("Segoe UI", 18F, FontStyle.Bold);
+        public static readonly Font PageTitle = new Font("Segoe UI", 15F, FontStyle.Bold);
+        public static readonly Font Nav = new Font("Segoe UI", 12F, FontStyle.Bold);
+        public static Color Accent = Color.FromArgb(37, 99, 235);
+        public static Color AccentLight = Color.FromArgb(219, 234, 254);
+        public static Color Muted = Color.FromArgb(95, 99, 110);
+        public static readonly Color NavBg = Color.FromArgb(241, 243, 247);
+        public static readonly Color Green = Color.FromArgb(22, 163, 74);
+        public static Color Gray = Color.FromArgb(229, 231, 235);
+        public static Color Border = Color.FromArgb(200, 205, 215);
+
+        public static Color Sidebar = Color.FromArgb(15, 23, 42);
+        public static Color SidebarHover = Color.FromArgb(30, 41, 59);
+        public static Color SidebarText = Color.FromArgb(203, 213, 225);
+        public static Color SidebarTitle = Color.White;
+
+        // App color themes: name, accent color, sidebar color.
+        public static readonly string[] ThemeNames = { "Blue", "Purple", "Green", "Red", "Orange", "Pink", "Teal", "Silver" };
+        static readonly Color[] ThemeAccents =
+        {
+            Color.FromArgb(37, 99, 235), Color.FromArgb(124, 58, 237), Color.FromArgb(5, 150, 105), Color.FromArgb(220, 38, 38),
+            Color.FromArgb(234, 88, 12), Color.FromArgb(219, 39, 119), Color.FromArgb(13, 148, 136), Color.FromArgb(37, 99, 235)
+        };
+        static readonly Color[] ThemeSidebars =
+        {
+            Color.FromArgb(15, 23, 42), Color.FromArgb(30, 16, 58), Color.FromArgb(8, 38, 28), Color.FromArgb(42, 12, 14),
+            Color.FromArgb(42, 22, 10), Color.FromArgb(46, 12, 32), Color.FromArgb(8, 36, 38), Color.FromArgb(241, 245, 249)
+        };
+        public static int Theme;
+
+        public static Color ThemeAccent(int i) { return ThemeAccents[i]; }
+        public static Color ThemeSidebar(int i) { return ThemeSidebars[i]; }
+
+        // Theme number for a color picked on the color wheel.
+        public const int CustomTheme = 8;
+        public static Color Custom = Color.FromArgb(37, 99, 235);
+
+        // Keeps a picked color dark enough for white text on it.
+        public static Color Readable(Color c)
+        {
+            for (int k = 0; k < 20 && (0.299 * c.R + 0.587 * c.G + 0.114 * c.B) / 255.0 > 0.62; k++) c = Shade(c, 0.06);
+            return Color.FromArgb(255, c.R, c.G, c.B);
+        }
+
+        public static Color FromHsv(double h, double s, double v)
+        {
+            h = ((h % 360) + 360) % 360;
+            double c = v * s, x = c * (1 - Math.Abs((h / 60) % 2 - 1)), m = v - c, r = 0, g = 0, b = 0;
+            if (h < 60) { r = c; g = x; } else if (h < 120) { r = x; g = c; } else if (h < 180) { g = c; b = x; }
+            else if (h < 240) { g = x; b = c; } else if (h < 300) { r = x; b = c; } else { r = c; b = x; }
+            return Color.FromArgb((int)Math.Round((r + m) * 255), (int)Math.Round((g + m) * 255), (int)Math.Round((b + m) * 255));
+        }
+
+        public static void ToHsv(Color c, out double h, out double s, out double v)
+        {
+            double max = Math.Max(c.R, Math.Max(c.G, c.B)) / 255.0, min = Math.Min(c.R, Math.Min(c.G, c.B)) / 255.0;
+            h = c.GetHue(); v = max; s = max <= 0 ? 0 : (max - min) / max;
+        }
+
+        public static void ApplyTheme(int i)
+        {
+            if (i < 0 || i > CustomTheme) i = 0;
+            Theme = i;
+            Accent = i == CustomTheme ? Readable(Custom) : ThemeAccents[i];
+            AccentLight = Mix(Accent, Page, Dark ? 0.72 : 0.85);
+            Sidebar = i == CustomTheme ? Mix(Accent, Color.FromArgb(10, 12, 20), 0.82) : ThemeSidebars[i];
+            bool light = Sidebar.GetBrightness() > 0.6f;
+            SidebarHover = light ? Shade(Sidebar, 0.07) : Mix(Sidebar, Color.White, 0.08);
+            SidebarText = light ? Color.FromArgb(51, 65, 85) : Color.FromArgb(203, 213, 225);
+            SidebarTitle = light ? Color.FromArgb(15, 23, 42) : Color.White;
+        }
+
+        public static Color Mix(Color a, Color b, double amount)
+        {
+            return Color.FromArgb((int)(a.R + (b.R - a.R) * amount), (int)(a.G + (b.G - a.G) * amount), (int)(a.B + (b.B - a.B) * amount));
+        }
+        // Light / dark mode colors
+        public static bool Dark;
+        public static Color Page = Color.White, Text = Color.Black, ButtonBg = Color.FromArgb(241, 245, 249), ButtonText = Color.FromArgb(15, 23, 42);
+        public static Color ButtonBorder = Color.FromArgb(226, 232, 240), Surface = Color.FromArgb(248, 250, 252), Input = Color.White;
+        public static Color ToggleOff = Color.FromArgb(203, 213, 225), ToggleOffDisabled = Color.FromArgb(226, 232, 240);
+        public static Color BodyText = Color.FromArgb(55, 65, 81), Danger = Color.FromArgb(185, 28, 28), GoodBg = Color.FromArgb(187, 247, 208);
+        public static readonly string[] ModeNames = { "Light", "Dark", "Match Windows" };
+
+        public static bool WindowsIsDark()
+        {
+            try
+            {
+                var v = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1);
+                return v is int && (int)v == 0;
+            }
+            catch { return false; }
+        }
+
+        public static bool ModeIsDark(int mode) { return mode == 1 || (mode == 2 && WindowsIsDark()); }
+
+        public static void ApplyMode(bool dark)
+        {
+            Dark = dark;
+            if (dark)
+            {
+                Page = Color.FromArgb(24, 26, 32); Text = Color.FromArgb(243, 244, 246); Muted = Color.FromArgb(156, 163, 175);
+                ButtonBg = Color.FromArgb(39, 43, 53); ButtonText = Color.FromArgb(241, 243, 245); ButtonBorder = Color.FromArgb(55, 60, 72);
+                Gray = Color.FromArgb(48, 52, 62); Border = Color.FromArgb(75, 82, 96); Surface = Color.FromArgb(30, 33, 41); Input = Color.FromArgb(35, 38, 47);
+                ToggleOff = Color.FromArgb(75, 85, 99); ToggleOffDisabled = Color.FromArgb(55, 60, 72);
+                BodyText = Color.FromArgb(209, 213, 219); Danger = Color.FromArgb(248, 113, 113); GoodBg = Color.FromArgb(22, 101, 52);
+            }
+            else
+            {
+                Page = Color.White; Text = Color.Black; Muted = Color.FromArgb(95, 99, 110);
+                ButtonBg = Color.FromArgb(241, 245, 249); ButtonText = Color.FromArgb(15, 23, 42); ButtonBorder = Color.FromArgb(226, 232, 240);
+                Gray = Color.FromArgb(229, 231, 235); Border = Color.FromArgb(200, 205, 215); Surface = Color.FromArgb(248, 250, 252); Input = Color.White;
+                ToggleOff = Color.FromArgb(203, 213, 225); ToggleOffDisabled = Color.FromArgb(226, 232, 240);
+                BodyText = Color.FromArgb(55, 65, 81); Danger = Color.FromArgb(185, 28, 28); GoodBg = Color.FromArgb(187, 247, 208);
+            }
+            AccentLight = Mix(Accent, Page, dark ? 0.72 : 0.85);
+        }
+
+        // Colors in a fixed order, so a control's old color can be swapped for the same role's new color.
+        public static Color[] BackSet() { return new[] { Page, Surface, ButtonBg, Gray, Border, Input, AccentLight, GoodBg, Accent }; }
+        public static Color[] ForeSet() { return new[] { Text, Muted, ButtonText, BodyText, Danger, Accent }; }
+        public static Color[] EdgeSet() { return new[] { ButtonBorder, Border, Gray, Accent }; }
+
+        public static Button MakeButton(string text, Rectangle r, bool primary)
+        {
+            var b = new RoundButton
+            {
+                Text = text, Bounds = r, UseMnemonic = false,
+                Font = primary ? Bold : Base, UseVisualStyleBackColor = false,
+                BackColor = primary ? Accent : ButtonBg, ForeColor = primary ? Color.White : ButtonText
+            };
+            b.FlatAppearance.BorderColor = primary ? Accent : ButtonBorder;
+            return b;
+        }
+
+        public static Color Shade(Color c, double amount)
+        {
+            return Color.FromArgb(c.A, (int)(c.R * (1 - amount)), (int)(c.G * (1 - amount)), (int)(c.B * (1 - amount)));
+        }
+
+        public static System.Drawing.Drawing2D.GraphicsPath Round(RectangleF r, float rad)
+        {
+            var p = new System.Drawing.Drawing2D.GraphicsPath();
+            float d = Math.Max(1f, rad * 2);
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    // Rounded button with a hover effect.
+    class RoundButton : Button
+    {
+        bool hover, pressed;
+        public RoundButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            Cursor = Cursors.Hand;
+        }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; pressed = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { pressed = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { pressed = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            var back = BackColor;
+            if (Enabled && hover) back = Ui.Shade(back, pressed ? 0.16 : 0.07);
+            var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var path = Ui.Round(rect, Math.Min(10f, Height / 2f)))
+            {
+                using (var b = new SolidBrush(back)) g.FillPath(b, path);
+                var border = FlatAppearance.BorderColor;
+                if (border.A > 0 && border.ToArgb() != BackColor.ToArgb())
+                    using (var pen = new Pen(border)) g.DrawPath(pen, path);
+            }
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? ForeColor : Ui.Muted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        }
+    }
+
+    // A color choice on the App page: sidebar color with the accent color as a dot.
+    class ThemeSwatch : Control
+    {
+        public int Index;
+        bool selected, hover;
+        public bool Selected { get { return selected; } set { selected = value; Invalidate(); } }
+        public ThemeSwatch()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+        }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            var accent = Ui.ThemeAccent(Index);
+            var side = Ui.ThemeSidebar(Index);
+            var box = new RectangleF(4, 4, Width - 9, Width - 9);
+            if (selected || hover)
+                using (var ring = Ui.Round(new RectangleF(1, 1, Width - 3, Width - 3), 14))
+                using (var pen = new Pen(selected ? accent : Ui.Border, selected ? 3f : 1.5f)) g.DrawPath(pen, ring);
+            using (var p = Ui.Round(box, 12))
+            using (var b = new SolidBrush(side)) g.FillPath(b, p);
+            if (side.GetBrightness() > 0.6f)
+                using (var p = Ui.Round(box, 12))
+                using (var pen = new Pen(Ui.Border)) g.DrawPath(pen, p);
+            float d = box.Width * 0.46f;
+            g.FillEllipse(new SolidBrush(accent), box.X + (box.Width - d) / 2, box.Y + (box.Height - d) / 2, d, d);
+            if (selected)
+                using (var pen = new Pen(Color.White, 2.5f))
+                {
+                    float cx = box.X + box.Width / 2, cy = box.Y + box.Height / 2;
+                    g.DrawLines(pen, new[] { new PointF(cx - 7, cy), new PointF(cx - 2, cy + 5), new PointF(cx + 7, cy - 5) });
+                }
+            if (Height > Width + 4)
+                TextRenderer.DrawText(g, Ui.ThemeNames[Index], selected ? Ui.Bold : Ui.Small, new Rectangle(0, Width, Width, Height - Width),
+                    selected ? Ui.Text : Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    // Color wheel: angle = hue, distance from the middle = how strong the color is.
+    class ColorWheel : Control
+    {
+        public double Hue, Sat = 1, Val = 1;
+        public event EventHandler Changing, Picked;
+        Bitmap wheel;
+        double wheelVal = -1;
+        bool dragging;
+        public ColorWheel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Cross;
+        }
+        public Color Value { get { return Ui.FromHsv(Hue, Sat, Val); } }
+        public void SetColor(Color c) { Ui.ToHsv(c, out Hue, out Sat, out Val); Invalidate(); }
+
+        void BuildWheel()
+        {
+            int d = Math.Min(Width, Height);
+            if (wheel != null) wheel.Dispose();
+            wheel = new Bitmap(d, d, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var data = wheel.LockBits(new Rectangle(0, 0, d, d), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var px = new int[d * d];
+            double rad = d / 2.0 - 1, c = (d - 1) / 2.0;
+            for (int y = 0; y < d; y++)
+                for (int x = 0; x < d; x++)
+                {
+                    double dx = x - c, dy = y - c, dist = Math.Sqrt(dx * dx + dy * dy);
+                    if (dist > rad + 1) continue;
+                    double h = Math.Atan2(dy, dx) * 180 / Math.PI;
+                    var col = Ui.FromHsv(h, Math.Min(1, dist / rad), Val);
+                    int a = dist > rad ? (int)(255 * (rad + 1 - dist)) : 255;
+                    px[y * d + x] = (a << 24) | (col.R << 16) | (col.G << 8) | col.B;
+                }
+            System.Runtime.InteropServices.Marshal.Copy(px, 0, data.Scan0, px.Length);
+            wheel.UnlockBits(data);
+            wheelVal = Val;
+        }
+
+        void Pick(Point p)
+        {
+            int d = Math.Min(Width, Height);
+            double c = (d - 1) / 2.0, rad = d / 2.0 - 1, dx = p.X - c, dy = p.Y - c;
+            Hue = (Math.Atan2(dy, dx) * 180 / Math.PI + 360) % 360;
+            Sat = Math.Min(1, Math.Sqrt(dx * dx + dy * dy) / rad);
+            Invalidate();
+            if (Changing != null) Changing(this, EventArgs.Empty);
+        }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { dragging = true; Pick(e.Location); } base.OnMouseDown(e); }
+        protected override void OnMouseMove(MouseEventArgs e) { if (dragging) Pick(e.Location); base.OnMouseMove(e); }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (dragging) { dragging = false; Pick(e.Location); if (Picked != null) Picked(this, EventArgs.Empty); }
+            base.OnMouseUp(e);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            if (wheel == null || wheelVal != Val || wheel.Width != Math.Min(Width, Height)) BuildWheel();
+            g.DrawImageUnscaled(wheel, 0, 0);
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            int d = wheel.Width;
+            double c = (d - 1) / 2.0, rad = d / 2.0 - 1, a = Hue * Math.PI / 180;
+            float mx = (float)(c + Math.Cos(a) * Sat * rad), my = (float)(c + Math.Sin(a) * Sat * rad);
+            using (var b = new SolidBrush(Value)) g.FillEllipse(b, mx - 8, my - 8, 16, 16);
+            using (var pen = new Pen(Color.White, 3f)) g.DrawEllipse(pen, mx - 8, my - 8, 16, 16);
+            using (var pen = new Pen(Color.FromArgb(120, 0, 0, 0), 1f)) g.DrawEllipse(pen, mx - 9.5f, my - 9.5f, 19, 19);
+        }
+    }
+
+    // Brightness bar for the color wheel: dark on the left, full color on the right.
+    class BrightBar : Control
+    {
+        public ColorWheel Wheel;
+        public event EventHandler Changing, Picked;
+        public const double MinVal = 0.3;
+        bool dragging;
+        public BrightBar()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+        }
+        void Pick(int x)
+        {
+            double f = Math.Max(0, Math.Min(1, (x - 10) / (double)(Width - 20)));
+            Wheel.Val = MinVal + f * (1 - MinVal);
+            Wheel.Invalidate(); Invalidate();
+            if (Changing != null) Changing(this, EventArgs.Empty);
+        }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { dragging = true; Pick(e.X); } base.OnMouseDown(e); }
+        protected override void OnMouseMove(MouseEventArgs e) { if (dragging) Pick(e.X); base.OnMouseMove(e); }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (dragging) { dragging = false; Pick(e.X); if (Picked != null) Picked(this, EventArgs.Empty); }
+            base.OnMouseUp(e);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            if (Wheel == null) return;
+            var bar = new RectangleF(10, Height / 2f - 7, Width - 20, 14);
+            using (var path = Ui.Round(bar, 7))
+            using (var br = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(bar.X - 1, bar.Y, bar.Width + 2, bar.Height),
+                       Ui.FromHsv(Wheel.Hue, Wheel.Sat, MinVal), Ui.FromHsv(Wheel.Hue, Wheel.Sat, 1), 0f))
+            {
+                g.FillPath(br, path);
+                using (var pen = new Pen(Ui.Border)) g.DrawPath(pen, path);
+            }
+            float x = (float)(10 + (Wheel.Val - MinVal) / (1 - MinVal) * (Width - 20)), cy = Height / 2f;
+            using (var b = new SolidBrush(Wheel.Value)) g.FillEllipse(b, x - 9, cy - 9, 18, 18);
+            using (var pen = new Pen(Color.White, 3f)) g.DrawEllipse(pen, x - 9, cy - 9, 18, 18);
+            using (var pen = new Pen(Color.FromArgb(120, 0, 0, 0), 1f)) g.DrawEllipse(pen, x - 10.5f, cy - 10.5f, 21, 21);
+        }
+    }
+
+    // Sidebar item: rounded highlight when selected.
+    class NavButton : Button
+    {
+        bool hover, selected;
+        public bool Selected { get { return selected; } set { selected = value; Invalidate(); } }
+        public string Sub;
+        public NavButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            Cursor = Cursors.Hand;
+            Font = Ui.Nav;
+        }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Ui.Sidebar);
+            if (selected || hover)
+                using (var path = Ui.Round(new RectangleF(0, 0, Width - 1, Height - 1), 10))
+                using (var b = new SolidBrush(selected ? Ui.Accent : Ui.SidebarHover))
+                    g.FillPath(b, path);
+            var fore = selected ? Color.White : Ui.SidebarText;
+            if (string.IsNullOrEmpty(Sub))
+            {
+                TextRenderer.DrawText(g, Text, Font, new Rectangle(18, 0, Width - 20, Height), fore,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                return;
+            }
+            var bg = selected ? Ui.Accent : hover ? Ui.SidebarHover : Ui.Sidebar;
+            var subColor = Color.FromArgb((fore.R * 2 + bg.R) / 3, (fore.G * 2 + bg.G) / 3, (fore.B * 2 + bg.B) / 3);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(18, 0, Width - 24, Height / 2 + 2), fore,
+                TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, Sub, Ui.Small, new Rectangle(18, Height / 2 + 2, Width - 24, Height / 2 - 2), subColor,
+                TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // On/off switch that looks like the Windows 11 toggle.
+    class ToggleSwitch : CheckBox
+    {
+        public ToggleSwitch()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            AutoSize = false;
+            Cursor = Cursors.Hand;
+        }
+        protected override void OnCheckedChanged(EventArgs e) { Invalidate(); base.OnCheckedChanged(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            float h = Math.Min(Height - 4, Font.Height);
+            float w = h * 2f;
+            float y = (Height - h) / 2f;
+            var track = new RectangleF(1, y, w, h);
+            Color on = Enabled ? Ui.Accent : Ui.Mix(Ui.Accent, Ui.Page, 0.55);
+            Color off = Enabled ? Ui.ToggleOff : Ui.ToggleOffDisabled;
+            using (var p = Ui.Round(track, h / 2f))
+            using (var b = new SolidBrush(Checked ? on : off))
+                g.FillPath(b, p);
+            float k = h - 6;
+            float kx = Checked ? track.Right - k - 3 : track.X + 3;
+            g.FillEllipse(Brushes.White, kx, y + 3, k, k);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle((int)(w + 12), 0, Width - (int)w - 12, Height), Enabled ? ForeColor : Ui.Muted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // Number box with - and + buttons. Replaces NumericUpDown, which Windows always draws white.
+    class NumberBox : Panel
+    {
+        readonly TextBox box;
+        readonly RoundButton less, more;
+        decimal min, max = 100, val, step = 1;
+        public event EventHandler ValueChanged;
+
+        public NumberBox()
+        {
+            Height = 32;
+            BackColor = Ui.Input;
+            box = new TextBox { BorderStyle = BorderStyle.None, Font = Ui.Base, BackColor = Ui.Input, ForeColor = Ui.Text, TextAlign = HorizontalAlignment.Left };
+            less = new RoundButton { Text = "−", Font = Ui.Bold, BackColor = Ui.ButtonBg, ForeColor = Ui.ButtonText, TabStop = false };
+            more = new RoundButton { Text = "+", Font = Ui.Bold, BackColor = Ui.ButtonBg, ForeColor = Ui.ButtonText, TabStop = false };
+            less.FlatAppearance.BorderColor = Ui.ButtonBorder;
+            more.FlatAppearance.BorderColor = Ui.ButtonBorder;
+            Controls.AddRange(new Control[] { box, less, more });
+            less.Click += delegate { Commit(); Value = val - step; };
+            more.Click += delegate { Commit(); Value = val + step; };
+            box.Leave += delegate { Commit(); };
+            box.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) { Commit(); e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Up) { Commit(); Value = val + step; e.Handled = true; }
+                else if (e.KeyCode == Keys.Down) { Commit(); Value = val - step; e.Handled = true; }
+            };
+            box.MouseWheel += (s, e) => { Commit(); Value = val + (e.Delta > 0 ? step : -step); };
+            ShowValue();
+        }
+
+        public decimal Minimum { get { return min; } set { min = value; if (max < min) max = min; Value = val; } }
+        public decimal Maximum { get { return max; } set { max = value; if (min > max) min = max; Value = val; } }
+        public decimal Increment { get { return step; } set { step = value; } }
+        public decimal Value
+        {
+            get { return val; }
+            set
+            {
+                decimal v = Math.Max(min, Math.Min(max, value));
+                bool changed = v != val;
+                val = v;
+                ShowValue();
+                if (changed && ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        void Commit()
+        {
+            decimal v;
+            if (decimal.TryParse(box.Text.Trim(), out v)) Value = Math.Round(v);
+            else ShowValue();
+        }
+
+        void ShowValue() { if (box != null) box.Text = val.ToString("0"); }
+
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            if (box == null) return;
+            int b = Height - 6;
+            box.SetBounds(8, (Height - box.PreferredHeight) / 2, Math.Max(20, Width - 2 * b - 18), box.PreferredHeight);
+            less.SetBounds(Width - 2 * b - 6, 3, b, b);
+            more.SetBounds(Width - b - 3, 3, b, b);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (var pen = new Pen(Enabled ? Ui.Border : Ui.Gray))
+                e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        }
+
+        // Called when the light/dark colors change.
+        public void Restyle()
+        {
+            BackColor = Ui.Input;
+            box.BackColor = Ui.Input;
+            box.ForeColor = Ui.Text;
+            foreach (var btn in new[] { less, more })
+            {
+                btn.BackColor = Ui.ButtonBg; btn.ForeColor = Ui.ButtonText; btn.FlatAppearance.BorderColor = Ui.ButtonBorder;
+            }
+            Invalidate(true);
+        }
+    }
+    // Xbox-style controllers (GameSir in PC / Xbox mode) through Windows' XInput.
+    static class Pad
+    {
+        public const int Up = 0x1, Down = 0x2, Left = 0x4, Right = 0x8, Start = 0x10, Back = 0x20, LS = 0x40, RS = 0x80,
+            LB = 0x100, RB = 0x200, A = 0x1000, B = 0x2000, X = 0x4000, Y = 0x8000;
+        [StructLayout(LayoutKind.Sequential)] public struct Gamepad { public ushort Buttons; public byte LT, RT; public short LX, LY, RX, RY; }
+        [StructLayout(LayoutKind.Sequential)] public struct State { public uint Packet; public Gamepad Pad; }
+        [StructLayout(LayoutKind.Sequential)] public struct Vibration { public ushort Left, Right; }
+        [StructLayout(LayoutKind.Sequential)] public struct Battery { public byte Type, Level; }
+        [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")] public static extern int GetState(int index, out State s);
+        [DllImport("xinput1_4.dll", EntryPoint = "XInputSetState")] public static extern int SetState(int index, ref Vibration v);
+        [DllImport("xinput1_4.dll", EntryPoint = "XInputGetBatteryInformation")] public static extern int GetBattery(int index, byte devType, out Battery b);
+
+        // Reads the controller as fast as possible and counts new readings (packet numbers) per second.
+        public static double MeasureChanges(int slot, int ms, List<double> windows, out int calls)
+        {
+            calls = 0;
+            State s;
+            if (GetState(slot, out s) != 0) return -1;
+            uint last = s.Packet;
+            long total = 0, win = 0;
+            var sw = Stopwatch.StartNew();
+            long winLen = Stopwatch.Frequency / 10, winEnd = winLen;
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                if (GetState(slot, out s) != 0) return -1;
+                calls++;
+                uint d = unchecked(s.Packet - last);
+                if (d > 0 && d < 100000) { total += d; win += d; }
+                last = s.Packet;
+                long now = sw.ElapsedTicks;
+                if (now >= winEnd) { windows.Add(win * 10.0); win = 0; winEnd += winLen; }
+            }
+            return total * 1000.0 / Math.Max(1, sw.ElapsedMilliseconds);
+        }
+        // Is a GameSir controller (USB maker id 3537) plugged in?
+        public static bool GameSirPresent()
+        {
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB"))
+                    if (k != null) foreach (var n in k.GetSubKeyNames()) if (n.StartsWith("VID_3537", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            catch { }
+            return false;
+        }
+    }
+
+    // Bars for the controller polling rate test: one bar per tenth of a second, plus a line for the set rate.
+    class RateChart : Control
+    {
+        public List<double> Values;
+        public double Target;
+        public RateChart()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            var area = new Rectangle(0, 0, Width - 1, Height - 20);
+            using (var b = new SolidBrush(Ui.ButtonBg)) g.FillRectangle(b, area);
+            using (var pen = new Pen(Ui.ButtonBorder)) g.DrawRectangle(pen, area);
+            if (Values == null || Values.Count == 0)
+            {
+                TextRenderer.DrawText(g, "Results show here", Ui.Base, area, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                return;
+            }
+            double top = Math.Max(Target, Values.Max()) * 1.1;
+            if (top <= 0) top = 1;
+            float w = (area.Width - 8) / (float)Values.Count;
+            using (var b = new SolidBrush(Ui.Accent))
+                for (int i = 0; i < Values.Count; i++)
+                {
+                    float h = (float)(Values[i] / top * (area.Height - 8));
+                    g.FillRectangle(b, area.X + 4 + i * w + 1, area.Bottom - 4 - h, Math.Max(1, w - 2), h);
+                }
+            if (Target > 0)
+            {
+                float y = (float)(area.Bottom - 4 - Target / top * (area.Height - 8));
+                using (var pen = new Pen(Ui.Muted, 1.5f) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash }) g.DrawLine(pen, area.X + 2, y, area.Right - 2, y);
+                TextRenderer.DrawText(g, "Set: " + Target + " Hz", Ui.Small, new Point(area.X + 6, (int)y - 18), Ui.Muted);
+            }
+            TextRenderer.DrawText(g, "0 s", Ui.Small, new Point(0, Height - 18), Ui.Muted);
+            TextRenderer.DrawText(g, "3 s", Ui.Small, new Rectangle(0, Height - 18, Width, 18), Ui.Muted, TextFormatFlags.Right);
+        }
+    }
+
+    // Counts the input reports any HID game controller sends (PlayStation, Switch and others).
+    static class HidRate
+    {
+        public static double Measure(string path, int ms, List<double> windows)
+        {
+            Hid.HIDP_CAPS caps;
+            if (!Hid.GetCaps(path, out caps) || caps.InputReportByteLength == 0) return -1;
+            var h = Native.CreateFile(path, 0x80000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);   // read only, shared
+            if (h.IsInvalid) { h.Dispose(); return -1; }
+            try { Hid.HidD_SetNumInputBuffers(h, 512); } catch { }
+            using (var fs = new FileStream(h, FileAccess.Read, 1, true))
+            {
+                var buf = new byte[caps.InputReportByteLength];
+                var sw = Stopwatch.StartNew();
+                long winLen = Stopwatch.Frequency / 10, winEnd = winLen;
+                long first = -1, last = 0;
+                int count = 0, win = 0;
+                IAsyncResult pending = null;
+                while (sw.ElapsedMilliseconds < ms)
+                {
+                    if (pending == null) pending = fs.BeginRead(buf, 0, buf.Length, null, null);
+                    if (pending.AsyncWaitHandle.WaitOne(50))
+                    {
+                        int n;
+                        try { n = fs.EndRead(pending); } catch { return -1; }
+                        pending = null;
+                        if (n <= 0) continue;
+                        long now = sw.ElapsedTicks;
+                        if (first < 0) first = now;
+                        last = now;
+                        count++; win++;
+                    }
+                    while (sw.ElapsedTicks >= winEnd) { windows.Add(win * 10.0); win = 0; winEnd += winLen; }
+                }
+                if (count < 2) return 0;
+                return (count - 1) / ((last - first) / (double)Stopwatch.Frequency);
+            }
+        }
+    }
+
+    // Live picture of the controller: sticks, triggers and buttons light up as you use them.
+    class PadView : Control
+    {
+        public Pad.State State;
+        public bool Connected;
+        public PadView()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+        bool On(int mask) { return (State.Pad.Buttons & mask) != 0; }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            if (!Connected)
+            {
+                TextRenderer.DrawText(g, "No controller found. Plug in your GameSir or turn it on.", Ui.Base, ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                return;
+            }
+            var p = State.Pad;
+            Trigger(g, "LT", p.LT, new Rectangle(40, 4, 140, 22));
+            Trigger(g, "RT", p.RT, new Rectangle(462, 4, 140, 22));
+            Pill(g, "LB", On(Pad.LB), new Rectangle(40, 34, 140, 26), Ui.Accent);
+            Pill(g, "RB", On(Pad.RB), new Rectangle(462, 34, 140, 26), Ui.Accent);
+            Stick(g, 110, 160, p.LX, p.LY, On(Pad.LS), "Left stick");
+            Stick(g, 532, 160, p.RX, p.RY, On(Pad.RS), "Right stick");
+            Pill(g, "View", On(Pad.Back), new Rectangle(258, 74, 56, 24), Ui.Accent);
+            Pill(g, "Menu", On(Pad.Start), new Rectangle(328, 74, 56, 24), Ui.Accent);
+            // D-pad
+            Pill(g, "▲", On(Pad.Up), new Rectangle(250, 132, 26, 26), Ui.Accent);
+            Pill(g, "▼", On(Pad.Down), new Rectangle(250, 184, 26, 26), Ui.Accent);
+            Pill(g, "◀", On(Pad.Left), new Rectangle(224, 158, 26, 26), Ui.Accent);
+            Pill(g, "▶", On(Pad.Right), new Rectangle(276, 158, 26, 26), Ui.Accent);
+            // Face buttons
+            Face(g, "Y", On(Pad.Y), 380, 136, Color.FromArgb(230, 180, 20));
+            Face(g, "A", On(Pad.A), 380, 196, Color.FromArgb(60, 170, 70));
+            Face(g, "X", On(Pad.X), 350, 166, Color.FromArgb(40, 110, 230));
+            Face(g, "B", On(Pad.B), 410, 166, Color.FromArgb(220, 60, 60));
+        }
+
+        void Trigger(Graphics g, string name, byte v, Rectangle r)
+        {
+            using (var path = Ui.Round(r, 8))
+            {
+                using (var b = new SolidBrush(Ui.ButtonBg)) g.FillPath(b, path);
+                if (v > 0)
+                {
+                    var old = g.Clip; g.SetClip(path);
+                    using (var b = new SolidBrush(Ui.Accent)) g.FillRectangle(b, r.X, r.Y, r.Width * v / 255f, r.Height);
+                    g.Clip = old;
+                }
+                using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, path);
+            }
+            TextRenderer.DrawText(g, name + "  " + (v * 100 / 255) + "%", Ui.Small, r, v > 127 ? Color.White : Ui.ButtonText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+
+        void Pill(Graphics g, string text, bool on, Rectangle r, Color lit)
+        {
+            using (var path = Ui.Round(r, 6))
+            {
+                using (var b = new SolidBrush(on ? lit : Ui.ButtonBg)) g.FillPath(b, path);
+                using (var pen = new Pen(on ? lit : Ui.ButtonBorder)) g.DrawPath(pen, path);
+            }
+            TextRenderer.DrawText(g, text, Ui.Small, r, on ? Color.White : Ui.ButtonText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        void Face(Graphics g, string text, bool on, int cx, int cy, Color c)
+        {
+            var r = new Rectangle(cx - 14, cy - 14, 28, 28);
+            using (var b = new SolidBrush(on ? c : Ui.ButtonBg)) g.FillEllipse(b, r);
+            using (var pen = new Pen(c, 2f)) g.DrawEllipse(pen, r);
+            TextRenderer.DrawText(g, text, Ui.Bold, r, on ? Color.White : c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+
+        void Stick(Graphics g, int cx, int cy, short x, short y, bool pressed, string label)
+        {
+            const int R = 70;
+            var outer = new Rectangle(cx - R, cy - R, R * 2, R * 2);
+            using (var b = new SolidBrush(Ui.ButtonBg)) g.FillEllipse(b, outer);
+            using (var pen = new Pen(Ui.Border)) { g.DrawLine(pen, cx - R, cy, cx + R, cy); g.DrawLine(pen, cx, cy - R, cx, cy + R); }
+            int dz = (int)(R * 0.24);
+            using (var pen = new Pen(Ui.Muted) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash }) g.DrawEllipse(pen, cx - dz, cy - dz, dz * 2, dz * 2);
+            using (var pen = new Pen(pressed ? Ui.Accent : Ui.ButtonBorder, pressed ? 4f : 1f)) g.DrawEllipse(pen, outer);
+            float dx = cx + x / 32767f * R, dy = cy - y / 32767f * R;
+            using (var b = new SolidBrush(Ui.Accent)) g.FillEllipse(b, dx - 9, dy - 9, 18, 18);
+            TextRenderer.DrawText(g, label + (pressed ? " (pressed)" : ""), Ui.Small, new Rectangle(cx - 90, cy + R + 6, 180, 22), Ui.Muted, TextFormatFlags.HorizontalCenter);
+        }
+    }
+
+    // Keyboard picture for the travel test: each key fills up as it is pressed deeper.
+    class TravelGrid : Control
+    {
+        public int[,] Keys, Depth;
+        public int MaxUm = 3500;
+        public static Func<int, string> NameOf;
+        public TravelGrid()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            if (Keys == null)
+            {
+                TextRenderer.DrawText(g, "Waiting for the keyboard...", Ui.Base, ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                return;
+            }
+            int cols = 0;
+            for (int r = 0; r < 6; r++) for (int c = 0; c < 21; c++) if (Keys[r, c] != 0) cols = Math.Max(cols, c + 1);
+            if (cols == 0) return;
+            float w = (Width - 2) / (float)cols, h = (Height - 2) / 6f;
+            for (int r = 0; r < 6; r++)
+                for (int c = 0; c < cols; c++)
+                {
+                    int code = Keys[r, c];
+                    if (code == 0) continue;
+                    var box = new RectangleF(1 + c * w + 2, 1 + r * h + 2, w - 4, h - 4);
+                    using (var path = Ui.Round(box, 6))
+                    {
+                        using (var b = new SolidBrush(Ui.ButtonBg)) g.FillPath(b, path);
+                        int d = Depth == null ? 0 : Depth[r, c];
+                        if (d > 20)
+                        {
+                            float frac = Math.Min(1f, d / (float)MaxUm);
+                            var old = g.Clip;
+                            g.SetClip(path);
+                            using (var b = new SolidBrush(Ui.Accent)) g.FillRectangle(b, box.X, box.Bottom - box.Height * frac, box.Width, box.Height * frac);
+                            g.Clip = old;
+                        }
+                        using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, path);
+                        bool deep = d > MaxUm / 2;
+                        string name = NameOf != null ? NameOf(code) : code.ToString();
+                        TextRenderer.DrawText(g, name, Ui.Small, Rectangle.Round(box), deep ? Color.White : Ui.ButtonText,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                    }
+                }
+        }
+    }
+
+    // A round color sample that can be selected.
+    class ColorDot : Control
+    {
+        public Color Dot = Color.White;
+        public bool Selected;
+        public ColorDot()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+        }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            if (Selected) using (var pen = new Pen(Ui.Accent, 3f)) g.DrawEllipse(pen, 2, 2, Width - 5, Height - 5);
+            using (var b = new SolidBrush(Enabled ? Dot : Ui.Gray)) g.FillEllipse(b, 7, 7, Width - 15, Height - 15);
+            using (var pen = new Pen(Ui.Border)) g.DrawEllipse(pen, 7, 7, Width - 15, Height - 15);
+        }
+    }
+
+    // A titled slider with a value on the right and "slower / faster" hints under it.
+    class SliderRow : Panel
+    {
+        public readonly TrackBar Bar;
+        readonly Label valueLabel;
+        readonly Func<int, string> format;
+        public event EventHandler Changed;
+
+        public SliderRow(string title, string left, string right, int min, int max, Func<int, string> fmt)
+        {
+            format = fmt;
+            Size = new Size(640, 96);
+            var t = new Label { Text = title, Font = Ui.Bold, Location = new Point(0, 0), Size = new Size(460, 28) };
+            valueLabel = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(460, 0), Size = new Size(180, 28), TextAlign = ContentAlignment.TopRight };
+            Bar = new TrackBar
+            {
+                Minimum = min, Maximum = max, TickFrequency = 1, SmallChange = 1, LargeChange = 1,
+                AutoSize = false, Location = new Point(0, 28), Size = new Size(640, 42), Cursor = Cursors.Hand
+            };
+            var l = new Label { Text = left, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(6, 70), Size = new Size(200, 22) };
+            var r = new Label { Text = right, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(434, 70), Size = new Size(200, 22), TextAlign = ContentAlignment.TopRight };
+            Controls.AddRange(new Control[] { t, valueLabel, Bar, l, r });
+            Bar.ValueChanged += delegate
+            {
+                valueLabel.Text = format(Bar.Value);
+                if (Changed != null) Changed(this, EventArgs.Empty);
+            };
+            valueLabel.Text = format(Bar.Value);
+        }
+
+        public int Value
+        {
+            get { return Bar.Value; }
+            set { Bar.Value = Math.Max(Bar.Minimum, Math.Min(Bar.Maximum, value)); valueLabel.Text = format(Bar.Value); }
+        }
+    }
+
+    // ------------------------------------------------------------------ Main window
+    class MainForm : Form
+    {
+        MouseState baseline;          // what Windows has saved right now
+        List<Profile> profiles;
+        bool startHidden, loading, exiting, testOn, trayHintShown;
+        public bool LaunchInstalledAfterExit, DeleteInstallAfterExit;
+
+        NotifyIcon tray;
+        Panel[] pages;
+        NavButton[] navButtons;
+        SliderRow speed, dbl, wheel, hwheel, hover, dblArea, drag;
+        CheckBox chkPrecision, chkTrails, chkVanish, chkSonar, chkSnap, chkSwap, chkClickLock, chkStartup, chkTray;
+        CheckBox chkFocus, chkShadow, chkScrollInactive;
+
+        // DPI & polling page
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageAuto = 12, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20;
+
+        // Polling rate + DPI control (Logitech mice)
+        Label rateLabel, rateNow, dpiNow, kbLabel;
+        Button[] dpiBtns;
+        NumberBox dpiBox;
+        Button dpiSetBtn, kbSoftwareBtn;
+        string kbName;
+        SliderRow keyDelay, keyRate;
+        CheckBox chkSticky, chkFilter, chkToggleKeys;
+        Button[] rateBtns;
+        LogiMouse logi;
+        List<HidppPort> logiPorts;
+        bool logiSearching, rateBusy;
+        readonly object logiLock = new object();
+        readonly List<int> dpiTries = new List<int>();
+
+        // Test buttons page
+        ButtonTester tester;
+        Label testerInfo;
+
+        // Auto switch page
+        static readonly string[] PresetNames = { "Windows default", "Gaming", "Slow & steady", "Fast", "Left-handed" };
+        List<AutoRule> rules;
+        AutoRule activeRule;
+        CheckBox chkAuto;
+        ListBox rulesList;
+        ComboBox programBox, ruleProfileBox;
+        Label autoStatus;
+        System.Windows.Forms.Timer autoTimer;
+        readonly int ownPid = Process.GetCurrentProcess().Id;
+        Label mouseLabel, pollValue, dpiValue, effectiveLabel, calcResult;
+        Button softwareBtn, useSpeedBtn;
+        Panel testPad;
+        NumberBox newDpiBox;
+        Button[] distanceBtns;
+        double distanceInches = 10 / 2.54;
+        string softwareName;
+        int measuredDpi, suggestedSpeed;
+        bool measuring;
+        long sumX, sumY;
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        double lastEventMs = -1;
+        readonly List<double> intervals = new List<double>();
+        double lastMoveMs = -1e9;
+        System.Windows.Forms.Timer pollTimer;
+        IntPtr rawBuffer = Marshal.AllocHGlobal(256);
+        Label testBox, status, installInfo;
+        Button keepBtn, undoBtn, defaultsBtn, installBtn, uninstallBtn;
+        Button useBtn, saveNewBtn, updateBtn, renameBtn, deleteBtn;
+        ListBox profileList;
+
+        public MainForm(bool hidden)
+        {
+            startHidden = hidden;
+            SuspendLayout();
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Text = "GearDeck";
+            Font = Ui.Base;
+            BackColor = Ui.Page;
+            ForeColor = Ui.Text;
+            ClientSize = new Size(920, 700);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            try { Icon = new Icon(Path.Combine(Store.AppDir, "app.ico")); } catch { }
+
+            BuildHeader();
+            BuildNav();
+            BuildPages();
+            BuildBottomBar();
+            BuildTray();
+            ResumeLayout(false);
+
+            profiles = Store.LoadProfiles();
+            baseline = MouseState.ReadFromWindows().Normalized();
+            ShowState(baseline);
+            RefreshProfiles();
+            RefreshAppPage();
+            ApplyDevices(Devices.Detect(), false);
+            StartUpdateTimer();
+            int lastPage = Store.LastPage - 1;
+            SelectPage(lastPage >= 0 && lastPage < pages.Length && PageAvailable(lastPage) ? lastPage : 0);
+            CheckDevicesSoon();
+            StartLogiSearch();
+            SetStatus(Store.IsRunningInstalled || Installer.IsInstalled
+                ? "Move a slider or tick a box. It changes right away and is saved for next time."
+                : "Tip: open the \"App\" page and click \"Install on this PC\" to add it to your Start menu.");
+
+            try { if (File.Exists(Path.Combine(Store.AppDir, "Publish-GearDeck.ps1"))) Store.PublishDir = Store.AppDir; } catch { }
+            CheckWhatsNew();
+            batteryTimer = new System.Windows.Forms.Timer { Interval = 60000 };
+            batteryTimer.Tick += delegate { CheckLowBattery(); };
+            batteryTimer.Start();
+
+            rules = Store.LoadRules();
+            foreach (var r in rules) rulesList.Items.Add(r);
+            loading = true;
+            chkAuto.Checked = Store.AutoSwitch;
+            loading = false;
+            FillPrograms();
+            UpdateAutoStatus();
+            autoTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            autoTimer.Tick += delegate { CheckAutoSwitch(); };
+            autoTimer.Start();
+            FixInputs(this);
+            UpdateModeButtons();
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnWindowsThemeChanged;
+
+            var rateTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+            rateTimer.Tick += delegate { rateTimer.Interval = 30000; CheckSavedPollRate(); };
+            rateTimer.Start();
+
+            FormClosing += OnFormClosing;
+            FormClosed += delegate
+            {
+                autoTimer.Stop();
+                StopPad();
+                CancelCalibration(false);
+                PsDisconnect();
+                Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnWindowsThemeChanged;
+                EndAutoSwitch();
+                if (logiPorts != null) foreach (var port in logiPorts) port.Dispose();
+                tray.Visible = false;
+                tray.Dispose();
+            };
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (startHidden)
+            {
+                startHidden = false;
+                if (!IsHandleCreated) CreateHandle();
+                value = false;
+            }
+            base.SetVisibleCore(value);
+        }
+
+        // ---------------- building the window
+
+        void BuildHeader()
+        {
+            // The app name sits at the top of the dark sidebar (built in BuildNav).
+        }
+
+        static Bitmap DrawLogo(int s) { return Logo.Draw(s); }
+        void BuildNav()
+        {
+            var nav = new Panel { Bounds = new Rectangle(0, 0, 210, 700), BackColor = Ui.Sidebar };
+            navPanel = nav;
+            logo = new PictureBox { Bounds = new Rectangle(20, 22, 28, 28), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Ui.Sidebar };
+            logo.Image = DrawLogo(56);
+            nav.Controls.Add(logo);
+            navTitle = new Label { Text = "GearDeck", Font = new Font("Segoe UI", 13F, FontStyle.Bold), ForeColor = Ui.SidebarTitle, Location = new Point(54, 22), Size = new Size(150, 30), BackColor = Ui.Sidebar };
+            nav.Controls.Add(navTitle);
+            string[] names = { "Mouse", "Keyboard", "Controller", "Profiles", "Auto switch", "App" };
+            navButtons = new NavButton[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                int idx = i;
+                var b = new NavButton { Text = names[i], Bounds = new Rectangle(12, 70 + i * 58, 186, 54) };
+                b.Click += delegate { SelectPage(PageForGroup(idx)); };
+                navButtons[i] = b;
+                nav.Controls.Add(b);
+            }
+            Controls.Add(nav);
+        }
+
+        // Sidebar groups: pages in each group are reached with the tabs along the top.
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 19, 14, 17, 18, 15 }, new[] { 11 }, new[] { 12 }, new[] { 13 } };
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, null, "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test" };
+        readonly int[] groupLast = { 0, 6, 16, 11, 12, 13 };
+        Panel tabBar;
+        int curPage = -1;
+        Devices devs;
+        System.Windows.Forms.Timer devTimer;
+        bool devChecking;
+
+        // Tabs that only make sense for some devices.
+        bool PageAvailable(int page)
+        {
+            if (devs == null) return true;
+            if (page == PageKr || page == PageKt || page == PageKl) return devs.KeyboardGrava;
+            if (page == PageCs) return devs.PadTarantula && !devs.PadSony;
+            if (page == PagePs) return devs.PadSony;
+            if (page == PageCal) return devs.PadTarantula || devs.PadSony;
+            if (page == PageVib) return devs.PadXInput || devs.PadSony;
+            if (page == PagePt) return devs.PadXInput || devs.PadOther;
+            return true;
+        }
+
+        int PageForGroup(int g)
+        {
+            if (PageAvailable(groupLast[g])) return groupLast[g];
+            foreach (int pg in Groups[g]) if (PageAvailable(pg)) return pg;
+            return Groups[g][0];
+        }
+
+        void ApplyDevices(Devices d, bool announce)
+        {
+            var old = devs;
+            devs = d;
+            navButtons[0].Sub = logi != null ? logi.ToString() : d.Mouse ?? "No mouse found";
+            navButtons[1].Sub = d.Keyboard ?? "No keyboard found";
+            navButtons[2].Sub = d.Controller ?? "Not connected";
+            for (int i = 0; i < 3; i++) navButtons[i].Invalidate();
+            PsConnect();
+            if (announce && old != null)
+            {
+                if (d.Controller != old.Controller) SetStatus(d.Controller != null ? "Controller connected: " + d.Controller : "Controller disconnected.");
+                else if (d.Keyboard != old.Keyboard) SetStatus(d.Keyboard != null ? "Keyboard found: " + d.Keyboard : "Keyboard disconnected.");
+                else if (d.Mouse != old.Mouse) SetStatus(d.Mouse != null ? "Mouse found: " + d.Mouse : "Mouse disconnected.");
+            }
+            if (curPage < 0) return;
+            if (curPage == PageCal) UpdateCalChips();
+            if (!PageAvailable(curPage)) SelectPage(PageForGroup(GroupOf(curPage)));
+            else UpdateTabBar(curPage);
+        }
+
+        void CheckDevicesSoon()
+        {
+            if (devTimer == null)
+            {
+                devTimer = new System.Windows.Forms.Timer { Interval = 1200 };
+                devTimer.Tick += delegate { devTimer.Interval = 5000; CheckDevices(); };
+            }
+            devTimer.Stop();
+            devTimer.Interval = 1200;
+            devTimer.Start();
+        }
+
+        void CheckDevices()
+        {
+            if (devChecking) return;
+            devChecking = true;
+            Devices d = null;
+            RunInBackground(() => { d = Devices.Detect(); }, () =>
+            {
+                devChecking = false;
+                if (d != null && !d.SameAs(devs)) ApplyDevices(d, true);
+            });
+        }
+        Button[] tabBtns;
+
+        static int GroupOf(int page)
+        {
+            for (int g = 0; g < Groups.Length; g++) if (Array.IndexOf(Groups[g], page) >= 0) return g;
+            return 0;
+        }
+
+        void BuildTabBar()
+        {
+            tabBar = new Panel { Bounds = new Rectangle(238, 14, 662, 42), BackColor = Ui.Page, Visible = false };
+            tabBtns = new Button[TabNames.Length];
+            for (int i = 0; i < TabNames.Length; i++)
+            {
+                int idx = i;
+                if (TabNames[i] == null) continue;
+                var b = Ui.MakeButton(TabNames[i], new Rectangle(0, 4, TextRenderer.MeasureText(TabNames[i], Ui.Small).Width + 24, 34), false);
+                b.Font = Ui.Small;
+                b.Click += delegate { SelectPage(idx); };
+                tabBtns[i] = b;
+                tabBar.Controls.Add(b);
+            }
+            Controls.Add(tabBar);
+        }
+
+        void UpdateTabBar(int index)
+        {
+            var grp = Groups[GroupOf(index)];
+            tabBar.Visible = grp.Count(pg => PageAvailable(pg)) > 1;
+            int x = 0;
+            for (int i = 0; i < tabBtns.Length; i++)
+            {
+                var b = tabBtns[i];
+                if (b == null) continue;
+                bool show = Array.IndexOf(grp, i) >= 0 && PageAvailable(i);
+                b.Visible = show;
+                if (!show) continue;
+            }
+            foreach (int pg in grp)
+            {
+                if (pg >= tabBtns.Length || tabBtns[pg] == null || !PageAvailable(pg)) continue;
+                var b = tabBtns[pg];
+                b.Left = x; x += b.Width + 6;
+                bool on = pg == index;
+                b.BackColor = on ? Ui.Accent : Ui.ButtonBg;
+                b.ForeColor = on ? Color.White : Ui.ButtonText;
+                b.FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+            }
+            tabBar.BringToFront();
+        }
+
+        void BuildPages()
+        {
+            BuildTabBar();
+            pages = new Panel[21];
+            for (int i = 0; i < pages.Length; i++)
+            {
+                pages[i] = new Panel { Bounds = new Rectangle(238, 22, 662, 582), Visible = false, BackColor = Ui.Page };
+                Controls.Add(pages[i]);
+            }
+            BuildPointerPage(pages[0]);
+            BuildClickingPage(pages[1]);
+            BuildScrollingPage(pages[2]);
+            BuildHardwarePage(pages[PageHw]);
+            BuildDpiPage(pages[PageDpi]);
+            BuildTestPage(pages[PageTest]);
+            BuildKeyboardPage(pages[PageKb]);
+            BuildKeyResponsePage(pages[PageKr]);
+            BuildTravelPage(pages[PageKt]);
+            BuildLightsPage(pages[PageKl]);
+            BuildControllerPage(pages[PageCt]);
+            BuildVibrationPage(pages[PageVib]);
+            BuildPadSettingsPage(pages[PageCs]);
+            BuildPollTestPage(pages[PagePt]);
+            BuildCalibratePage(pages[PageCal]);
+            BuildPsSettingsPage(pages[PagePs]);
+            BuildKeyTestPage(pages[PageKeys]);
+            BuildMorePage(pages[10]);
+            BuildProfilesPage(pages[11]);
+            TravelGrid.NameOf = KeyName;
+            BuildAutoPage(pages[PageAuto]);
+            BuildAppPage(pages[PageApp]);
+        }
+
+        // ---------------- Mouse hardware page (polling rate + DPI stored in the mouse)
+
+        void BuildHardwarePage(Panel p)
+        {
+            AddTitle(p, "Mouse DPI & polling rate");
+            p.Controls.Add(new Label
+            {
+                Text = "These are stored inside your mouse. This works with Logitech mice; for other brands, use the maker's app.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
+            });
+
+            mouseLabel = new Label { Font = Ui.Bold, Location = new Point(0, 92), Size = new Size(410, 28), AutoEllipsis = true };
+            softwareBtn = Ui.MakeButton("Get the mouse app", new Rectangle(420, 84, 222, 40), false);
+            softwareBtn.Font = Ui.Small;
+            softwareBtn.Click += delegate
+            {
+                if (logi != null && logi.HasOnboardMemory) { RestoreOnboard(); return; }
+                OpenUri("https://www.bing.com/search?q=" + Uri.EscapeDataString((softwareName ?? "gaming mouse software") + " download"));
+            };
+            p.Controls.Add(mouseLabel);
+            // (no link to other makers' apps)
+
+            rateLabel = new Label { Text = "Polling rate", Font = Ui.Bold, Location = new Point(0, 146), Size = new Size(300, 28) };
+            rateNow = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(342, 146), Size = new Size(300, 28), TextAlign = ContentAlignment.TopRight };
+            p.Controls.Add(rateLabel);
+            p.Controls.Add(rateNow);
+            int[] choices = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+            rateBtns = new Button[choices.Length];
+            for (int i = 0; i < choices.Length; i++)
+            {
+                int hz = choices[i];
+                var b = Ui.MakeButton(hz.ToString(), new Rectangle(i * 93, 178, 86, 42), false);
+                b.Tag = hz;
+                b.Enabled = false;
+                b.Click += delegate { SetPollRate(hz); };
+                rateBtns[i] = b;
+                p.Controls.Add(b);
+            }
+
+            p.Controls.Add(new Label { Text = "DPI", Font = Ui.Bold, Location = new Point(0, 250), Size = new Size(300, 28) });
+            dpiNow = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(342, 250), Size = new Size(300, 28), TextAlign = ContentAlignment.TopRight };
+            p.Controls.Add(dpiNow);
+            int[] dpis = { 400, 800, 1200, 1600, 2400, 3200, 6400 };
+            dpiBtns = new Button[dpis.Length];
+            for (int i = 0; i < dpis.Length; i++)
+            {
+                int d = dpis[i];
+                var b = Ui.MakeButton(d.ToString(), new Rectangle(i * 93, 282, 86, 42), false);
+                b.Tag = d;
+                b.Enabled = false;
+                b.Click += delegate { SetMouseDpi(d); };
+                dpiBtns[i] = b;
+                p.Controls.Add(b);
+            }
+            p.Controls.Add(new Label { Text = "Exact DPI:", Location = new Point(0, 348), Size = new Size(100, 28) });
+            dpiBox = new NumberBox { Minimum = 100, Maximum = 44000, Increment = 50, Value = 800, Location = new Point(104, 342), Width = 150, Enabled = false };
+            dpiSetBtn = Ui.MakeButton("Set DPI", new Rectangle(268, 337, 140, 42), true);
+            dpiSetBtn.Enabled = false;
+            dpiSetBtn.Click += delegate { SetMouseDpi((int)dpiBox.Value); };
+            p.Controls.Add(dpiBox);
+            p.Controls.Add(dpiSetBtn);
+
+            p.Controls.Add(new Label
+            {
+                Text = "Changing these switches your mouse from its onboard memory to software mode, which keeps working without Logitech G HUB. " +
+                       "GearDeck puts your choices back if the mouse resets. \"Back to onboard memory\" (top right) undoes everything.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 404), Size = new Size(650, 64)
+            });
+        }
+
+        // ---------------- Keyboard page
+
+        void BuildKeyboardPage(Panel p)
+        {
+            AddTitle(p, "Keyboard");
+            kbLabel = new Label { Font = Ui.Bold, Location = new Point(0, 50), Size = new Size(410, 28), AutoEllipsis = true };
+            kbSoftwareBtn = Ui.MakeButton("Get the keyboard app", new Rectangle(420, 42, 222, 40), false);
+            kbSoftwareBtn.Font = Ui.Small;
+            kbSoftwareBtn.Click += delegate
+            {
+                OpenUri("https://www.bing.com/search?q=" + Uri.EscapeDataString((kbName ?? "keyboard") + " software download"));
+            };
+            p.Controls.Add(kbLabel);
+            p.Controls.Add(new Label { Text = "Polling rate:", Font = Ui.Bold, Location = new Point(0, 92), Size = new Size(200, 26) });
+            kbRateNow = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(400, 92), Size = new Size(242, 26), TextAlign = ContentAlignment.TopRight };
+            p.Controls.Add(kbRateNow);
+            int[] kbChoices = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+            kbRateBtns = new Button[kbChoices.Length];
+            for (int i = 0; i < kbChoices.Length; i++)
+            {
+                int hz = kbChoices[i];
+                var b = Ui.MakeButton(hz >= 1000 ? (hz / 1000) + "K" : hz.ToString(), new Rectangle(i * 93, 120, 86, 40), false);
+                b.Font = Ui.Small;
+                b.Tag = hz;
+                b.Enabled = false;
+                b.Click += delegate { SetKeyboardRate(hz); };
+                kbRateBtns[i] = b;
+                p.Controls.Add(b);
+            }
+
+            string[] delays = { "250 ms", "500 ms", "750 ms", "1 second" };
+            keyDelay = new SliderRow("Repeat delay (how long before a held key repeats)", "Longer", "Shorter", 0, 3, v => delays[3 - v]) { Location = new Point(0, 172) };
+            keyRate = new SliderRow("Repeat speed (how fast a held key repeats)", "Slower", "Faster", 0, 31,
+                v => "about " + Math.Round(2.5 + v * 27.5 / 31) + " per second") { Location = new Point(0, 264) };
+            p.Controls.Add(keyDelay);
+            p.Controls.Add(keyRate);
+
+            var test = new TextBox { Location = new Point(0, 362), Width = 642, Text = "", Font = Ui.Base };
+            var hint = new Label { Text = "Try it: click here and hold down a key.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(4, 392), Size = new Size(640, 22) };
+            p.Controls.Add(test);
+            p.Controls.Add(hint);
+
+            chkSticky = MakeToggle(p, "Sticky Keys shortcut (press Shift 5 times)", "Turn off to stop the Sticky Keys pop-up appearing in games.", 418);
+            chkFilter = MakeToggle(p, "Filter Keys shortcut (hold right Shift for 8 seconds)", "Turn off so holding Shift never turns on Filter Keys by accident.", 468);
+            chkToggleKeys = MakeToggle(p, "Toggle Keys shortcut (hold Num Lock for 5 seconds)", "Turn off to stop the Toggle Keys pop-up.", 518);
+        }
+
+        Label kbRateNow;
+        Button[] kbRateBtns;
+        bool kbBusy, kbHasRate;
+
+        void UpdateKeyboardRateButtons(int current)
+        {
+            foreach (var b in kbRateBtns)
+            {
+                int hz = (int)b.Tag;
+                bool ok = kbHasRate && !kbBusy;
+                bool on = hz == current;
+                b.Enabled = ok;
+                b.BackColor = on ? Ui.Accent : (ok ? Ui.ButtonBg : Ui.Gray);
+                b.ForeColor = on ? Color.White : Ui.ButtonText;
+                b.FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+                b.Font = on ? new Font("Segoe UI", 9.5F, FontStyle.Bold) : Ui.Small;
+            }
+            if (current > 0) kbRateNow.Text = "Now: " + (current >= 1000 ? (current / 1000) + "000" : current.ToString()) + " Hz";
+        }
+
+        // Reads the keyboard's polling rate (GravaStar keyboards). Tries a few times while it restarts.
+        void RefreshKeyboardRate(int tries = 1, Action<int> done = null)
+        {
+            if (kbBusy && done == null) return;
+            kbRateNow.Text = "Checking...";
+            int rate = 0;
+            bool found = false;
+            RunInBackground(() =>
+            {
+                for (int i = 0; i < tries && rate == 0; i++)
+                {
+                    if (i > 0) Thread.Sleep(1000);
+                    try
+                    {
+                        using (var k = GravaKeyboard.Open())
+                        {
+                            if (k == null) continue;
+                            found = true;
+                            rate = k.GetRate();
+                        }
+                    }
+                    catch { }
+                }
+            }, () =>
+            {
+                kbHasRate = found && rate > 0;
+                if (!kbHasRate) kbRateNow.Text = found ? "No answer" : "GravaStar keyboards only";
+                UpdateKeyboardRateButtons(rate);
+                if (done != null) done(rate);
+            });
+        }
+
+        void SetKeyboardRate(int hz)
+        {
+            if (kbBusy || !kbHasRate) return;
+            var answer = MessageBox.Show(this,
+                "Change your keyboard's polling rate to " + hz + " Hz?\n\nThe keyboard restarts itself for a couple of seconds, so don't type until it's back.",
+                "Keyboard polling rate", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes) return;
+            kbBusy = true;
+            UpdateKeyboardRateButtons(0);
+            kbRateNow.Text = "Changing...";
+            SetStatus("Setting your keyboard to " + hz + " Hz. It will restart for a moment...");
+            string error = null;
+            RunInBackground(() =>
+            {
+                try
+                {
+                    using (var k = GravaKeyboard.Open())
+                    {
+                        if (k == null) error = "The keyboard's settings channel wasn't found.";
+                        else k.SetRate(hz);
+                    }
+                }
+                catch (Exception ex) { error = ex.Message; }
+                Thread.Sleep(2500);
+            }, () =>
+            {
+                if (error != null)
+                {
+                    kbBusy = false;
+                    UpdateKeyboardRateButtons(0);
+                    SetStatus("Could not change the keyboard polling rate: " + error);
+                    return;
+                }
+                RefreshKeyboardRate(8, now =>
+                {
+                    kbBusy = false;
+                    UpdateKeyboardRateButtons(now);
+                    SetStatus(now == hz
+                        ? "Your keyboard polling rate is now " + hz + " Hz. It's saved inside the keyboard."
+                        : "The keyboard is at " + (now > 0 ? now + " Hz" : "an unknown rate") + ". Try again in a moment.");
+                });
+            });
+        }
+
+        void RefreshKeyboardInfo()
+        {
+            var kbs = MouseDevice.Find(1)
+                .Where(k => k.Product == null || (k.Product.IndexOf("Receiver", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                                  k.Product.IndexOf("Controller", StringComparison.OrdinalIgnoreCase) < 0))
+                .ToList();
+            var named = kbs.FirstOrDefault(k => !string.IsNullOrEmpty(k.Product));
+            if (named == null && kbs.Count == 0)
+            {
+                kbLabel.Text = "Your keyboard: not found";
+                kbName = null;
+                return;
+            }
+            var best = named ?? kbs[0];
+            kbName = best.Product ?? best.Brand;
+            kbLabel.Text = "Your keyboard: " + (best.Product ?? best.Brand);
+            kbSoftwareBtn.Text = "Get " + Trim(kbName, 22).TrimEnd() + " app";
+        }
+
+        // ---------------- Controller polling rate test
+
+        RateChart rateChart;
+        Label rateResult, rateDetail;
+        Button rateStartBtn;
+        bool rateRunning;
+
+        void BuildPollTestPage(Panel p)
+        {
+            AddTitle(p, "Polling rate test");
+            p.Controls.Add(new Label
+            {
+                Text = "Click Start, then spin both sticks in fast circles until it finishes. It counts how many new readings your PC gets each second, the same way games read the controller.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
+            });
+            rateStartBtn = Ui.MakeButton("Start test (3 seconds)", new Rectangle(0, 86, 240, 44), true);
+            rateStartBtn.Click += delegate { RunRateTest(); };
+            p.Controls.Add(rateStartBtn);
+            rateResult = new Label { Font = Ui.Title, ForeColor = Ui.Accent, Location = new Point(0, 144), Size = new Size(650, 44), UseMnemonic = false, Text = "— Hz" };
+            p.Controls.Add(rateResult);
+            rateDetail = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 190), Size = new Size(650, 44), UseMnemonic = false };
+            p.Controls.Add(rateDetail);
+            rateChart = new RateChart { Bounds = new Rectangle(0, 236, 642, 150) };
+            p.Controls.Add(rateChart);
+            p.Controls.Add(new Label
+            {
+                Text = "Each bar is a tenth of a second. The line is the rate that's set. Moving slowly gives lower numbers, because some controllers only send readings when something changes.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 390), Size = new Size(650, 40)
+            });
+
+            ocTitle = new Label { Text = "Polling rate", Font = Ui.Bold, Location = new Point(0, 436), Size = new Size(300, 26) };
+            ocNow = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(342, 436), Size = new Size(300, 26), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
+            p.Controls.Add(ocTitle); p.Controls.Add(ocNow);
+            ocBtns = new Button[PsOverclock.Rates.Length];
+            for (int i = 0; i < ocBtns.Length; i++)
+            {
+                int hz = PsOverclock.Rates[i];
+                var b = Ui.MakeButton(hz == 1000 ? "1K Hz (Sony)" : (hz / 1000) + "K Hz", new Rectangle(i * 162, 466, 154, 42), false);
+                b.Click += delegate { SetOverclock(hz); };
+                ocBtns[i] = b;
+                p.Controls.Add(b);
+            }
+            ocInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 514), Size = new Size(650, 62), UseMnemonic = false };
+            p.Controls.Add(ocInfo);
+        }
+
+        // ---------------- PlayStation polling rate (through the hidusbf overclock driver)
+        Label ocTitle, ocNow, ocInfo;
+        Button[] ocBtns;
+        bool ocBusy;
+        int ocSetHz;
+
+        void RefreshOverclock()
+        {
+            bool ps = devs != null && devs.PadSony;
+            ocTitle.Visible = ocNow.Visible = ocInfo.Visible = ps;
+            foreach (var b in ocBtns) b.Visible = ps;
+            if (!ps) { ocSetHz = 0; return; }
+            var r = PsOverclock.Read();
+            ocSetHz = r.SetHz;
+            bool ready = r.DriverInstalled && r.FilterOn && r.InstanceId != null;
+            for (int i = 0; i < ocBtns.Length; i++)
+            {
+                bool on = ready && PsOverclock.Rates[i] == (r.SetHz > 0 ? r.SetHz : 1000);
+                ocBtns[i].Enabled = ready && !ocBusy;
+                ocBtns[i].BackColor = on ? Ui.Accent : Ui.ButtonBg;
+                ocBtns[i].ForeColor = on ? Color.White : Ui.ButtonText;
+                ocBtns[i].FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+            }
+            ocNow.Text = ready ? "Set: " + (r.SetHz > 0 ? r.SetHz : 1000) + " Hz" : "";
+            if (!r.DriverInstalled)
+                ocInfo.Text = "Higher rates need the hidusbf overclock driver (signed by Battle Beaver). Install it with its own Setup.exe, then pick a rate here.";
+            else if (r.InstanceId == null)
+                ocInfo.Text = "Plug in your DualSense with the USB cable to change its rate.";
+            else if (!r.FilterOn)
+                ocInfo.Text = "The overclock driver is installed but not set on this controller. In its Setup.exe, tick \"Filter On Device\" for the controller and click Restart once.";
+            else
+                ocInfo.Text = "Uses the overclock driver you installed. Windows asks for your OK, then the controller reconnects for a second. Run the test above to check it. Plug straight into the PC (no hub) for 4K and 8K.";
+        }
+
+        void SetOverclock(int hz)
+        {
+            if (ocBusy) return;
+            ocBusy = true;
+            foreach (var b in ocBtns) b.Enabled = false;
+            ocInfo.Text = "Setting " + hz + " Hz... click Yes if Windows asks.";
+            string err = null;
+            RunInBackground(() => { try { err = PsOverclock.Apply(hz); } catch (Exception ex) { err = ex.Message; } }, () =>
+            {
+                ocBusy = false;
+                RefreshOverclock();
+                if (err != null) { ocInfo.Text = err; SetStatus("Polling rate not changed: " + err); }
+                else { SetStatus("Controller polling rate set to " + hz + " Hz. Run the test to check it."); CheckDevicesSoon(); }
+            });
+        }
+
+        void RunRateTest()
+        {
+            if (rateRunning) return;
+            rateRunning = true;
+            rateStartBtn.Enabled = false;
+            var d = devs ?? Devices.Detect();
+            bool tarantula = d.PadTarantula;
+            string hidPath = !d.PadXInput && d.PadOther ? d.PadHidPath : null;
+            string padName = d.Controller ?? "Controller";
+            rateResult.Text = hidPath != null ? "Measuring..." : "Spin the sticks!";
+            rateDetail.Text = "Measuring for 3 seconds...";
+            var windows = new List<double>();
+            double hz = -1;
+            int calls = 0, setHz = 0;
+            bool viaHid = false;
+            RunInBackground(() =>
+            {
+                if (!tarantula && d.PadSony)
+                {
+                    try { var oc = PsOverclock.Read(); if (oc.SetHz > 0) setHz = oc.SetHz; } catch { }
+                }
+                if (tarantula)
+                {
+                    try
+                    {
+                        using (var k = GameSirPad.Open())
+                        {
+                            if (k != null) { int prof = k.CurrentProfile(); int g = k.GetRateGear(prof >= 1 && prof <= 4 ? prof : 1); setHz = GameSirPad.GearToHz(g); }
+                        }
+                    }
+                    catch { }
+                }
+                var old = Thread.CurrentThread.Priority;
+                Thread.CurrentThread.Priority = ThreadPriority.Highest;
+                try
+                {
+                    int slot = -1;
+                    try { for (int i = 0; i < 4 && slot < 0; i++) { Pad.State s; if (Pad.GetState(i, out s) == 0) slot = i; } } catch { }
+                    if (slot >= 0) hz = Pad.MeasureChanges(slot, 3000, windows, out calls);
+                    else if (hidPath != null) { viaHid = true; hz = HidRate.Measure(hidPath, 3000, windows); }
+                }
+                finally { Thread.CurrentThread.Priority = old; }
+            }, () =>
+            {
+                rateRunning = false;
+                rateStartBtn.Enabled = true;
+                if (hz < 0)
+                {
+                    rateResult.Text = viaHid ? "Couldn't read the controller" : "No controller found";
+                    rateDetail.Text = viaHid ? "Another app may be using it. If Steam or DS4Windows is open, close it and try again." : "Plug in a controller or turn it on.";
+                    return;
+                }
+                double best = windows.Count > 0 ? windows.Max() : 0;
+                rateChart.Values = windows;
+                rateChart.Target = setHz;
+                rateChart.Invalidate();
+                if (hz < 50)
+                {
+                    rateResult.Text = viaHid ? "The controller sent almost nothing" : "Move the sticks during the test";
+                    rateDetail.Text = viaHid ? "If Steam or DS4Windows is open, close it and try again." : "Hardly any new readings came in. Click Start and keep spinning both sticks until it finishes.";
+                    return;
+                }
+                rateResult.Text = hz.ToString("N0") + " Hz average  ·  " + best.ToString("N0") + " Hz best";
+                string how = viaHid ? "Counted every report the " + padName + " sent." : "The app checked the controller " + (calls / 3).ToString("N0") + " times a second.";
+                string fixedNote = setHz > 0 ? (d.PadSony ? "Set with the overclock driver: " : "Set in the controller: ") + setHz + " Hz.  " : d.PadSony ? "Sony's normal rate.  " : padName + ": polling rate is built into the controller and can't be changed from Windows.  ";
+                rateDetail.Text = fixedNote + how +
+                    (setHz > 0 && best < setHz * 0.6 ? "  If the best is far below the setting, try a USB port on the back of the PC, without a hub." : "");
+            });
+        }
+
+        // ---------------- Controller calibration (GameSir Tarantula CE)
+
+        CheckBox calSticks, calTriggers;
+        Button calStartBtn, calCancelBtn;
+        Label calStepLabel, calHelp;
+        Label[] calChips;
+        PadView calView;
+        System.Windows.Forms.Timer calTimer;
+        GameSirPad calPad;
+        PsPad calPs;
+        ToggleSwitch calKeep;
+        int calOct;          // stick directions reached during PlayStation range calibration (8 bits per stick)
+        bool calBusy;
+        int calStep, calMask, calPassed;
+        DateTime calStepStarted, calLastBeat;
+
+        void BuildCalibratePage(Panel p)
+        {
+            AddTitle(p, "Calibrate");
+            p.Controls.Add(new Label
+            {
+                Text = "Use this if a stick drifts, doesn't reach the edges, or a trigger doesn't press all the way. It's saved inside the controller.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
+            });
+            calSticks = new ToggleSwitch { Text = "Sticks", Font = Ui.Bold, Location = new Point(0, 84), Size = new Size(300, 28), Checked = true };
+            calTriggers = new ToggleSwitch { Text = "Triggers", Font = Ui.Bold, Location = new Point(330, 84), Size = new Size(300, 28) };
+            p.Controls.Add(calSticks); p.Controls.Add(calTriggers);
+            calSticks.CheckedChanged += delegate { UpdateCalChips(); };
+            calTriggers.CheckedChanged += delegate { UpdateCalChips(); };
+            calStartBtn = Ui.MakeButton("Start calibration", new Rectangle(0, 126, 220, 42), true);
+            calStartBtn.Click += delegate { StartCalibration(); };
+            calCancelBtn = Ui.MakeButton("Cancel", new Rectangle(232, 126, 140, 42), false);
+            calCancelBtn.Click += delegate { CancelCalibration(true); };
+            calCancelBtn.Enabled = false;
+            p.Controls.Add(calStartBtn); p.Controls.Add(calCancelBtn);
+            calKeep = new ToggleSwitch { Text = "Keep it after unplugging", Font = Ui.Bold, Location = new Point(390, 133), Size = new Size(260, 28), Checked = true, Visible = false };
+            p.Controls.Add(calKeep);
+            calStepLabel = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(0, 182), Size = new Size(650, 26), UseMnemonic = false };
+            calHelp = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 208), Size = new Size(650, 40), UseMnemonic = false,
+                Text = "Pick what to calibrate, then click Start. Keep the controller plugged in with its cable." };
+            p.Controls.Add(calStepLabel); p.Controls.Add(calHelp);
+            string[] names = { "Left stick", "Right stick", "Left trigger", "Right trigger" };
+            calChips = new Label[4];
+            for (int i = 0; i < 4; i++)
+            {
+                calChips[i] = new Label { Font = Ui.Small, Location = new Point(i * 162, 250), Size = new Size(156, 26), UseMnemonic = false, Text = names[i] };
+                p.Controls.Add(calChips[i]);
+            }
+            calView = new PadView { Bounds = new Rectangle(0, 282, 642, 270) };
+            p.Controls.Add(calView);
+            calTimer = new System.Windows.Forms.Timer { Interval = 100 };
+            calTimer.Tick += delegate { CalibrationTick(); };
+            UpdateCalChips();
+        }
+
+        void UpdateCalChips()
+        {
+            string[] names = { "Left stick", "Right stick", "Left trigger", "Right trigger" };
+            bool ps = devs != null && devs.PadSony && !devs.PadTarantula;
+            calKeep.Visible = ps;
+            if (ps && calTriggers.Checked) calTriggers.Checked = false;
+            calTriggers.Enabled = !ps && calStep == 0;
+            for (int i = 0; i < 4; i++)
+            {
+                bool used = calStep > 0 ? (calMask & (1 << i)) != 0 : (i < 2 ? calSticks.Checked : calTriggers.Checked);
+                bool done = (calPassed & (1 << i)) != 0 && calStep >= 2;
+                calChips[i].Text = (done ? "✔ " : used ? "○ " : "– ") + names[i];
+                calChips[i].ForeColor = done ? Color.FromArgb(60, 170, 70) : used ? Ui.Text : Ui.Muted;
+            }
+        }
+
+        void StartCalibration()
+        {
+            if (calStep > 0) return;
+            calMask = (calSticks.Checked ? 3 : 0) | (calTriggers.Checked ? 12 : 0);
+            if (calMask == 0) { calHelp.Text = "Turn on Sticks, Triggers, or both first."; return; }
+            if (devs != null && devs.PadSony && !devs.PadTarantula)
+            {
+                PsConnect();
+                if (psLive == null || !psLive.Usb) { calStepLabel.Text = "Plug in the controller with a USB cable"; calHelp.Text = "Calibration only works over the cable. Close Steam or DS4Windows if they're open."; return; }
+                calPs = psLive;
+                calMask = 3; calPassed = 0; calOct = 0;
+                calStep = 1;
+                calStepStarted = DateTime.Now;
+                calStartBtn.Enabled = false; calCancelBtn.Enabled = true;
+                calSticks.Enabled = calTriggers.Enabled = calKeep.Enabled = false;
+                calStepLabel.Text = "Step 1 of 2: hands off";
+                UpdateCalChips();
+                calTimer.Start();
+                return;
+            }
+            try { calPad = GameSirPad.Open(); } catch { calPad = null; }
+            if (calPad == null) { calStepLabel.Text = "No supported GameSir found"; calHelp.Text = "Plug in your GameSir (cable or its 2.4G dongle) and close GameSir Connect, then try again."; return; }
+            try { calPad.HeartBeat(); } catch { }
+            calPassed = 0;
+            calStep = 1;
+            calStepStarted = calLastBeat = DateTime.Now;
+            calStartBtn.Enabled = false; calCancelBtn.Enabled = true;
+            calSticks.Enabled = calTriggers.Enabled = false;
+            calStepLabel.Text = "Step 1 of 2: hands off";
+            UpdateCalChips();
+            calTimer.Start();
+        }
+
+        void PsCalibrationTick()
+        {
+            double secs = (DateTime.Now - calStepStarted).TotalSeconds;
+            if (calBusy) return;
+            var pad = calPs;
+            if (pad == null || !pad.Alive) { EndCalibration("Lost the controller", "Plug it back in with the cable and try again. Nothing was saved."); return; }
+            if (calStep == 1)
+            {
+                calHelp.Text = "Centering... don't touch the sticks. " + Math.Max(1, (int)Math.Ceiling(3 - secs));
+                if (secs < 3) return;
+                calBusy = true;
+                calHelp.Text = "Centering...";
+                bool ok = false;
+                RunInBackground(() =>
+                {
+                    try
+                    {
+                        ok = pad.CenterBegin();
+                        for (int i = 0; ok && i < 3; i++) { Thread.Sleep(150); ok = pad.CenterSample(); }
+                        if (ok) { Thread.Sleep(200); ok = pad.CenterEnd(); }
+                        if (ok) { Thread.Sleep(300); ok = pad.RangeBegin(); }
+                    }
+                    catch { ok = false; }
+                }, () =>
+                {
+                    calBusy = false;
+                    if (calStep == 0) return;
+                    if (!ok) { EndCalibration("The controller said no", "It didn't accept the calibration commands. Unplug it and plug it back in, close Steam or DS4Windows, then try again. Nothing was saved."); return; }
+                    calStep = 2;
+                    calStepStarted = DateTime.Now;
+                    calStepLabel.Text = "Step 2 of 2: move them";
+                    calHelp.Text = "Rotate both sticks slowly all the way around the edge, a few times each.";
+                });
+            }
+            else if (calStep == 2)
+            {
+                var s = pad.State.Pad;
+                calOct |= Octant(s.LX, s.LY, 0) | Octant(s.RX, s.RY, 8);
+                int bits = ((calOct & 0xFF) == 0xFF ? 1 : 0) | ((calOct >> 8) == 0xFF ? 2 : 0);
+                if (bits != calPassed) { calPassed = bits; UpdateCalChips(); }
+                bool done = calPassed == 3 && secs >= 4;
+                if (!done && secs < 60) return;
+                calBusy = true;
+                calStep = 3;
+                calHelp.Text = done ? "All done, saving..." : "Finishing...";
+                bool ok = false, kept = false, keep = done && calKeep.Checked;
+                RunInBackground(() =>
+                {
+                    try
+                    {
+                        ok = pad.RangeEnd();
+                        if (ok && keep) { Thread.Sleep(300); kept = pad.SaveToController(); }
+                    }
+                    catch { ok = false; }
+                }, () =>
+                {
+                    calBusy = false;
+                    if (!done) EndCalibration("Calibration didn't finish", "Both sticks need to reach the edge all the way around. Unplug the controller and plug it back in to undo, then try again.");
+                    else if (!ok) EndCalibration("The controller said no", "Unplug it and plug it back in to undo, then try again.");
+                    else if (keep && kept) { EndCalibration("Calibration saved ✔", "Saved inside the controller. Check the sticks on the Test tab."); SetStatus("Controller calibrated and saved."); }
+                    else if (keep) EndCalibration("Calibrated, but not saved", "It works until you unplug the controller. Saving into the controller didn't go through.");
+                    else { EndCalibration("Calibrated ✔", "This lasts until you unplug the controller. Turn on \"Keep it after unplugging\" to store it."); SetStatus("Controller calibrated until it's unplugged."); }
+                });
+            }
+        }
+
+        static int Octant(short x, short y, int shift)
+        {
+            double r = Math.Sqrt((double)x * x + (double)y * y) / 32767;
+            if (r < 0.85) return 0;
+            int o = (int)Math.Floor((Math.Atan2(y, x) + Math.PI) / (Math.PI / 4)) & 7;
+            return 1 << (o + shift);
+        }
+
+        void CalibrationTick()
+        {
+            if (calPs != null) { PsCalibrationTick(); return; }
+            if (calPad == null) return;
+            double secs = (DateTime.Now - calStepStarted).TotalSeconds;
+            try
+            {
+                if ((DateTime.Now - calLastBeat).TotalSeconds >= 1) { calLastBeat = DateTime.Now; calPad.HeartBeat(); }
+                if (calStep == 1)
+                {
+                    calHelp.Text = "Centering... don't touch the sticks or triggers. " + Math.Max(1, (int)Math.Ceiling(3 - secs)) + "";
+                    if (secs >= 3)
+                    {
+                        calPad.CalibrationStart(calMask);
+                        calStep = 2;
+                        calStepStarted = DateTime.Now;
+                        calStepLabel.Text = "Step 2 of 2: move them";
+                        calHelp.Text = ((calMask & 3) != 0 ? "Rotate both sticks slowly around the edge three times. " : "") +
+                                       ((calMask & 12) != 0 ? "Press both triggers gently all the way down three times." : "");
+                    }
+                }
+                else if (calStep == 2)
+                {
+                    int bits = calPad.CalibrationPassed(20);
+                    if (bits >= 0 && bits != calPassed) { calPassed = bits; UpdateCalChips(); }
+                    if ((calPassed & calMask) == calMask)
+                    {
+                        calStep = 3;
+                        calStepStarted = DateTime.Now;
+                        calHelp.Text = "All done, saving...";
+                    }
+                    else if (secs > 60)
+                    {
+                        calPad.CalibrationCancel();
+                        EndCalibration("Calibration didn't finish", "It timed out, so nothing was changed. Click Start to try again, and move the sticks all the way to the edge.");
+                    }
+                }
+                else if (calStep == 3 && secs >= 0.5)
+                {
+                    calPad.CalibrationFinish();
+                    EndCalibration("Calibration saved ✔", "Your controller is calibrated. Check it on the Test tab.");
+                    SetStatus("Controller calibrated.");
+                }
+            }
+            catch
+            {
+                EndCalibration("Lost the controller", "The controller stopped answering. Plug it back in and try again.");
+            }
+        }
+
+        void EndCalibration(string title, string help)
+        {
+            calTimer.Stop();
+            var k = calPad;
+            calPad = null;
+            if (k != null) k.Dispose();
+            calPs = null;
+            calKeep.Enabled = true;
+            calStep = 0;
+            calStepLabel.Text = title;
+            calHelp.Text = help;
+            calStartBtn.Enabled = true; calCancelBtn.Enabled = false;
+            calSticks.Enabled = calTriggers.Enabled = true;
+            UpdateCalChips();
+        }
+
+        void CancelCalibration(bool show)
+        {
+            if (calStep == 0) return;
+            try { if (calPad != null && calStep >= 2) calPad.CalibrationCancel(); } catch { }
+            if (calPs != null)
+            {
+                var pad = calPs;
+                bool started = calStep >= 2 || calBusy;
+                if (started) ThreadPool.QueueUserWorkItem(delegate { try { pad.RangeEnd(); } catch { } });
+                EndCalibration(show ? "Calibration cancelled" : "", started ? "Nothing was saved. Unplug the controller and plug it back in to undo the part that ran." : "Nothing was changed.");
+                return;
+            }
+            EndCalibration(show ? "Calibration cancelled" : "", show ? "Nothing was changed." : "Pick what to calibrate, then click Start.");
+        }
+
+        // ---------------- Controller settings saved inside the GameSir (Tarantula CE)
+
+        static readonly int[] PadRateHz = { 250, 1000, 4000, 8000 };
+        static readonly int[] PadRateGear = { 0, 2, 4, 5 };
+        Button[] padRateBtns;
+        Label padSetInfo, padRateNow;
+        SliderRow padRumbleLevel;
+        Button padRumbleSave;
+        int padGear = -1;
+        bool padBusy;
+
+        void BuildPadSettingsPage(Panel p)
+        {
+            AddTitle(p, "Controller settings");
+            padSetInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 22), UseMnemonic = false };
+            p.Controls.Add(padSetInfo);
+
+            p.Controls.Add(new Label { Text = "Polling rate:", Font = Ui.Bold, Location = new Point(0, 76), Size = new Size(300, 26) });
+            padRateNow = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(342, 76), Size = new Size(300, 26), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
+            p.Controls.Add(padRateNow);
+            padRateBtns = new Button[PadRateHz.Length];
+            for (int i = 0; i < PadRateHz.Length; i++)
+            {
+                int hz = PadRateHz[i];
+                var b = Ui.MakeButton(hz >= 1000 ? (hz / 1000) + "K Hz" : hz + " Hz", new Rectangle(i * 162, 106, 154, 42), false);
+                b.Click += delegate { SetPadRate(hz); };
+                padRateBtns[i] = b;
+                p.Controls.Add(b);
+            }
+            p.Controls.Add(new Label
+            {
+                Text = "How often the controller reports to your PC. Higher means less delay. Saved inside the controller for all profiles.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 154), Size = new Size(650, 40)
+            });
+
+            padRumbleLevel = new SliderRow("Vibration strength (in games)", "Off", "Strongest", 0, 4, v => v == 0 ? "Off" : (v * 25) + "%") { Location = new Point(0, 204) };
+            p.Controls.Add(padRumbleLevel);
+            padRumbleSave = Ui.MakeButton("Save vibration strength", new Rectangle(0, 308, 250, 44), true);
+            padRumbleSave.Click += delegate { SavePadRumble(); };
+            p.Controls.Add(padRumbleSave);
+            var reread = Ui.MakeButton("Read from controller", new Rectangle(262, 308, 210, 44), false);
+            reread.Click += delegate { LoadPadSettings(); };
+            p.Controls.Add(reread);
+            p.Controls.Add(new Label
+            {
+                Text = "Works with GameSir Tarantula CE, G7 Pro 8K and K2 8K, by cable or their 2.4G dongle. Close GameSir Connect while using this page.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 366), Size = new Size(650, 40)
+            });
+            SetPadSettingsEnabled(false);
+        }
+
+        void SetPadSettingsEnabled(bool on)
+        {
+            foreach (var b in padRateBtns) b.Enabled = on;
+            padRumbleLevel.Enabled = padRumbleSave.Enabled = on;
+        }
+
+        void UpdatePadRateButtons()
+        {
+            for (int i = 0; i < padRateBtns.Length; i++)
+            {
+                bool on = PadRateGear[i] == padGear;
+                padRateBtns[i].BackColor = on ? Ui.Accent : Ui.ButtonBg;
+                padRateBtns[i].ForeColor = on ? Color.White : Ui.ButtonText;
+                padRateBtns[i].FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+            }
+            padRateNow.Text = padGear < 0 ? "" : "Now: " + GameSirPad.GearToHz(padGear) + " Hz";
+        }
+
+        void LoadPadSettings()
+        {
+            if (padBusy) return;
+            padBusy = true;
+            SetPadSettingsEnabled(false);
+            padSetInfo.Text = "Reading your controller...";
+            bool found = false;
+            string fw = null;
+            int cur = -1, gear = -1, motor = -1;
+            RunInBackground(() =>
+            {
+                try
+                {
+                    using (var k = GameSirPad.Open())
+                    {
+                        if (k == null) return;
+                        found = true;
+                        fw = k.FirmwareVersion();
+                        cur = k.CurrentProfile();
+                        int prof = cur >= 1 && cur <= 4 ? cur : 1;
+                        var d = k.ReadProfile(prof, 0, 58);
+                        if (d != null && d.Length > GameSirPad.RateOffset) { gear = d[GameSirPad.RateOffset]; motor = d[32]; }
+                    }
+                }
+                catch { }
+            }, () =>
+            {
+                padBusy = false;
+                if (!found) { padSetInfo.Text = "No supported GameSir found. Plug it in with the cable or its dongle."; padGear = -1; UpdatePadRateButtons(); return; }
+                if (gear < 0) { padSetInfo.Text = "The controller didn't answer. Close GameSir Connect, then click \"Read from controller\"."; return; }
+                padGear = gear;
+                padRumbleLevel.Value = Math.Max(0, Math.Min(4, (int)Math.Round(motor / 25.0)));
+                padSetInfo.Text = (devs != null && devs.Controller != null ? devs.Controller : "GameSir") + "  ·  firmware " + (fw ?? "?") + "  ·  using profile " + (cur == GameSirPad.ShiftProfile ? "Shift" : cur.ToString());
+                UpdatePadRateButtons();
+                SetPadSettingsEnabled(true);
+            });
+        }
+
+        void SetPadRate(int hz)
+        {
+            if (padBusy) return;
+            int gear = PadRateGear[Array.IndexOf(PadRateHz, hz)];
+            if (gear == padGear) return;
+            if (MessageBox.Show(this, "Set your controller's polling rate to " + hz + " Hz?\n\nIt's saved inside the controller for all profiles.",
+                "Controller polling rate", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            padBusy = true;
+            SetPadSettingsEnabled(false);
+            padSetInfo.Text = "Saving to your controller...";
+            bool ok = false;
+            RunInBackground(() =>
+            {
+                try { using (var k = GameSirPad.Open()) { if (k != null) ok = k.SetRateGear(gear); } }
+                catch { }
+            }, () =>
+            {
+                padBusy = false;
+                SetStatus(ok ? "Controller polling rate set to " + hz + " Hz." : "The controller didn't take the change. Close GameSir Connect and try again.");
+                LoadPadSettings();
+            });
+        }
+
+        void SavePadRumble()
+        {
+            if (padBusy) return;
+            byte v = (byte)(padRumbleLevel.Value * 25);
+            padBusy = true;
+            SetPadSettingsEnabled(false);
+            padSetInfo.Text = "Saving to your controller...";
+            bool ok = false;
+            RunInBackground(() =>
+            {
+                try
+                {
+                    using (var k = GameSirPad.Open())
+                    {
+                        if (k == null) return;
+                        ok = true;
+                        for (int prof = 1; prof <= GameSirPad.ShiftProfile; prof++)
+                            ok &= k.WriteProfile(prof, 32, new[] { v, v });
+                    }
+                }
+                catch { ok = false; }
+            }, () =>
+            {
+                padBusy = false;
+                SetStatus(ok ? "Vibration strength saved to your controller." : "The controller didn't take the change. Close GameSir Connect and try again.");
+                LoadPadSettings();
+            });
+        }
+
+        // ---------------- PlayStation controllers (DualSense, DualSense Edge, DualShock 4)
+
+        PsPad psLive;
+        ColorWheel psWheel;
+        BrightBar psBar;
+        Label psInfo, psLightText, psNote;
+        Button[] psLedBtns, psMicBtns, psTrigBtns;
+        Label psLedLabel, psMicLabel, psTrigLabel;
+        string psFirmware;
+        Label psRate;
+        System.Windows.Forms.Timer psRateTimer;
+        uint psLastPacket;
+        DateTime psLastRateAt;
+
+        // Polling rate: PlayStation controllers have no setting for it, so this shows the live rate
+        // and whether it is already the most the connection allows.
+        void UpdatePsRate()
+        {
+            if (!pages[PagePs].Visible) { psRateTimer.Stop(); return; }
+            if (psLive == null || !psLive.Alive) { psRate.Text = ""; return; }
+            uint pk = psLive.State.Packet;
+            var now = DateTime.Now;
+            double secs = (now - psLastRateAt).TotalSeconds;
+            if (psLastRateAt != DateTime.MinValue && secs > 0.5 && pk >= psLastPacket)
+            {
+                double hz = (pk - psLastPacket) / secs;
+                int shown = hz > 7000 ? 8000 : hz > 3500 ? 4000 : hz > 1800 ? 2000 : hz > 900 ? 1000 : hz > 450 ? 500 : hz > 200 ? 250 : (int)Math.Round(hz);
+                psRate.Text = "Polling rate: " + shown + " Hz (measured " + hz.ToString("N0") + "/s)" +
+                    (psLive.Usb && shown > 1000 ? "\nRunning faster than Sony's normal 1000 Hz (overclocked by a driver)."
+                     : psLive.Usb && shown == 1000 ? "\nSony's normal rate. The controller has no setting to change it."
+                     : psLive.Usb ? "\nPlug it straight into the PC (no hub) for the full 1000 Hz."
+                     : "\nPlug in the USB cable to get 1000 Hz. Bluetooth is slower.");
+            }
+            psLastPacket = pk;
+            psLastRateAt = now;
+        }
+        static readonly string[] PsLedNames = { "Off", "1", "2", "3", "4", "All" };
+        static readonly string[] PsMicNames = { "Off", "On", "Pulse" };
+        static readonly string[] PsTrigNames = { "Off", "Light", "Medium", "Strong" };
+
+        void BuildPsSettingsPage(Panel p)
+        {
+            AddTitle(p, "Controller settings");
+            psInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 22), UseMnemonic = false };
+            p.Controls.Add(psInfo);
+            psRate = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(0, 542), Size = new Size(650, 40), UseMnemonic = false };
+            p.Controls.Add(psRate);
+            psRateTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            psRateTimer.Tick += delegate { UpdatePsRate(); };
+
+            p.Controls.Add(new Label { Text = "Light bar color", Font = Ui.Bold, Location = new Point(0, 68), Size = new Size(300, 26) });
+            psWheel = new ColorWheel { Bounds = new Rectangle(0, 96, 116, 116) };
+            psBar = new BrightBar { Wheel = psWheel, Bounds = new Rectangle(132, 118, 380, 30) };
+            psLightText = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(140, 156), Size = new Size(500, 26), UseMnemonic = false,
+                Text = "Drag on the wheel to pick the light color" };
+            psWheel.Changing += delegate { psBar.Invalidate(); PsPreviewLight(); };
+            psBar.Changing += delegate { PsPreviewLight(); };
+            psWheel.Picked += delegate { PsSaveLight(); };
+            psBar.Picked += delegate { PsSaveLight(); };
+            var off = Ui.MakeButton("Light off", new Rectangle(520, 116, 122, 34), false);
+            off.Click += delegate { PsSetLight(Color.Black, true); psLightText.Text = "Light bar off"; };
+            p.Controls.AddRange(new Control[] { psWheel, psBar, psLightText, off });
+
+            psLedLabel = new Label { Text = "Player lights", Font = Ui.Bold, Location = new Point(0, 226), Size = new Size(300, 26) };
+            p.Controls.Add(psLedLabel);
+            psLedBtns = PsButtons(p, PsLedNames, 254, 102, i => { psLive_Set(1, i); });
+            psMicLabel = new Label { Text = "Mic light", Font = Ui.Bold, Location = new Point(0, 304), Size = new Size(300, 26) };
+            p.Controls.Add(psMicLabel);
+            psMicBtns = PsButtons(p, PsMicNames, 332, 150, i => { psLive_Set(2, i); });
+            psTrigLabel = new Label { Text = "Trigger resistance (adaptive triggers)", Font = Ui.Bold, Location = new Point(0, 382), Size = new Size(400, 26) };
+            p.Controls.Add(psTrigLabel);
+            psTrigBtns = PsButtons(p, PsTrigNames, 410, 150, i => { psLive_Set(3, i); });
+
+            psNote = new Label
+            {
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 462), Size = new Size(650, 80), UseMnemonic = false,
+                Text = "GearDeck remembers these and sets them again whenever the controller is plugged in. Games and Steam can change them while they run. " +
+                       "Works by cable with DualSense, DualSense Edge, DualShock 4, and Battle Beaver or other modded versions of them."
+            };
+            p.Controls.Add(psNote);
+        }
+
+        Button[] PsButtons(Panel p, string[] names, int y, int w, Action<int> click)
+        {
+            var arr = new Button[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                int idx = i;
+                var b = Ui.MakeButton(names[i], new Rectangle(i * (w + 6), y, w, 38), false);
+                b.Click += delegate { click(idx); };
+                arr[i] = b;
+                p.Controls.Add(b);
+            }
+            return arr;
+        }
+
+        static void MarkButtons(Button[] arr, int sel)
+        {
+            for (int i = 0; i < arr.Length; i++)
+            {
+                bool on = i == sel;
+                arr[i].BackColor = on ? Ui.Accent : Ui.ButtonBg;
+                arr[i].ForeColor = on ? Color.White : Ui.ButtonText;
+                arr[i].FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+                arr[i].Font = on ? Ui.Bold : Ui.Base;
+            }
+        }
+
+        // Opens the connected PlayStation controller, starts reading it and puts back the saved choices.
+        void PsConnect()
+        {
+            if (devs == null || !devs.PadSony) { PsDisconnect(); return; }
+            if (psLive != null && psLive.Path == devs.PadHidPath && psLive.Alive) return;
+            PsDisconnect();
+            try { psLive = PsPad.Open(); } catch { psLive = null; }
+            if (psLive == null) return;
+            try { psLive.StartReading(); } catch { }
+            int light = Store.PsLight, leds = Store.PsLeds, mic = Store.PsMic, trig = Store.PsTrigger;
+            if (light != 0) { psLive.Light = Color.FromArgb(light & 0xFFFFFF); psLive.LightSet = true; psLive.Light = Color.FromArgb(255, psLive.Light); }
+            if (leds > 0) psLive.PlayerLeds = leds - 1;
+            if (mic > 0) psLive.MicLed = mic - 1;
+            if (trig > 0) psLive.Trigger = trig - 1;
+            var pad = psLive;
+            psFirmware = null;
+            RunInBackground(() => { try { pad.Send(); psFirmware = pad.FirmwareInfo(); } catch { } }, () => { RefreshPsPage(); });
+        }
+
+        void PsDisconnect()
+        {
+            if (psLive == null) return;
+            try { psLive.Dispose(); } catch { }
+            psLive = null;
+        }
+
+        void RefreshPsPage()
+        {
+            if (psInfo == null) return;
+            if (psLive == null) { psInfo.Text = "No PlayStation controller found. Plug it in with a USB cable."; return; }
+            psInfo.Text = psLive.Name + (psLive.Usb ? "  ·  USB" : "  ·  Bluetooth (plug in the cable to change settings)") + (psFirmware != null ? "  ·  " + psFirmware : "") +
+                          (psLive.Battery >= 0 ? "  ·  battery " + psLive.Battery + "%" + (psLive.Charging ? " charging" : "") : "");
+            bool ds = psLive.IsDualSense;
+            foreach (var arr in new[] { psLedBtns, psMicBtns, psTrigBtns }) foreach (var b in arr) b.Visible = ds;
+            psLedLabel.Visible = psMicLabel.Visible = psTrigLabel.Visible = ds;
+            MarkButtons(psLedBtns, psLive.PlayerLeds);
+            MarkButtons(psMicBtns, psLive.MicLed);
+            MarkButtons(psTrigBtns, psLive.Trigger);
+            if (psLive.LightSet) psWheel.SetColor(psLive.Light.GetBrightness() < 0.02f ? Color.FromArgb(0, 0, 255) : psLive.Light);
+            psBar.Invalidate();
+        }
+
+        void psLive_Set(int what, int value)
+        {
+            if (psLive == null) { SetStatus("Plug in your PlayStation controller with a USB cable."); return; }
+            if (what == 1) { psLive.PlayerLeds = value; Store.PsLeds = value + 1; }
+            if (what == 2) { psLive.MicLed = value; Store.PsMic = value + 1; }
+            if (what == 3) { psLive.Trigger = value; Store.PsTrigger = value + 1; }
+            bool ok = false;
+            try { ok = psLive.Send(); } catch { }
+            RefreshPsPage();
+            SetStatus(ok ? (what == 3 ? "Trigger resistance set to " + PsTrigNames[value] + ". Press the triggers to feel it." : "Controller lights changed and saved.")
+                         : "The controller didn't take the change. Plug it in with a USB cable.");
+        }
+
+        void PsPreviewLight()
+        {
+            var c = psWheel.Value;
+            psLightText.ForeColor = Ui.Readable(c);
+            psLightText.Text = "#" + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2") + "  ·  let go to set it";
+            if (psLive != null) { psLive.Light = c; psLive.LightSet = true; try { psLive.Send(); } catch { } }
+        }
+
+        void PsSaveLight() { PsSetLight(psWheel.Value, false); }
+
+        void PsSetLight(Color c, bool silentText)
+        {
+            Store.PsLight = (c.ToArgb() & 0xFFFFFF) | 0x1000000;
+            if (psLive == null) { SetStatus("Plug in your PlayStation controller with a USB cable."); return; }
+            psLive.Light = c; psLive.LightSet = true;
+            bool ok = false;
+            try { ok = psLive.Send(); } catch { }
+            if (!silentText) { psLightText.ForeColor = Ui.Readable(c); psLightText.Text = "Light bar: #" + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2"); }
+            SetStatus(ok ? "Light bar color set and saved." : "The controller didn't take the change. Plug it in with a USB cable.");
+        }
+
+        // ---------------- Controller pages (GameSir and other Xbox-style controllers)
+
+        PadView padView;
+        Label padInfo, padReadout, batteryInfo, vibInfo;
+        System.Windows.Forms.Timer padTimer, rumbleStop;
+        int padSlot = -1;
+        string batteryText = "";
+        DateTime batteryChecked = DateTime.MinValue;
+        SliderRow rumbleLeft, rumbleRight;
+
+        void BuildControllerPage(Panel p)
+        {
+            AddTitle(p, "Controller");
+            p.Controls.Add(new Label
+            {
+                Text = "Move the sticks and press buttons. PlayStation: Cross = A, Circle = B, Square = X, Triangle = Y.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 22)
+            });
+            padInfo = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(0, 62), Size = new Size(650, 26), UseMnemonic = false };
+            p.Controls.Add(padInfo);
+            padView = new PadView { Bounds = new Rectangle(0, 96, 642, 270) };
+            p.Controls.Add(padView);
+            padReadout = new Label { Font = Ui.Small, ForeColor = Ui.Text, Location = new Point(0, 376), Size = new Size(650, 44), UseMnemonic = false };
+            p.Controls.Add(padReadout);
+            p.Controls.Add(new Label
+            {
+                Text = "Stick drift check: let go of both sticks. More than 0.10 at rest means that stick is drifting.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 424), Size = new Size(650, 22)
+            });
+            var joy = Ui.MakeButton("Windows controller settings...", new Rectangle(0, 462, 290, 42), false);
+            joy.Click += delegate { try { Process.Start("joy.cpl"); } catch { } };
+            p.Controls.Add(joy);
+            padTimer = new System.Windows.Forms.Timer { Interval = 30 };
+            padTimer.Tick += delegate { PollPad(); };
+        }
+
+        void BuildVibrationPage(Panel p)
+        {
+            AddTitle(p, "Vibration");
+            p.Controls.Add(new Label
+            {
+                Text = "Test the rumble motors. The left motor is the strong one, the right one is gentle.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 22)
+            });
+            rumbleLeft = new SliderRow("Left motor (strong)", "Off", "Full", 0, 100, v => v + "%") { Location = new Point(0, 70) };
+            rumbleRight = new SliderRow("Right motor (gentle)", "Off", "Full", 0, 100, v => v + "%") { Location = new Point(0, 166) };
+            rumbleLeft.Bar.TickFrequency = 10; rumbleRight.Bar.TickFrequency = 10;
+            rumbleLeft.Value = 60; rumbleRight.Value = 40;
+            p.Controls.Add(rumbleLeft); p.Controls.Add(rumbleRight);
+
+            var buzz = Ui.MakeButton("Buzz for 1 second", new Rectangle(0, 274, 210, 44), true);
+            buzz.Click += delegate { Buzz(rumbleLeft.Value, rumbleRight.Value); };
+            var strong = Ui.MakeButton("Strong", new Rectangle(222, 274, 130, 44), false);
+            strong.Click += delegate { Buzz(100, 100); };
+            var gentle = Ui.MakeButton("Gentle", new Rectangle(364, 274, 130, 44), false);
+            gentle.Click += delegate { Buzz(0, 45); };
+            var stop = Ui.MakeButton("Stop", new Rectangle(506, 274, 136, 44), false);
+            stop.Click += delegate { Rumble(0, 0); };
+            p.Controls.Add(buzz); p.Controls.Add(strong); p.Controls.Add(gentle); p.Controls.Add(stop);
+
+            batteryInfo = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(0, 342), Size = new Size(650, 26), UseMnemonic = false };
+            p.Controls.Add(batteryInfo);
+            vibInfo = new Label
+            {
+                Text = "This is a quick motor test. The vibration strength games use is on the Settings tab.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 376), Size = new Size(650, 44)
+            };
+            p.Controls.Add(vibInfo);
+            rumbleStop = new System.Windows.Forms.Timer { Interval = 1000 };
+            rumbleStop.Tick += delegate { rumbleStop.Stop(); Rumble(0, 0); };
+        }
+
+        void Rumble(int left, int right)
+        {
+            if (padSlot < 0 && psLive != null) { try { psLive.Rumble(left, right); } catch { } return; }
+            if (padSlot < 0) { SetStatus("No controller found. Plug in your controller or turn it on."); return; }
+            var v = new Pad.Vibration { Left = (ushort)(left * 65535 / 100), Right = (ushort)(right * 65535 / 100) };
+            try { Pad.SetState(padSlot, ref v); } catch { }
+        }
+
+        void Buzz(int left, int right)
+        {
+            Rumble(left, right);
+            rumbleStop.Stop();
+            rumbleStop.Start();
+        }
+
+        void StartPad()
+        {
+            if (padTimer.Enabled) return;
+            padSlot = -1;
+            batteryChecked = DateTime.MinValue;
+            padTimer.Start();
+            PollPad();
+        }
+
+        void StopPad()
+        {
+            if (!padTimer.Enabled) return;
+            padTimer.Stop();
+            rumbleStop.Stop();
+            Rumble(0, 0);
+        }
+
+        static string Stick(short x, short y)
+        {
+            return "x " + (x / 32767.0).ToString("0.00") + "  y " + (y / 32767.0).ToString("0.00");
+        }
+
+        void PollPad()
+        {
+            Pad.State s = new Pad.State();
+            bool ok = false;
+            try
+            {
+                if (padSlot >= 0 && Pad.GetState(padSlot, out s) == 0) ok = true;
+                else
+                {
+                    padSlot = -1;
+                    for (int i = 0; i < 4 && !ok; i++)
+                        if (Pad.GetState(i, out s) == 0) { padSlot = i; ok = true; batteryChecked = DateTime.MinValue; }
+                }
+            }
+            catch { ok = false; padSlot = -1; }
+            bool sony = false;
+            if (!ok && psLive != null && psLive.Alive && (DateTime.Now - psLive.LastInput).TotalSeconds < 2)
+            {
+                s = psLive.State;
+                ok = sony = true;
+            }
+
+            padView.Connected = ok;
+            padView.State = s;
+            calView.Connected = ok;
+            calView.State = s;
+            if (pages[PageCal].Visible) calView.Invalidate();
+            if (pages[PageCt].Visible) padView.Invalidate();
+            if (!ok)
+            {
+                padInfo.Text = devs != null && devs.PadOther ? devs.Controller + " is connected, but its buttons can't be read here. Plug it in with a USB cable." : "No controller found";
+                padReadout.Text = "";
+                batteryInfo.Text = "No controller found";
+                return;
+            }
+            if (sony)
+            {
+                string bt = psLive.Battery >= 0 ? "  ·  battery " + psLive.Battery + "%" + (psLive.Charging ? " (charging)" : "") : "";
+                padInfo.Text = psLive.Name + " connected" + (psLive.Usb ? " by USB" : "") + bt;
+                batteryInfo.Text = padInfo.Text;
+            }
+            else if ((DateTime.Now - batteryChecked).TotalSeconds > 5)
+            {
+                batteryChecked = DateTime.Now;
+                batteryText = "";
+                try
+                {
+                    Pad.Battery b;
+                    if (Pad.GetBattery(padSlot, 0, out b) == 0)
+                    {
+                        if (b.Type == 1) batteryText = "plugged in with a cable";
+                        else if (b.Type == 2 || b.Type == 3) batteryText = "battery " + new[] { "empty", "low", "half", "full" }[Math.Min(3, (int)b.Level)];
+                    }
+                }
+                catch { }
+            }
+            if (!sony)
+            {
+                string who = (Pad.GameSirPresent() ? "GameSir controller" : "Controller") + " " + (padSlot + 1) + " connected";
+                padInfo.Text = who + (batteryText.Length > 0 ? "  ·  " + batteryText : "");
+                batteryInfo.Text = padInfo.Text;
+            }
+            var p = s.Pad;
+            var pressed = new List<string>();
+            string[] names = { "Up", "Down", "Left", "Right", "Menu", "View", "LS", "RS", "LB", "RB", "", "", "A", "B", "X", "Y" };
+            for (int i = 0; i < 16; i++) if ((p.Buttons & (1 << i)) != 0 && names[i].Length > 0) pressed.Add(names[i]);
+            double ld = Math.Sqrt((double)p.LX * p.LX + (double)p.LY * p.LY) / 32767, rd = Math.Sqrt((double)p.RX * p.RX + (double)p.RY * p.RY) / 32767;
+            padReadout.Text = "Left stick  " + Stick(p.LX, p.LY) + "   ·   Right stick  " + Stick(p.RX, p.RY) + "\n" +
+                "Triggers  LT " + (p.LT * 100 / 255) + "%  RT " + (p.RT * 100 / 255) + "%   ·   Pressed: " + (pressed.Count > 0 ? string.Join(" ", pressed.ToArray()) : "nothing") +
+                (pressed.Count == 0 && p.LT == 0 && p.RT == 0 ? "   ·   Rest: " + ld.ToString("0.00") + " / " + rd.ToString("0.00") : "");
+        }
+
+        // ---------------- GravaStar keyboard pages: key response, travel test, lights
+
+        static string KeyName(int code)
+        {
+            if (code >= 4 && code <= 29) return ((char)('A' + code - 4)).ToString();
+            if (code >= 30 && code <= 38) return ((char)('1' + code - 30)).ToString();
+            if (code >= 58 && code <= 69) return "F" + (code - 57);
+            switch (code)
+            {
+                case 1: return "Fn"; case 39: return "0"; case 40: return "Enter"; case 41: return "Esc"; case 42: return "Bksp";
+                case 43: return "Tab"; case 44: return "Space"; case 45: return "-"; case 46: return "="; case 47: return "["; case 48: return "]";
+                case 49: return "\\"; case 51: return ";"; case 52: return "'"; case 53: return "`"; case 54: return ","; case 55: return ".";
+                case 56: return "/"; case 57: return "Caps"; case 73: return "Ins"; case 74: return "Home"; case 75: return "PgUp"; case 76: return "Del";
+                case 77: return "End"; case 78: return "PgDn"; case 79: return "→"; case 80: return "←"; case 81: return "↓"; case 82: return "↑";
+                case 224: case 228: return "Ctrl"; case 225: case 229: return "Shift"; case 226: case 230: return "Alt"; case 227: case 231: return "Win";
+            }
+            return code > 0 ? "#" + code : "";
+        }
+
+        readonly object kbLock = new object();
+        int[,] kbKeys;                    // key codes by [row, col]
+        int travelMinUm = 100, travelMaxUm = 3500;
+
+        // --- Key response page
+        SliderRow actSlider, rtPressSlider, rtReleaseSlider;
+        CheckBox chkRapid;
+        Label krInfo;
+        Button krApplyBtn, krAllBtn, krWasdBtn;
+        bool krWasdOnly, krBusy, krLoaded;
+
+        void BuildKeyResponsePage(Panel p)
+        {
+            AddTitle(p, "Key response");
+            p.Controls.Add(new Label
+            {
+                Text = "For GravaStar magnetic (Hall effect) keyboards. Saved inside the keyboard when you click Apply.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 22)
+            });
+            krInfo = new Label { Font = Ui.Small, ForeColor = Ui.Accent, Location = new Point(0, 62), Size = new Size(650, 22), UseMnemonic = false };
+            p.Controls.Add(krInfo);
+
+            p.Controls.Add(new Label { Text = "Change:", Font = Ui.Bold, Location = new Point(0, 98), Size = new Size(90, 26) });
+            krAllBtn = Ui.MakeButton("All keys", new Rectangle(92, 92, 160, 38), false);
+            krWasdBtn = Ui.MakeButton("Only W A S D", new Rectangle(262, 92, 160, 38), false);
+            krAllBtn.Click += delegate { krWasdOnly = false; UpdateKrTarget(); };
+            krWasdBtn.Click += delegate { krWasdOnly = true; UpdateKrTarget(); };
+            p.Controls.Add(krAllBtn); p.Controls.Add(krWasdBtn);
+
+            actSlider = new SliderRow("Actuation point (how deep before a key types)", "Light touch", "Deep press", 2, 70, v => (v * 0.05).ToString("0.00") + " mm") { Location = new Point(0, 140) };
+            actSlider.Bar.TickFrequency = 10;
+            p.Controls.Add(actSlider);
+
+            chkRapid = MakeToggle(p, "Rapid trigger", "Keys reset as soon as you start lifting, and fire again as soon as you press down. Great for games.", 240);
+            rtPressSlider = new SliderRow("Press sensitivity (move down this far to fire again)", "Most sensitive", "Less", 1, 200, v => (v * 0.01).ToString("0.00") + " mm") { Location = new Point(0, 296) };
+            rtReleaseSlider = new SliderRow("Release sensitivity (lift this far to reset)", "Most sensitive", "Less", 1, 200, v => (v * 0.01).ToString("0.00") + " mm") { Location = new Point(0, 392) };
+            rtPressSlider.Bar.TickFrequency = 20; rtReleaseSlider.Bar.TickFrequency = 20;
+            p.Controls.Add(rtPressSlider); p.Controls.Add(rtReleaseSlider);
+            chkRapid.CheckedChanged += delegate { rtPressSlider.Enabled = rtReleaseSlider.Enabled = chkRapid.Checked && chkRapid.Enabled; };
+
+            krApplyBtn = Ui.MakeButton("Apply to keyboard", new Rectangle(0, 500, 240, 46), true);
+            krApplyBtn.Click += delegate { ApplyKeyResponse(); };
+            p.Controls.Add(krApplyBtn);
+            var reread = Ui.MakeButton("Read from keyboard", new Rectangle(254, 500, 210, 46), false);
+            reread.Click += delegate { LoadKeyResponse(); };
+            p.Controls.Add(reread);
+            UpdateKrTarget();
+            SetKrEnabled(false);
+        }
+
+        void UpdateKrTarget()
+        {
+            foreach (var b in new[] { krAllBtn, krWasdBtn })
+            {
+                bool on = (b == krWasdBtn) == krWasdOnly;
+                b.BackColor = on ? Ui.Accent : Ui.ButtonBg;
+                b.ForeColor = on ? Color.White : Ui.ButtonText;
+                b.FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+            }
+        }
+
+        void SetKrEnabled(bool on)
+        {
+            foreach (Control c in new Control[] { actSlider, chkRapid, krApplyBtn, krAllBtn, krWasdBtn })
+                c.Enabled = on;
+            rtPressSlider.Enabled = rtReleaseSlider.Enabled = on && chkRapid.Checked;
+        }
+
+        // Reads the W key's settings to show what the keyboard is set to now.
+        void LoadKeyResponse()
+        {
+            if (krBusy) return;
+            krBusy = true;
+            SetKrEnabled(false);
+            krInfo.Text = "Reading your keyboard...";
+            int mode = -1, act = -1, rtp = -1, rtr = -1, minUm = 0, maxUm = 0;
+            bool found = false;
+            int[,] keys = null;
+            RunInBackground(() =>
+            {
+                lock (kbLock)
+                {
+                    try
+                    {
+                        using (var k = GravaKeyboard.Open())
+                        {
+                            if (k == null) return;
+                            found = true;
+                            int st;
+                            k.GetTravelRange(out st, out minUm, out maxUm);
+                            keys = k.KeyMatrix();
+                            mode = k.GetKeyValue(26, GravaKeyboard.SlotMode);
+                            act = k.GetKeyValue(26, GravaKeyboard.SlotActuation);
+                            rtp = k.GetKeyValue(26, GravaKeyboard.SlotRtPress);
+                            rtr = k.GetKeyValue(26, GravaKeyboard.SlotRtRelease);
+                        }
+                    }
+                    catch { }
+                }
+            }, () =>
+            {
+                krBusy = false;
+                if (!found) { krInfo.Text = "No GravaStar keyboard found. These settings only work with GravaStar keyboards."; return; }
+                if (keys != null) kbKeys = keys;
+                if (maxUm > minUm) { travelMinUm = minUm; travelMaxUm = maxUm; actSlider.Bar.Maximum = Math.Max(3, maxUm / 50); }
+                if (act < 0) { krInfo.Text = "The keyboard didn't answer. Click \"Read from keyboard\" to try again."; return; }
+                krLoaded = true;
+                bool rapid = (mode >> 4 & 15) == GravaKeyboard.ModeRapid;
+                actSlider.Value = (int)Math.Round(act / 50.0);
+                chkRapid.Checked = rapid;
+                if (rtp > 0) rtPressSlider.Value = (int)Math.Round(rtp / 10.0);
+                if (rtr > 0) rtReleaseSlider.Value = (int)Math.Round(rtr / 10.0);
+                krInfo.Text = "Now (W key): actuation " + (act / 1000.0).ToString("0.00") + " mm, rapid trigger " +
+                    (rapid ? "on (" + (rtp / 1000.0).ToString("0.00") + " / " + (rtr / 1000.0).ToString("0.00") + " mm)" : "off");
+                SetKrEnabled(true);
+            });
+        }
+
+        void ApplyKeyResponse()
+        {
+            if (krBusy || !krLoaded) return;
+            int act = actSlider.Value * 50, rtp = rtPressSlider.Value * 10, rtr = rtReleaseSlider.Value * 10;
+            bool rapid = chkRapid.Checked;
+            var targets = new List<int>();
+            if (krWasdOnly) targets.AddRange(new[] { 26, 4, 22, 7 });
+            else if (kbKeys != null)
+            {
+                foreach (var code in kbKeys) if (code > 1 && !targets.Contains(code)) targets.Add(code);
+            }
+            if (targets.Count == 0) { SetStatus("Couldn't read the keyboard's key list. Click \"Read from keyboard\" and try again."); return; }
+            string what = krWasdOnly ? "W, A, S and D" : "all " + targets.Count + " keys";
+            if (MessageBox.Show(this, "Set " + what + " to " + (act / 1000.0).ToString("0.00") + " mm actuation" +
+                (rapid ? ", rapid trigger on (" + (rtp / 1000.0).ToString("0.00") + " / " + (rtr / 1000.0).ToString("0.00") + " mm)?" : ", rapid trigger off?"),
+                "Key response", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+            krBusy = true;
+            SetKrEnabled(false);
+            int failed = 0, done = 0;
+            RunInBackground(() =>
+            {
+                lock (kbLock)
+                {
+                    try
+                    {
+                        using (var k = GravaKeyboard.Open())
+                        {
+                            if (k == null) { failed = targets.Count; return; }
+                            foreach (var key in targets)
+                            {
+                                int mode = k.GetKeyValue(key, GravaKeyboard.SlotMode);
+                                if (mode < 0) { failed++; continue; }
+                                int newMode = ((rapid ? GravaKeyboard.ModeRapid : GravaKeyboard.ModeSingle) << 4) | (mode & 15);
+                                bool ok = k.SetKeyValue(key, GravaKeyboard.SlotMode, newMode)
+                                       && k.SetKeyValue(key, GravaKeyboard.SlotActuation, act);
+                                if (ok && rapid)
+                                    ok = k.SetKeyValue(key, GravaKeyboard.SlotRtPress, rtp) && k.SetKeyValue(key, GravaKeyboard.SlotRtRelease, rtr);
+                                if (ok) done++; else failed++;
+                                int n = done + failed;
+                                BeginInvoke(new Action(() => krInfo.Text = "Saving... " + n + " of " + targets.Count + " keys"));
+                            }
+                        }
+                    }
+                    catch { failed = targets.Count - done; }
+                }
+            }, () =>
+            {
+                krBusy = false;
+                SetStatus(failed == 0
+                    ? "Saved to your keyboard: " + what + " updated."
+                    : done + " keys updated, " + failed + " didn't answer. Try Apply again.");
+                LoadKeyResponse();
+            });
+        }
+
+        // --- Travel test page
+        TravelGrid travelGrid;
+        Label travelInfo;
+        System.Windows.Forms.Timer travelTimer;
+        GravaKeyboard travelKb;
+        bool travelReading;
+
+        void BuildTravelPage(Panel p)
+        {
+            AddTitle(p, "Key travel test");
+            p.Controls.Add(new Label
+            {
+                Text = "Press keys on your keyboard. Each key fills up as you press it deeper, so you can see exactly how far it goes.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
+            });
+            travelGrid = new TravelGrid { Bounds = new Rectangle(0, 84, 642, 300) };
+            p.Controls.Add(travelGrid);
+            travelInfo = new Label { Font = Ui.PageTitle, ForeColor = Ui.Accent, Location = new Point(0, 400), Size = new Size(650, 40), UseMnemonic = false };
+            p.Controls.Add(travelInfo);
+            p.Controls.Add(new Label
+            {
+                Text = "The deepest key right now. A key pressed all the way is about 3.5 mm.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 442), Size = new Size(650, 22)
+            });
+            travelTimer = new System.Windows.Forms.Timer { Interval = 50 };
+            travelTimer.Tick += delegate { PollTravel(); };
+        }
+
+        void StartTravelTest()
+        {
+            travelInfo.Text = "Connecting...";
+            GravaKeyboard opened = null;
+            int[,] keys = kbKeys;
+            RunInBackground(() =>
+            {
+                lock (kbLock)
+                {
+                    try
+                    {
+                        opened = GravaKeyboard.Open();
+                        if (opened != null && keys == null) keys = opened.KeyMatrix();
+                    }
+                    catch { }
+                }
+            }, () =>
+            {
+                if (opened == null) { travelInfo.Text = "No GravaStar keyboard found"; return; }
+                if (!pages[PageKt].Visible || travelKb != null) { RunInBackground(() => { lock (kbLock) opened.Dispose(); }, () => { }); return; }
+                travelKb = opened;
+                kbKeys = keys;
+                travelGrid.Keys = kbKeys;
+                travelGrid.MaxUm = travelMaxUm;
+                travelGrid.Invalidate();
+                travelInfo.Text = "Press a key";
+                travelTimer.Start();
+            });
+        }
+
+        void StopTravelTest()
+        {
+            travelTimer.Stop();
+            var k = travelKb;
+            travelKb = null;
+            if (k != null) RunInBackground(() => { lock (kbLock) k.Dispose(); }, () => { });
+        }
+
+        void PollTravel()
+        {
+            if (travelReading || travelKb == null) return;
+            if (!pages[PageKt].Visible) { StopTravelTest(); return; }
+            travelReading = true;
+            var k = travelKb;
+            int[,] depth = null;
+            RunInBackground(() =>
+            {
+                if (!Monitor.TryEnter(kbLock, 200)) return;
+                try { depth = k.Travels(); } catch { }
+                finally { Monitor.Exit(kbLock); }
+            }, () =>
+            {
+                travelReading = false;
+                if (depth == null) return;
+                travelGrid.Depth = depth;
+                travelGrid.Invalidate();
+                int best = 0, br = -1, bc = -1;
+                for (int r = 0; r < 6; r++)
+                    for (int c = 0; c < 21; c++)
+                        if (depth[r, c] > best) { best = depth[r, c]; br = r; bc = c; }
+                if (best < 30 || kbKeys == null) travelInfo.Text = "Press a key";
+                else travelInfo.Text = KeyName(kbKeys[br, bc]) + "  —  " + (best / 1000.0).ToString("0.00") + " mm";
+            });
+        }
+
+        // --- Lights page
+        static readonly string[] LightEffects = { "Drift", "Snow", "Blossom", "Sine", "Clouds", "Shadow", "Shine", "Pane", "Ripple", "Flowers", "Rain", "Custom", "Always on", "Rainbow", "Laser", "Waves" };
+        static readonly int[] EffectsWithColor = { 0, 1, 2, 3, 10, 12, 14, 15 };
+        Button[] effectBtns;
+        SliderRow lightBright, lightSpeed;
+        ColorDot[] colorDots;
+        Label lightInfo;
+        Button changeColorBtn;
+        byte[] light;
+        bool lightLoading;
+        System.Windows.Forms.Timer lightSendTimer;
+
+        void BuildLightsPage(Panel p)
+        {
+            AddTitle(p, "Keyboard lights");
+            lightInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 22), UseMnemonic = false };
+            p.Controls.Add(lightInfo);
+            effectBtns = new Button[LightEffects.Length];
+            for (int i = 0; i < LightEffects.Length; i++)
+            {
+                int idx = i;
+                var b = Ui.MakeButton(LightEffects[i], new Rectangle(i % 4 * 162, 66 + i / 4 * 46, 154, 40), false);
+                b.Font = Ui.Small;
+                b.Click += delegate { if (light == null) return; light[41] = (byte)idx; UpdateLightUi(); SendLightSoon(); };
+                effectBtns[i] = b;
+                p.Controls.Add(b);
+            }
+            lightBright = new SliderRow("Brightness", "Off", "Brightest", 0, 4, v => (v * 25) + "%") { Location = new Point(0, 256) };
+            lightSpeed = new SliderRow("Speed", "Slow", "Fast", 0, 4, v => (v * 25) + "%") { Location = new Point(0, 352) };
+            p.Controls.Add(lightBright); p.Controls.Add(lightSpeed);
+            lightBright.Changed += delegate { if (light == null || lightLoading) return; light[40] = (byte)lightBright.Value; SendLightSoon(); };
+            lightSpeed.Changed += delegate { if (light == null || lightLoading) return; light[42] = (byte)lightSpeed.Value; SendLightSoon(); };
+
+            p.Controls.Add(new Label { Text = "Color", Font = Ui.Bold, Location = new Point(0, 454), Size = new Size(300, 26) });
+            colorDots = new ColorDot[9];
+            for (int i = 0; i < 9; i++)
+            {
+                int idx = i;
+                var d = new ColorDot { Bounds = new Rectangle(i * 46, 482, 42, 42) };
+                d.Click += delegate { if (light == null || !d.Enabled) return; light[38] = (byte)idx; UpdateLightUi(); SendLightSoon(); };
+                colorDots[i] = d;
+                p.Controls.Add(d);
+            }
+            changeColorBtn = Ui.MakeButton("Change this color...", new Rectangle(424, 482, 218, 42), false);
+            changeColorBtn.Click += delegate { PickLightColor(); };
+            p.Controls.Add(changeColorBtn);
+            lightSendTimer = new System.Windows.Forms.Timer { Interval = 250 };
+            lightSendTimer.Tick += delegate { lightSendTimer.Stop(); SendLight(); };
+            SetLightEnabled(false);
+        }
+
+        void SetLightEnabled(bool on)
+        {
+            foreach (var b in effectBtns) b.Enabled = on;
+            lightBright.Enabled = lightSpeed.Enabled = changeColorBtn.Enabled = on;
+            foreach (var d in colorDots) d.Enabled = on;
+        }
+
+        Color LightColor(int i)
+        {
+            int o = 2 + i * 4;
+            return Color.FromArgb(light[o + 2], light[o + 1], light[o]);
+        }
+
+        void UpdateLightUi()
+        {
+            if (light == null) return;
+            lightLoading = true;
+            int mode = light[41];
+            for (int i = 0; i < effectBtns.Length; i++)
+            {
+                bool on = i == mode;
+                effectBtns[i].BackColor = on ? Ui.Accent : Ui.ButtonBg;
+                effectBtns[i].ForeColor = on ? Color.White : Ui.ButtonText;
+                effectBtns[i].FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+            }
+            lightBright.Value = Math.Min(4, (int)light[40]);
+            lightSpeed.Value = Math.Min(4, (int)light[42]);
+            for (int i = 0; i < 9; i++) { colorDots[i].Dot = LightColor(i); colorDots[i].Selected = i == light[38]; colorDots[i].Invalidate(); }
+            bool usesColor = EffectsWithColor.Contains(mode);
+            lightInfo.Text = "Effect: " + LightEffects[Math.Min(mode, LightEffects.Length - 1)] + (usesColor ? "  ·  uses the selected color" : "  ·  this effect picks its own colors") + "  ·  changes are saved in the keyboard";
+            lightLoading = false;
+        }
+
+        void LoadLights()
+        {
+            lightInfo.Text = "Reading your keyboard...";
+            byte[] got = null;
+            bool found = false;
+            RunInBackground(() =>
+            {
+                lock (kbLock)
+                {
+                    try { using (var k = GravaKeyboard.Open()) { if (k != null) { found = true; got = k.GetLighting(); } } }
+                    catch { }
+                }
+            }, () =>
+            {
+                if (!found) { lightInfo.Text = "No GravaStar keyboard found. These settings only work with GravaStar keyboards."; return; }
+                if (got == null) { lightInfo.Text = "The keyboard didn't answer. Open this page again to retry."; return; }
+                light = got;
+                SetLightEnabled(true);
+                UpdateLightUi();
+            });
+        }
+
+        void SendLightSoon() { lightSendTimer.Stop(); lightSendTimer.Start(); }
+
+        void SendLight()
+        {
+            if (light == null) return;
+            var data = (byte[])light.Clone();
+            // Same flags GravaStar's software sends: on, plus direction / super response kept.
+            data[39] = (byte)(1 | (light[39] & 2) | (light[39] & 16));
+            bool ok = false;
+            RunInBackground(() =>
+            {
+                lock (kbLock)
+                {
+                    try { using (var k = GravaKeyboard.Open()) { if (k != null) ok = k.SetLighting(data); } }
+                    catch { }
+                }
+            }, () => SetStatus(ok ? "Keyboard lights updated." : "The keyboard didn't take the light change. Try again."));
+        }
+
+        void PickLightColor()
+        {
+            if (light == null) return;
+            int i = light[38];
+            using (var dlg = new ColorDialog { Color = LightColor(i), FullOpen = true })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                int o = 2 + i * 4;
+                light[o] = dlg.Color.B; light[o + 1] = dlg.Color.G; light[o + 2] = dlg.Color.R; light[o + 3] = 255;
+                UpdateLightUi();
+                SendLight();
+            }
+        }
+
+        // ---------------- Test buttons page
+
+        void BuildTestPage(Panel p)
+        {
+            AddTitle(p, "Test buttons");
+            p.Controls.Add(new Label
+            {
+                Text = "Point inside the box, then press every button, roll the wheel and tilt it left and right. Each part lights up when it works.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 36), Size = new Size(650, 40)
+            });
+            tester = new ButtonTester { Bounds = new Rectangle(0, 80, 642, 320) };
+            testerInfo = new Label { Location = new Point(0, 408), Size = new Size(642, 50) };
+            tester.Updated += delegate
+            {
+                testerInfo.Text = tester.LastEvent;
+                testerInfo.ForeColor = tester.LastEvent.Contains("by itself") ? Ui.Danger : Ui.BodyText;
+            };
+            var reset = Ui.MakeButton("Start over", new Rectangle(0, 460, 180, 42), false);
+            reset.Click += delegate { tester.Reset(); };
+            p.Controls.Add(tester);
+            p.Controls.Add(testerInfo);
+            p.Controls.Add(reset);
+        }
+
+        // ---------------- Auto switch page
+
+        void BuildAutoPage(Panel p)
+        {
+            AddTitle(p, "Auto switch");
+            p.Controls.Add(new Label
+            {
+                Text = "Use a different profile automatically while a program (like a game) is in front, then switch back when you leave it. GearDeck has to be running: turn on \"Keep running in the tray\" on the App page.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 36), Size = new Size(650, 44)
+            });
+            chkAuto = MakeToggle(p, "Turn on auto switch", "Nothing is saved for good: your normal settings come back when you leave the program.", 84);
+            chkAuto.CheckedChanged += delegate
+            {
+                if (loading) return;
+                try { Store.AutoSwitch = chkAuto.Checked; } catch { }
+                if (!chkAuto.Checked) EndAutoSwitch();
+                UpdateAutoStatus();
+            };
+
+            rulesList = new ListBox { Bounds = new Rectangle(0, 144, 642, 150), IntegralHeight = false };
+            rulesList.SelectedIndexChanged += delegate { UpdateAutoStatus(); };
+            p.Controls.Add(rulesList);
+
+            p.Controls.Add(new Label { Text = "When this program is in front:", Location = new Point(0, 310), Size = new Size(250, 28) });
+            programBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(252, 306), Width = 240, MaxDropDownItems = 15, Cursor = Cursors.Hand };
+            var refresh = Ui.MakeButton("Refresh list", new Rectangle(502, 302, 140, 38), false);
+            refresh.Click += delegate { FillPrograms(); };
+            p.Controls.Add(programBox);
+            p.Controls.Add(refresh);
+
+            p.Controls.Add(new Label { Text = "use this profile:", Location = new Point(0, 356), Size = new Size(250, 28) });
+            ruleProfileBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(252, 352), Width = 240, MaxDropDownItems = 15, Cursor = Cursors.Hand };
+            p.Controls.Add(ruleProfileBox);
+
+            var add = Ui.MakeButton("Add rule", new Rectangle(0, 400, 200, 44), true);
+            var remove = Ui.MakeButton("Remove selected", new Rectangle(212, 400, 200, 44), false);
+            add.Click += delegate
+            {
+                var exe = programBox.SelectedItem as string;
+                var prof = ruleProfileBox.SelectedItem as string;
+                if (exe == null || prof == null) { SetStatus("Pick a program and a profile first."); return; }
+                rules.RemoveAll(r => string.Equals(r.Exe, exe, StringComparison.OrdinalIgnoreCase));
+                rules.Add(new AutoRule { Exe = exe, ProfileName = prof });
+                SaveRules();
+                if (!chkAuto.Checked) chkAuto.Checked = true;
+                SetStatus("Rule added: " + exe + " uses \"" + prof + "\".");
+            };
+            remove.Click += delegate
+            {
+                var sel = rulesList.SelectedItem as AutoRule;
+                if (sel == null) return;
+                rules.Remove(sel);
+                if (activeRule == sel) EndAutoSwitch();
+                SaveRules();
+            };
+            p.Controls.Add(add);
+            p.Controls.Add(remove);
+
+            autoStatus = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 456), Size = new Size(650, 44) };
+            p.Controls.Add(autoStatus);
+        }
+
+        void FillPrograms()
+        {
+            var keep = programBox.SelectedItem as string;
+            var names = new List<string>();
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (proc.Id != ownPid && proc.MainWindowHandle != IntPtr.Zero && !string.IsNullOrEmpty(proc.MainWindowTitle))
+                        names.Add(proc.ProcessName + ".exe");
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+            foreach (var r in rules) names.Add(r.Exe);
+            programBox.BeginUpdate();
+            programBox.Items.Clear();
+            foreach (var n in names.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
+                programBox.Items.Add(n);
+            programBox.EndUpdate();
+            if (keep != null && programBox.Items.Contains(keep)) programBox.SelectedItem = keep;
+            else if (programBox.Items.Count > 0) programBox.SelectedIndex = 0;
+        }
+
+        void FillRuleProfiles()
+        {
+            if (ruleProfileBox == null) return;
+            var keep = ruleProfileBox.SelectedItem as string;
+            ruleProfileBox.BeginUpdate();
+            ruleProfileBox.Items.Clear();
+            foreach (var pr in profiles) ruleProfileBox.Items.Add(pr.Name);
+            foreach (var n in PresetNames) if (!ruleProfileBox.Items.Contains(n)) ruleProfileBox.Items.Add(n);
+            ruleProfileBox.EndUpdate();
+            if (keep != null && ruleProfileBox.Items.Contains(keep)) ruleProfileBox.SelectedItem = keep;
+            else if (ruleProfileBox.Items.Count > 0) ruleProfileBox.SelectedIndex = 0;
+        }
+
+        void SaveRules()
+        {
+            try { Store.SaveRules(rules); } catch { }
+            var sel = rulesList.SelectedItem;
+            rulesList.BeginUpdate();
+            rulesList.Items.Clear();
+            foreach (var r in rules) rulesList.Items.Add(r);
+            if (sel != null && rules.Contains((AutoRule)sel)) rulesList.SelectedItem = sel;
+            rulesList.EndUpdate();
+            UpdateAutoStatus();
+        }
+
+        MouseState FindProfileState(string name)
+        {
+            var pr = profiles.FirstOrDefault(x => x.Name == name);
+            if (pr != null) return pr.State.Clone();
+            if (PresetNames.Contains(name)) return MouseState.Preset(name);
+            return null;
+        }
+
+        void CheckAutoSwitch()
+        {
+            if (!chkAuto.Checked || rules.Count == 0) { EndAutoSwitch(); return; }
+            uint pid;
+            Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
+            if (pid == 0) return;
+            if (pid == ownPid) { EndAutoSwitch(); return; }
+            string exe;
+            try { using (var proc = Process.GetProcessById((int)pid)) exe = proc.ProcessName + ".exe"; }
+            catch { return; }
+            var rule = rules.FirstOrDefault(r => string.Equals(r.Exe, exe, StringComparison.OrdinalIgnoreCase));
+            if (rule == activeRule) return;
+            if (rule == null) { EndAutoSwitch(); return; }
+            var st = FindProfileState(rule.ProfileName);
+            if (st == null) return;
+            st.ApplyToWindows(false);
+            activeRule = rule;
+            tray.Text = "GearDeck - using " + Trim(rule.ProfileName, 40);
+            UpdateAutoStatus();
+        }
+
+        static string Trim(string s, int max) { return s.Length <= max ? s : s.Substring(0, max); }
+
+        void EndAutoSwitch()
+        {
+            if (activeRule == null) return;
+            activeRule = null;
+            ReadUI().ApplyToWindows(false);
+            tray.Text = "GearDeck";
+            UpdateAutoStatus();
+        }
+
+        void UpdateAutoStatus()
+        {
+            if (autoStatus == null) return;
+            if (!chkAuto.Checked) autoStatus.Text = "Auto switch is off.";
+            else if (rules.Count == 0) autoStatus.Text = "Add a rule: pick a program and a profile, then click \"Add rule\".";
+            else if (activeRule != null) autoStatus.Text = "Right now: using \"" + activeRule.ProfileName + "\" for " + activeRule.Exe + ".";
+            else autoStatus.Text = "Right now: your normal settings. Auto switch is watching " + rules.Count + (rules.Count == 1 ? " program." : " programs.");
+        }
+
+        // ---------------- DPI & polling rate page
+
+        void BuildDpiPage(Panel p)
+        {
+            AddTitle(p, "Measure DPI & polling rate");
+            p.Controls.Add(new Label
+            {
+                Text = "Check what your mouse really does. These numbers come from the mouse itself, before Windows speed or acceleration.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
+            });
+
+            testPad = new Panel { Bounds = new Rectangle(0, 86, 642, 150), BackColor = Ui.Surface, Cursor = Cursors.Cross };
+            testPad.Paint += PaintTestPad;
+            testPad.MouseDown += (s, e) =>
+            {
+                if (e.Button != MouseButtons.Left) return;
+                measuring = true; sumX = 0; sumY = 0;
+                dpiValue.Text = "Measuring...";
+                testPad.Invalidate();
+            };
+            testPad.MouseUp += (s, e) =>
+            {
+                if (!measuring) return;
+                measuring = false;
+                FinishDpiMeasure();
+                testPad.Invalidate();
+            };
+            p.Controls.Add(testPad);
+
+            pollValue = AddCard(p, "Polling rate", 0, 250);
+            dpiValue = AddCard(p, "Your mouse DPI", 330, 250);
+            pollValue.Text = "Move the mouse";
+            dpiValue.Text = "Not measured";
+
+            p.Controls.Add(new Label { Text = "Distance I'll move:", Location = new Point(0, 356), Size = new Size(170, 28) });
+            string[] dists = { "5 cm", "10 cm", "4 inches" };
+            double[] inches = { 5 / 2.54, 10 / 2.54, 4 };
+            distanceBtns = new Button[3];
+            for (int i = 0; i < 3; i++)
+            {
+                int idx = i;
+                var b = Ui.MakeButton(dists[i], new Rectangle(172 + i * 104, 350, 96, 38), false);
+                b.Click += delegate
+                {
+                    distanceInches = inches[idx];
+                    HighlightDistance(idx);
+                    testPad.Invalidate();
+                };
+                distanceBtns[i] = b;
+                p.Controls.Add(b);
+            }
+            HighlightDistance(1);
+
+            effectiveLabel = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 404), Size = new Size(650, 40) };
+            p.Controls.Add(effectiveLabel);
+
+            p.Controls.Add(new Label { Text = "If I set my mouse to", Location = new Point(0, 466), Size = new Size(166, 28) });
+            newDpiBox = new NumberBox { Minimum = 100, Maximum = 32000, Increment = 100, Value = 1600, Location = new Point(168, 460), Width = 130 };
+            newDpiBox.ValueChanged += delegate { UpdateDpiInfo(); };
+            p.Controls.Add(newDpiBox);
+            calcResult = new Label { Location = new Point(308, 466), Size = new Size(170, 28), AutoEllipsis = true };
+            p.Controls.Add(calcResult);
+            useSpeedBtn = Ui.MakeButton("Use it", new Rectangle(482, 458, 160, 42), true);
+            useSpeedBtn.Click += delegate
+            {
+                if (suggestedSpeed > 0) speed.Value = suggestedSpeed;
+            };
+            p.Controls.Add(useSpeedBtn);
+
+            pollTimer = new System.Windows.Forms.Timer { Interval = 250 };
+            pollTimer.Tick += delegate { UpdatePollRate(); };
+            pollTimer.Start();
+        }
+
+        void RunInBackground(Action work, Action done)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { work(); } catch { }
+                try { if (IsHandleCreated && !IsDisposed) BeginInvoke(done); } catch { }
+            });
+        }
+
+        int lastSearchTick = int.MinValue / 2;
+
+        void StartLogiSearch()
+        {
+            if (logi != null || logiSearching) return;
+            if (Environment.TickCount - lastSearchTick < 4000) return;
+            lastSearchTick = Environment.TickCount;
+            logiSearching = true;
+            if (logiPorts != null) { foreach (var port in logiPorts) port.Dispose(); logiPorts = null; }
+            rateLabel.Text = "Polling rate: ...";
+            List<HidppPort> ports = null;
+            LogiMouse found = null;
+            int current = 0;
+            bool onboard = false;
+            int dpi = 0;
+            RunInBackground(() =>
+            {
+                lock (logiLock)
+                {
+                    ports = HidppPort.OpenAll();
+                    found = LogiMouse.FindAll(ports, null, true).FirstOrDefault();
+                    if (found != null)
+                    {
+                        current = found.GetRate();
+                        onboard = found.InOnboardMode;
+                        try { if (found.HasDpi) dpi = found.GetDpi(); } catch { }
+                    }
+                }
+            }, () =>
+            {
+                logiSearching = false;
+                logiPorts = ports;
+                logi = found;
+                if (logi == null)
+                {
+                    rateLabel.Text = "Polling rate:";
+                    foreach (var b in rateBtns) { b.Enabled = false; b.BackColor = Ui.Gray; }
+                    bool logitech = ports != null && ports.Count > 0;
+                    SetStatus(logitech
+                        ? "Your Logitech mouse didn't answer - it may be asleep. Move it over the box below and the buttons will turn on."
+                        : "This app can change the polling rate on Logitech mice.");
+                    return;
+                }
+                mouseLabel.Text = "Your mouse: " + logi;
+                navButtons[0].Sub = logi.ToString(); navButtons[0].Invalidate();
+                rateLabel.Text = "Polling rate:";
+                UpdateRateButtons(current);
+                UpdateOnboardButton(onboard);
+                if (logi.HasDpi)
+                {
+                    dpiBox.Minimum = logi.DpiMin;
+                    dpiBox.Maximum = logi.DpiMax;
+                }
+                UpdateDpiButtons(dpi);
+                if (dpi > 0 && measuredDpi == 0)
+                {
+                    measuredDpi = dpi;
+                    dpiValue.Text = dpi + " DPI (from mouse)";
+                    UpdateDpiInfo();
+                }
+                int saved = Store.PollRate;
+                int savedDpi = Store.MouseDpi;
+                if (saved > 0 && current > 0 && saved != current && logi.Rates.Contains(saved))
+                    SetPollRate(saved); // the mouse reset (e.g. turned off and on): put the chosen rate back
+                else if (savedDpi > 0 && dpi > 0 && savedDpi != dpi && logi.HasDpi)
+                    SetMouseDpi(savedDpi);
+            });
+        }
+
+        void UpdateRateButtons(int current)
+        {
+            foreach (var b in rateBtns)
+            {
+                int hz = (int)b.Tag;
+                bool ok = logi != null && logi.Rates.Contains(hz) && !rateBusy;
+                bool on = hz == current;
+                b.Enabled = ok;
+                b.BackColor = on ? Ui.Accent : (ok ? Ui.ButtonBg : Ui.Gray);
+                b.ForeColor = on ? Color.White : Ui.ButtonText;
+                b.FlatAppearance.BorderColor = on ? Ui.Accent : Ui.Border;
+                b.Font = on ? new Font("Segoe UI", 9.5F, FontStyle.Bold) : Ui.Small;
+            }
+            if (current > 0) rateLabel.Text = "Polling rate:";
+            if (current > 0) rateNow.Text = "Now: " + current + " Hz";
+        }
+
+        void UpdateDpiButtons(int current)
+        {
+            bool ok = logi != null && logi.HasDpi && !rateBusy;
+            foreach (var b in dpiBtns)
+            {
+                int d = (int)b.Tag;
+                bool fits = ok && d >= logi.DpiMin && d <= logi.DpiMax;
+                bool on = d == current;
+                b.Enabled = fits;
+                b.BackColor = on ? Ui.Accent : (fits ? Ui.ButtonBg : Ui.Gray);
+                b.ForeColor = on ? Color.White : Ui.ButtonText;
+                b.Font = on ? new Font("Segoe UI", 9.5F, FontStyle.Bold) : Ui.Small;
+            }
+            dpiBox.Enabled = dpiSetBtn.Enabled = ok;
+            if (current > 0)
+            {
+                dpiNow.Text = "Now: " + current + " DPI";
+                if (current >= dpiBox.Minimum && current <= dpiBox.Maximum) dpiBox.Value = current;
+            }
+        }
+
+        void SetMouseDpi(int dpi)
+        {
+            if (logi == null || !logi.HasDpi || rateBusy) return;
+            dpi = logi.SnapDpi(dpi);
+            rateBusy = true;
+            UpdateDpiButtons(0);
+            UpdateRateButtons(0);
+            SetStatus("Setting your mouse to " + dpi + " DPI...");
+            int now = 0, hz = 0;
+            string error = null;
+            RunInBackground(() =>
+            {
+                lock (logiLock)
+                {
+                    try
+                    {
+                        logi.SetDpi(dpi);
+                        Thread.Sleep(150);
+                        now = logi.GetDpi();
+                        hz = logi.GetRate();
+                    }
+                    catch (HidppException ex) { error = "Your mouse said no (error " + ex.Code + "). If Logitech G HUB is open, close it and try again."; }
+                    catch (Exception ex) { error = "Could not change it: " + ex.Message; }
+                }
+            }, () =>
+            {
+                rateBusy = false;
+                UpdateDpiButtons(now);
+                UpdateRateButtons(hz);
+                if (error != null) { SetStatus(error); return; }
+                if (now == dpi)
+                {
+                    try { Store.MouseDpi = dpi; } catch { }
+                    measuredDpi = dpi;
+                    dpiValue.Text = dpi + " DPI (set here)";
+                    UpdateOnboardButton(false);
+                    UpdateDpiInfo();
+                    SetStatus("Your mouse is now at " + dpi + " DPI. (\"Back to onboard memory\" undoes it.)");
+                }
+                else SetStatus("The mouse is still at " + (now > 0 ? now + " DPI" : "an unknown DPI") + ". It may be asleep: move it and try again.");
+            });
+        }
+
+        void SetPollRate(int hz)
+        {
+            if (logi == null || rateBusy) return;
+            rateBusy = true;
+            UpdateRateButtons(0);
+            SetStatus("Setting the polling rate to " + hz + " Hz...");
+            int now = 0;
+            string error = null;
+            RunInBackground(() =>
+            {
+                lock (logiLock)
+                {
+                    try
+                    {
+                        logi.SetRate(hz);
+                        Thread.Sleep(200);
+                        now = logi.GetRate();
+                    }
+                    catch (HidppException ex)
+                    {
+                        error = "Your mouse said no (error " + ex.Code + "). If Logitech G HUB is open, close it or set the rate there.";
+                    }
+                    catch (Exception ex) { error = "Could not change it: " + ex.Message; }
+                }
+            }, () =>
+            {
+                rateBusy = false;
+                UpdateRateButtons(now);
+                if (error != null) { SetStatus(error); return; }
+                if (now == hz)
+                {
+                    try { Store.PollRate = hz; } catch { }
+                    UpdateOnboardButton(false);
+                    SetStatus("Polling rate is now " + hz + " Hz. Move the mouse over the box below to check it. (\"Back to onboard memory\" undoes it.)");
+                }
+                else SetStatus("The mouse is still at " + (now > 0 ? now + " Hz" : "an unknown rate") + ". It may be asleep: move it and try again.");
+            });
+        }
+
+        void UpdateOnboardButton(bool onboard)
+        {
+            if (logi == null || !logi.HasOnboardMemory) return;
+            softwareBtn.Text = onboard ? "Using onboard memory" : "Back to onboard memory";
+            softwareBtn.Enabled = !onboard && !rateBusy;
+        }
+
+        void RestoreOnboard()
+        {
+            if (logi == null || rateBusy) return;
+            rateBusy = true;
+            softwareBtn.Enabled = false;
+            UpdateRateButtons(0);
+            SetStatus("Switching your mouse back to its onboard memory...");
+            int now = 0, restoredDpi = 0;
+            bool onboard = false;
+            RunInBackground(() =>
+            {
+                lock (logiLock)
+                {
+                    try
+                    {
+                        logi.UseOnboardMemory();
+                        Thread.Sleep(200);
+                        now = logi.GetRate();
+                        onboard = logi.InOnboardMode;
+                        try { if (logi.HasDpi) restoredDpi = logi.GetDpi(); } catch { }
+                    }
+                    catch { }
+                }
+            }, () =>
+            {
+                rateBusy = false;
+                UpdateRateButtons(now);
+                UpdateDpiButtons(restoredDpi);
+                UpdateOnboardButton(onboard);
+                if (onboard)
+                {
+                    try { Store.PollRate = 0; Store.MouseDpi = 0; } catch { }
+                    SetStatus("Your mouse is back on its onboard memory (its own saved settings)" + (now > 0 ? ", at " + now + " Hz." : "."));
+                }
+                else SetStatus("The mouse didn't switch back. It may be asleep: move it and try again.");
+            });
+        }
+
+        // Puts the chosen polling rate back if the mouse reset it (for example after being switched off).
+        void CheckSavedPollRate()
+        {
+            int saved = Store.PollRate;
+            if ((saved <= 0 && Store.MouseDpi <= 0) || rateBusy || logiSearching) return;
+            if (logi == null) { StartLogiSearch(); return; }
+            int now = 0;
+            int savedDpi = Store.MouseDpi, dpiNowVal = 0;
+            RunInBackground(() => { lock (logiLock) { try { now = logi.GetRate(); if (savedDpi > 0 && logi.HasDpi) dpiNowVal = logi.GetDpi(); } catch { } } }, () =>
+            {
+                if (saved > 0 && now > 0 && now != saved && !rateBusy) SetPollRate(saved);
+                else if (dpiNowVal > 0 && dpiNowVal != savedDpi && !rateBusy) SetMouseDpi(savedDpi);
+                else if (now > 0) UpdateRateButtons(now);
+            });
+        }
+
+        Label AddCard(Panel p, string title, int x, int y)
+        {
+            var card = new Panel { Bounds = new Rectangle(x, y, 312, 80), BackColor = Ui.AccentLight };
+            card.Controls.Add(new Label { Text = title, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 8), Size = new Size(290, 22) });
+            var v = new Label { Font = Ui.PageTitle, ForeColor = Ui.Accent, Location = new Point(12, 32), Size = new Size(292, 40) };
+            card.Controls.Add(v);
+            p.Controls.Add(card);
+            return v;
+        }
+
+        void HighlightDistance(int idx)
+        {
+            for (int i = 0; i < distanceBtns.Length; i++)
+            {
+                distanceBtns[i].BackColor = i == idx ? Ui.Accent : Ui.ButtonBg;
+                distanceBtns[i].ForeColor = i == idx ? Color.White : Ui.ButtonText;
+            }
+        }
+
+        void PaintTestPad(object sender, PaintEventArgs e)
+        {
+            var r = testPad.ClientRectangle;
+            using (var pen = new Pen(Ui.Border) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash })
+                e.Graphics.DrawRectangle(pen, 0, 0, r.Width - 1, r.Height - 1);
+            string dist = Math.Abs(distanceInches - 4) < 0.01 ? "4 inches" : Math.Round(distanceInches * 2.54) + " cm";
+            string text = measuring
+                ? "Keep holding... move exactly " + dist + ", then let go."
+                : "Polling rate: move your mouse fast in circles over this box.\n\n" +
+                  "DPI: put a ruler next to your mouse. Hold the left button here,\nmove the mouse exactly " + dist + " in a straight line, then let go.";
+            TextRenderer.DrawText(e.Graphics, text, measuring ? Ui.Bold : Ui.Base, r, measuring ? Ui.Accent : Ui.BodyText,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+        }
+
+        void RefreshMouseInfo()
+        {
+            var mice = MouseDevice.Find();
+            if (mice.Count == 0)
+            {
+                mouseLabel.Text = "Your mouse: could not tell the brand";
+                softwareName = null;
+                softwareBtn.Text = "Find mouse software";
+                return;
+            }
+            var best = mice.FirstOrDefault(m => m.Brand != "Unknown brand") ?? mice[0];
+            mouseLabel.Text = "Your mouse: " + best;
+            softwareName = best.Brand == "Unknown brand" ? null : best.Software;
+            softwareBtn.Text = softwareName == null ? "Find mouse software" : "Get " + softwareName;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            SetDarkTitleBar();
+            var dev = new[] { new Native.RAWINPUTDEVICE { UsagePage = 1, Usage = 2, Flags = 0, Target = Handle } };
+            Native.RegisterRawInputDevices(dev, 1, (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE)));
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x00FF) OnRawInput(m.LParam); // WM_INPUT
+            if (m.Msg == 0x0219 && pages != null) CheckDevicesSoon();   // WM_DEVICECHANGE: something was plugged in or out
+            base.WndProc(ref m);
+        }
+
+        void OnRawInput(IntPtr hRaw)
+        {
+            uint headerSize = (uint)(8 + 2 * IntPtr.Size);
+            uint size = 256;
+            if (Native.GetRawInputData(hRaw, 0x10000003, rawBuffer, ref size, headerSize) == unchecked((uint)-1)) return;
+            if (Marshal.ReadInt32(rawBuffer, 0) != 0) return;            // not a mouse
+            int off = (int)headerSize;
+            if ((Marshal.ReadInt16(rawBuffer, off) & 1) != 0) return;   // absolute (tablet / remote desktop)
+            int dx = Marshal.ReadInt32(rawBuffer, off + 12);
+            int dy = Marshal.ReadInt32(rawBuffer, off + 16);
+            if (dx == 0 && dy == 0) return;
+
+            if (measuring) { sumX += dx; sumY += dy; }
+
+            if (pages == null) return;
+            if ((pages[PageHw].Visible || pages[PageDpi].Visible) && logi == null && !logiSearching && logiPorts != null && logiPorts.Count > 0)
+                StartLogiSearch(); // the mouse is moving, so it's awake now: try again
+            if (!pages[PageDpi].Visible) return;
+            double now = clock.Elapsed.TotalMilliseconds;
+            var padRect = testPad.RectangleToScreen(testPad.ClientRectangle);
+            if (padRect.Contains(Cursor.Position) && lastEventMs >= 0)
+            {
+                double gap = now - lastEventMs;
+                if (gap < 20)
+                {
+                    intervals.Add(gap);
+                    if (intervals.Count > 400) intervals.RemoveRange(0, intervals.Count - 400);
+                    lastMoveMs = now;
+                }
+            }
+            lastEventMs = now;
+        }
+
+        void UpdatePollRate()
+        {
+            if (pages == null || !pages[PageDpi].Visible) return;
+            double now = clock.Elapsed.TotalMilliseconds;
+            if (now - lastMoveMs > 1500) { intervals.Clear(); return; }
+            if (intervals.Count < 50) return;
+            var sorted = intervals.OrderBy(x => x).ToList();
+            double median = sorted[sorted.Count / 2];
+            if (median <= 0) return;
+            double hz = 1000.0 / median;
+            int[] common = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+            int nearest = common.OrderBy(c => Math.Abs(c - hz)).First();
+            pollValue.Text = Math.Abs(nearest - hz) / nearest < 0.2 ? "≈ " + nearest + " Hz" : "≈ " + (int)Math.Round(hz) + " Hz";
+        }
+
+        void FinishDpiMeasure()
+        {
+            double counts = Math.Sqrt((double)sumX * sumX + (double)sumY * sumY);
+            if (counts < 100)
+            {
+                dpiValue.Text = "Move further";
+                return;
+            }
+            int dpi = (int)Math.Round(counts / distanceInches);
+            dpiTries.Add(dpi);
+            if (dpiTries.Count > 3) dpiTries.RemoveAt(0);
+            double avg = dpiTries.Average();
+            measuredDpi = (int)(Math.Round(avg / 50) * 50);
+            dpiValue.Text = "≈ " + measuredDpi + " DPI";
+            SetStatus(dpiTries.Count < 3
+                ? "This try: " + dpi + " DPI. Do it " + (3 - dpiTries.Count) + " more time(s) for a more exact average."
+                : "This try: " + dpi + " DPI. Average of your last 3 tries: " + (int)Math.Round(avg) + " DPI.");
+            UpdateDpiInfo();
+        }
+
+        void UpdateDpiInfo()
+        {
+            if (effectiveLabel == null) return;
+            int sp = speed.Value;
+            double mult = MouseState.SpeedMultiplier[sp];
+            if (measuredDpi <= 0)
+            {
+                effectiveLabel.Text = "Pointer speed " + sp + " multiplies your DPI by " + mult + ". Measure your DPI to see your effective DPI.";
+                calcResult.Text = "measure DPI first";
+                useSpeedBtn.Enabled = false;
+                useSpeedBtn.BackColor = Ui.Gray;
+                return;
+            }
+            double effective = measuredDpi * mult;
+            effectiveLabel.Text = "Effective DPI: " + measuredDpi + " DPI × " + mult + " (speed " + sp + ") = " + (int)Math.Round(effective) +
+                (chkPrecision.Checked ? "   (acceleration is on, so it changes with how fast you move)" : "");
+            double want = effective / (double)newDpiBox.Value;
+            int best = 1;
+            for (int i = 1; i <= 20; i++)
+                if (Math.Abs(MouseState.SpeedMultiplier[i] - want) < Math.Abs(MouseState.SpeedMultiplier[best] - want)) best = i;
+            suggestedSpeed = best;
+            calcResult.Text = "DPI, use speed " + best;
+            bool differs = best != sp;
+            useSpeedBtn.Enabled = differs;
+            useSpeedBtn.BackColor = differs ? Ui.Accent : Ui.Gray;
+            useSpeedBtn.Text = differs ? "Use speed " + best : "Already set";
+        }
+
+        // ---------------- More settings page
+
+        void BuildMorePage(Panel p)
+        {
+            AddTitle(p, "More settings");
+            hover = new SliderRow("Hover time before tooltips appear", "Quicker", "Slower", 2, 30, v => (v * 50) + " ms") { Location = new Point(0, 44) };
+            dblArea = new SliderRow("Double-click area (how far apart 2 clicks can be)", "Smaller", "Bigger", 2, 30, v => v + " px") { Location = new Point(0, 140) };
+            drag = new SliderRow("Drag distance (how far to move before dragging starts)", "Shorter", "Longer", 2, 30, v => v + " px") { Location = new Point(0, 236) };
+            p.Controls.Add(hover);
+            p.Controls.Add(dblArea);
+            p.Controls.Add(drag);
+            chkFocus = MakeToggle(p, "Activate a window by hovering over it", "Windows come to the front when you rest the pointer on them, without clicking.", 338);
+            chkShadow = MakeToggle(p, "Pointer shadow", "Shows a small shadow under the pointer.", 394);
+            chkScrollInactive = MakeToggle(p, "Scroll windows when I hover over them", "The wheel scrolls whatever window is under the pointer, even if you haven't clicked it.", 450);
+        }
+
+        static void AddTitle(Panel p, string text)
+        {
+            p.Controls.Add(new Label { Text = text, Font = Ui.PageTitle, AutoSize = true, Location = new Point(0, 0), UseMnemonic = false });
+        }
+
+        CheckBox MakeToggle(Panel page, string title, string desc, int y)
+        {
+            var c = new ToggleSwitch { Text = title, Font = Ui.Bold, Location = new Point(0, y), Size = new Size(640, 28) };
+            var d = new Label { Text = desc, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(52, y + 28), Size = new Size(600, 22), Cursor = Cursors.Hand, UseMnemonic = false };
+            d.Click += delegate { if (c.Enabled) c.Checked = !c.Checked; };
+            page.Controls.Add(c);
+            page.Controls.Add(d);
+            return c;
+        }
+
+        void BuildPointerPage(Panel p)
+        {
+            AddTitle(p, "Pointer");
+            speed = new SliderRow("Pointer speed", "Slower", "Faster", 1, 20, v => v + " / 20") { Location = new Point(0, 48) };
+            p.Controls.Add(speed);
+            chkPrecision = MakeToggle(p, "Enhance pointer precision", "Mouse acceleration: quick moves go further. Turn off for steadier, more exact aiming.", 170);
+            chkTrails = MakeToggle(p, "Show pointer trails", "Leaves a short trail behind the pointer so it is easier to see.", 226);
+            chkVanish = MakeToggle(p, "Hide pointer while typing", "The pointer disappears while you type and comes back when you move the mouse.", 282);
+            chkSonar = MakeToggle(p, "Show where the pointer is when I press Ctrl", "Circles appear around the pointer when you press and let go of the Ctrl key.", 338);
+            chkSnap = MakeToggle(p, "Jump to the default button in new windows", "The pointer moves onto the OK button when a dialog box opens.", 394);
+            var size = Ui.MakeButton("Pointer size and color...", new Rectangle(0, 458, 280, 44), false);
+            size.Click += delegate { OpenUri("ms-settings:easeofaccess-mousepointer"); };
+            p.Controls.Add(size);
+        }
+
+        void BuildClickingPage(Panel p)
+        {
+            AddTitle(p, "Clicking");
+            dbl = new SliderRow("Double-click speed", "Slower", "Faster", 1, 15, v => (950 - 50 * v) + " ms") { Location = new Point(0, 48) };
+            p.Controls.Add(dbl);
+            testBox = new Label
+            {
+                Text = "Double-click here to test", TextAlign = ContentAlignment.MiddleCenter, Font = Ui.Bold,
+                Bounds = new Rectangle(0, 166, 640, 64), BackColor = Ui.AccentLight, Cursor = Cursors.Hand
+            };
+            testBox.DoubleClick += delegate
+            {
+                testOn = !testOn;
+                testBox.BackColor = testOn ? Ui.GoodBg : Ui.AccentLight;
+                testBox.Text = testOn ? "It worked! Double-click again to switch it back." : "It worked! Double-click to test again.";
+            };
+            p.Controls.Add(testBox);
+            chkSwap = MakeToggle(p, "Left-handed mode (swap buttons)", "Your right button becomes the main click. Untick it with your right button to switch back.", 252);
+            chkClickLock = MakeToggle(p, "ClickLock", "Hold the button for a moment to lock it, then drag without holding. Click again to let go.", 308);
+            var win = Ui.MakeButton("More Windows mouse settings...", new Rectangle(0, 458, 320, 44), false);
+            win.Click += delegate { OpenUri("ms-settings:mousetouchpad"); };
+            p.Controls.Add(win);
+        }
+
+        void BuildScrollingPage(Panel p)
+        {
+            AddTitle(p, "Scrolling");
+            wheel = new SliderRow("Scroll wheel: lines per notch", "Fewer", "More", 1, 20, v => v == 1 ? "1 line" : v + " lines") { Location = new Point(0, 48) };
+            hwheel = new SliderRow("Sideways scroll: characters per tilt", "Fewer", "More", 1, 20, v => v == 1 ? "1 char" : v + " chars") { Location = new Point(0, 166) };
+            p.Controls.Add(wheel);
+            p.Controls.Add(hwheel);
+            p.Controls.Add(new Label { Text = "Try it: scroll in the box below.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 284), Size = new Size(640, 22) });
+            var sb = new StringBuilder();
+            for (int i = 1; i <= 150; i++)
+                sb.AppendLine("Line " + i + "   -   scroll up and down here to feel your new setting.   " + new string('.', 60) + "   end of line " + i);
+            var box = new TextBox
+            {
+                Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false,
+                Bounds = new Rectangle(0, 310, 640, 192), BackColor = Ui.Input, Text = sb.ToString()
+            };
+            p.Controls.Add(box);
+        }
+
+        void BuildProfilesPage(Panel p)
+        {
+            AddTitle(p, "Profiles");
+            p.Controls.Add(new Label { Text = "Quick presets", Font = Ui.Bold, Location = new Point(0, 46), Size = new Size(300, 26) });
+            string[] presets = { "Windows default", "Gaming", "Slow & steady", "Fast", "Left-handed" };
+            for (int i = 0; i < presets.Length; i++)
+            {
+                string name = presets[i];
+                var b = Ui.MakeButton(name, new Rectangle(i * 129, 76, 123, 42), false);
+                b.Font = new Font("Segoe UI", 9.5F);
+                b.Click += delegate { Preview(MouseState.Preset(name), name); };
+                p.Controls.Add(b);
+            }
+
+            p.Controls.Add(new Label { Text = "My profiles", Font = Ui.Bold, Location = new Point(0, 136), Size = new Size(300, 26) });
+            profileList = new ListBox
+            {
+                Bounds = new Rectangle(0, 166, 430, 290), DrawMode = DrawMode.OwnerDrawFixed,
+                ItemHeight = Ui.Bold.Height + Ui.Small.Height + 16, IntegralHeight = false, Cursor = Cursors.Hand
+            };
+            profileList.DrawItem += DrawProfile;
+            profileList.SelectedIndexChanged += delegate { UpdateProfileButtons(); };
+            profileList.DoubleClick += delegate { UseSelectedProfile(); };
+            p.Controls.Add(profileList);
+
+            useBtn = Ui.MakeButton("Use selected", new Rectangle(446, 166, 196, 44), true);
+            saveNewBtn = Ui.MakeButton("Save current as new", new Rectangle(446, 216, 196, 44), false);
+            updateBtn = Ui.MakeButton("Update selected", new Rectangle(446, 266, 196, 44), false);
+            renameBtn = Ui.MakeButton("Rename...", new Rectangle(446, 316, 196, 44), false);
+            deleteBtn = Ui.MakeButton("Delete", new Rectangle(446, 366, 196, 44), false);
+            deleteBtn.ForeColor = Ui.Danger;
+            p.Controls.AddRange(new Control[] { useBtn, saveNewBtn, updateBtn, renameBtn, deleteBtn });
+            p.Controls.Add(new Label { Text = "Double-click a profile to use it. Profiles are also in the tray icon menu, next to the clock.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 462), Size = new Size(650, 40) });
+
+            useBtn.Click += delegate { UseSelectedProfile(); };
+            saveNewBtn.Click += delegate { SaveNewProfile(); };
+            updateBtn.Click += delegate
+            {
+                var sel = profileList.SelectedItem as Profile;
+                if (sel == null) return;
+                sel.State = ReadUI();
+                SaveProfiles();
+                SetStatus("Updated \"" + sel.Name + "\" with the settings on screen.");
+            };
+            renameBtn.Click += delegate
+            {
+                var sel = profileList.SelectedItem as Profile;
+                if (sel == null) return;
+                var name = AskName(sel.Name);
+                if (string.IsNullOrEmpty(name)) return;
+                foreach (var r in rules.Where(r => r.ProfileName == sel.Name)) r.ProfileName = name;
+                sel.Name = name;
+                SaveProfiles();
+                SaveRules();
+                SetStatus("Renamed to \"" + name + "\".");
+            };
+            deleteBtn.Click += delegate
+            {
+                var sel = profileList.SelectedItem as Profile;
+                if (sel == null) return;
+                if (MessageBox.Show(this, "Delete the profile \"" + sel.Name + "\"?", "GearDeck", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                profiles.Remove(sel);
+                SaveProfiles();
+                SetStatus("Deleted \"" + sel.Name + "\".");
+            };
+        }
+
+        void BuildAppPage(Panel p)
+        {
+            AddTitle(p, "App");
+            installInfo = new Label { Location = new Point(0, 46), Size = new Size(650, 50) };
+            installBtn = Ui.MakeButton("Install on this PC", new Rectangle(0, 100, 240, 46), true);
+            uninstallBtn = Ui.MakeButton("Remove from this PC", new Rectangle(254, 100, 240, 46), false);
+            p.Controls.AddRange(new Control[] { installInfo, installBtn, uninstallBtn });
+            installBtn.Click += delegate { DoInstall(); };
+            uninstallBtn.Click += delegate { DoUninstall(); };
+
+            chkStartup = MakeToggle(p, "Start with Windows", "Runs quietly in the tray next to the clock, so you can switch profiles fast. (Install first.)", 172);
+            chkTray = MakeToggle(p, "Keep running in the tray when I close the window", "Closing the window hides it next to the clock instead of quitting.", 228);
+            chkStartup.CheckedChanged += delegate
+            {
+                if (loading) return;
+                try { Store.StartWithWindows = chkStartup.Checked; }
+                catch (Exception ex) { MessageBox.Show(this, "Could not change this: " + ex.Message, "GearDeck"); }
+                RefreshAppPage();
+            };
+            chkTray.CheckedChanged += delegate
+            {
+                if (loading) return;
+                try { Store.TrayMode = chkTray.Checked; } catch { }
+            };
+
+            p.Controls.Add(new Label { Text = "Light or dark", Font = Ui.Bold, Location = new Point(0, 290), Size = new Size(300, 26) });
+            modeBtns = new Button[Ui.ModeNames.Length];
+            for (int i = 0; i < modeBtns.Length; i++)
+            {
+                var b = Ui.MakeButton(Ui.ModeNames[i], new Rectangle(i * 172, 318, 160, 42), false);
+                int idx = i;
+                b.Click += delegate { ChangeMode(idx); };
+                modeBtns[i] = b;
+                p.Controls.Add(b);
+            }
+
+            p.Controls.Add(new Label { Text = "App color", Font = Ui.Bold, Location = new Point(0, 372), Size = new Size(300, 26) });
+            colorWheel = new ColorWheel { Bounds = new Rectangle(0, 400, 132, 132) };
+            colorWheel.SetColor(Ui.Accent);
+            colorBar = new BrightBar { Wheel = colorWheel, Bounds = new Rectangle(156, 450, 380, 30) };
+            colorText = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(164, 488), Size = new Size(480, 26), UseMnemonic = false };
+            colorWheel.Changing += delegate { colorBar.Invalidate(); ShowPickedColor(false); };
+            colorBar.Changing += delegate { ShowPickedColor(false); };
+            colorWheel.Picked += delegate { UseWheelColor(); };
+            colorBar.Picked += delegate { UseWheelColor(); };
+            p.Controls.AddRange(new Control[] { colorWheel, colorBar, colorText });
+
+            swatches = new ThemeSwatch[Ui.ThemeNames.Length];
+            var tips = new ToolTip();
+            for (int i = 0; i < swatches.Length; i++)
+            {
+                var sw = new ThemeSwatch { Index = i, Bounds = new Rectangle(160 + i * 46, 400, 42, 42), Selected = i == Ui.Theme };
+                int idx = i;
+                sw.Click += delegate { ChangeTheme(idx); };
+                tips.SetToolTip(sw, Ui.ThemeNames[i]);
+                swatches[i] = sw;
+                p.Controls.Add(sw);
+            }
+            ShowPickedColor(true);
+
+            var quit = Ui.MakeButton("Quit GearDeck", new Rectangle(0, 544, 200, 34), false);
+            quit.Click += delegate { QuitApp(); };
+            p.Controls.Add(quit);
+            appUpdateBtn = Ui.MakeButton("Check for updates", new Rectangle(212, 544, 200, 34), false);
+            appUpdateBtn.Click += delegate { if (updateReady) { RestartAfterExit = true; QuitApp(); } else CheckUpdates(true); };
+            p.Controls.Add(appUpdateBtn);
+            versionLabel = new Label { Text = "Version " + Updater.Version, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(424, 552), Size = new Size(226, 24), UseMnemonic = false };
+            p.Controls.Add(versionLabel);
+            publishBtn = Ui.MakeButton("Publish update", new Rectangle(508, 100, 142, 46), false);
+            publishBtn.Visible = false;
+            publishBtn.Click += delegate { DoPublish(); };
+            p.Controls.Add(publishBtn);
+        }
+
+        // ---------------- publishing (only on the PC that makes GearDeck)
+        Button publishBtn;
+        bool publishing;
+
+        static string PublishScript
+        {
+            get
+            {
+                string dir = Store.PublishDir;
+                if (string.IsNullOrEmpty(dir)) return null;
+                string s = Path.Combine(dir, "Publish-GearDeck.ps1");
+                return File.Exists(s) && File.Exists(Path.Combine(dir, "GearDeck.cs")) ? s : null;
+            }
+        }
+
+        void DoPublish()
+        {
+            string script = PublishScript;
+            if (script == null || publishing) return;
+            string code = File.ReadAllText(Path.Combine(Path.GetDirectoryName(script), "GearDeck.cs"));
+            var vm = Regex.Match(code, "public const string Version = \"([0-9.]+)\";");
+            var wm = Regex.Match(code, "public const string WhatsNew = \"((?:[^\"\\\\]|\\\\.)*)\";");
+            string ver = vm.Success ? vm.Groups[1].Value : "?";
+            string notes = wm.Success ? Regex.Unescape(wm.Groups[1].Value) : "";
+            if (MessageBox.Show(this, "Send GearDeck " + ver + " to everyone who has GearDeck?\n\nWhat's new:\n" + notes,
+                    "Publish update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            publishing = true;
+            publishBtn.Enabled = false;
+            publishBtn.Text = "Publishing...";
+            SetStatus("Sending GearDeck " + ver + " to everyone. This takes about a minute...");
+            var output = new StringBuilder();
+            int exit = -1;
+            RunInBackground(() =>
+            {
+                var psi = new ProcessStartInfo(Store.PowerShellExe, "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\"")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                    WorkingDirectory = Path.GetDirectoryName(script)
+                };
+                using (var pr = Process.Start(psi))
+                {
+                    pr.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (output) output.AppendLine(e.Data); };
+                    pr.BeginErrorReadLine();
+                    string o = pr.StandardOutput.ReadToEnd();
+                    pr.WaitForExit();
+                    lock (output) output.Insert(0, o);
+                    exit = pr.ExitCode;
+                }
+            }, () =>
+            {
+                publishing = false;
+                publishBtn.Enabled = true;
+                publishBtn.Text = "Publish update";
+                string text = output.ToString();
+                if (exit == 0 && text.Contains("released"))
+                {
+                    SetStatus("GearDeck " + ver + " is out. Copies update within a few hours, or right away with \"Check for updates\".");
+                    MessageBox.Show(this, "GearDeck " + ver + " is published.\n\nEveryone's GearDeck picks it up within a few hours, or right away with App → Check for updates.\n\nDownload link:\nhttps://github.com/zythe27/GearDeck/releases/latest/download/GearDeck.zip",
+                        "Published", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                else
+                {
+                    var lines = text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
+                    string why = string.Join("\n", lines.Skip(Math.Max(0, lines.Length - 6)).ToArray());
+                    if (text.Contains("GitHub already has version")) why = "GitHub already has version " + ver + " or newer. Ask Claude to make a new version first.";
+                    SetStatus("Publishing didn't finish.");
+                    MessageBox.Show(this, "Publishing didn't finish. Nothing new was sent.\n\n" + why, "Publish update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            });
+        }
+
+        // ---------------- updates
+        Button appUpdateBtn;
+        Label versionLabel;
+        bool updateReady, updateChecking;
+        public bool RestartAfterExit;
+        System.Windows.Forms.Timer updateTimer;
+
+        void StartUpdateTimer()
+        {
+            updateTimer = new System.Windows.Forms.Timer { Interval = 15000 };
+            updateTimer.Tick += delegate { updateTimer.Interval = 6 * 3600 * 1000; if (Store.AutoUpdate) CheckUpdates(false); };
+            updateTimer.Start();
+        }
+
+        void CheckUpdates(bool manual)
+        {
+            if (updateChecking || updateReady) return;
+            if (Updater.Feed == null) { if (manual) SetStatus("Updates aren't set up for this copy yet."); return; }
+            updateChecking = true;
+            if (manual) { appUpdateBtn.Enabled = false; SetStatus("Checking for updates..."); }
+            Updater.Result r = null;
+            RunInBackground(() => { r = Updater.Check(true); }, () =>
+            {
+                updateChecking = false;
+                appUpdateBtn.Enabled = true;
+                if (r == null) return;
+                if (r.Installed)
+                {
+                    updateReady = true;
+                    appUpdateBtn.Text = "Restart to update";
+                    appUpdateBtn.BackColor = Ui.Accent; appUpdateBtn.ForeColor = Color.White; appUpdateBtn.FlatAppearance.BorderColor = Ui.Accent;
+                    versionLabel.Text = "Version " + Updater.Version + " → " + r.NewVersion + " ready";
+                    SetStatus("GearDeck " + r.NewVersion + " is downloaded" + (string.IsNullOrEmpty(r.Notes) ? "" : " (" + r.Notes + ")") + ". Click \"Restart to update\" on the App page.");
+                    try { tray.ShowBalloonTip(4000, "GearDeck update ready", "Version " + r.NewVersion + " is downloaded. Open GearDeck → App → Restart to update.", ToolTipIcon.Info); } catch { }
+                }
+                else if (r.Error != null) { if (manual) SetStatus(r.Error); }
+                else if (manual) SetStatus("You have the newest version (" + Updater.Version + ").");
+            });
+        }
+
+        ColorWheel colorWheel;
+        BrightBar colorBar;
+        Label colorText;
+
+        void ShowPickedColor(bool applied)
+        {
+            var c = applied ? Ui.Accent : Ui.Readable(colorWheel.Value);
+            string hex = "#" + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2");
+            colorText.ForeColor = c;
+            colorText.Text = applied
+                ? (Ui.Theme == Ui.CustomTheme ? "Your color: " + hex + "  ·  drag on the wheel to change it" : Ui.ThemeNames[Ui.Theme] + "  ·  or drag on the wheel for any color")
+                : "Let go to use " + hex;
+        }
+
+        // Uses the color picked on the wheel for the whole app and saves it.
+        void UseWheelColor()
+        {
+            var c = colorWheel.Value;
+            Ui.Custom = c;
+            try { Store.CustomColor = c.ToArgb() & 0xFFFFFF; if (Store.CustomColor == 0) Store.CustomColor = 1; } catch { }
+            ChangeTheme(Ui.CustomTheme);
+        }
+
+        ThemeSwatch[] swatches;
+        Button[] modeBtns;
+        PictureBox logo;
+        Label navTitle;
+        Panel navPanel;
+
+        void UpdateModeButtons()
+        {
+            if (modeBtns == null) return;
+            int mode = Store.Mode;
+            for (int i = 0; i < modeBtns.Length; i++)
+            {
+                bool on = i == mode;
+                modeBtns[i].BackColor = on ? Ui.Accent : Ui.ButtonBg;
+                modeBtns[i].ForeColor = on ? Color.White : Ui.ButtonText;
+                modeBtns[i].FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+                modeBtns[i].Font = on ? Ui.Bold : Ui.Base;
+            }
+        }
+
+        // Switches the app's accent color and saves the choice.
+        void ChangeTheme(int index)
+        {
+            if (index == Ui.Theme && index != Ui.CustomTheme) return;
+            try { Store.Theme = index; } catch { }
+            ApplyPalette(() => Ui.ApplyTheme(index));
+            foreach (var sw in swatches) sw.Selected = sw.Index == index;
+            if (index != Ui.CustomTheme) colorWheel.SetColor(Ui.Accent);
+            colorBar.Invalidate();
+            ShowPickedColor(true);
+            SetStatus("App color changed to " + (index == Ui.CustomTheme ? "your own color" : Ui.ThemeNames[index]) + " and saved.");
+        }
+
+        // Light, dark or match Windows; saved for next time.
+        void ChangeMode(int mode)
+        {
+            try { Store.Mode = mode; } catch { }
+            bool dark = Ui.ModeIsDark(mode);
+            if (dark != Ui.Dark) ApplyPalette(() => { Ui.ApplyMode(dark); Ui.ApplyTheme(Ui.Theme); });
+            UpdateModeButtons();
+            SetStatus((mode == 2 ? "Following Windows (" + (dark ? "dark" : "light") + " right now)" : Ui.ModeNames[mode] + " mode") + " - saved.");
+        }
+
+        void OnWindowsThemeChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            BeginInvoke(new Action(() =>
+            {
+                if (Store.Mode != 2) return;
+                bool dark = Ui.WindowsIsDark();
+                if (dark != Ui.Dark) ApplyPalette(() => { Ui.ApplyMode(dark); Ui.ApplyTheme(Ui.Theme); });
+            }));
+        }
+
+        // Runs a color change, then swaps every control's old colors for the new ones.
+        void ApplyPalette(Action change)
+        {
+            var ob = Ui.BackSet(); var of = Ui.ForeSet(); var oe = Ui.EdgeSet(); int os = Ui.Sidebar.ToArgb();
+            change();
+            SuspendLayout();
+            BackColor = Ui.Page;
+            ForeColor = Ui.Text;
+            Recolor(this, ob, Ui.BackSet(), of, Ui.ForeSet(), oe, Ui.EdgeSet(), os, false);
+            navPanel.BackColor = Ui.Sidebar;
+            navTitle.ForeColor = Ui.SidebarTitle;
+            logo.BackColor = Ui.Sidebar;
+            logo.Image = DrawLogo(56);
+            FixInputs(this);
+            UpdateModeButtons();
+            UpdateButtons();
+            SetDarkTitleBar();
+            ResumeLayout();
+            Refresh();
+        }
+
+        static int Find(Color[] set, Color c)
+        {
+            int argb = c.ToArgb();
+            for (int i = 0; i < set.Length; i++) if (set[i].ToArgb() == argb) return i;
+            return -1;
+        }
+
+        void Recolor(Control parent, Color[] ob, Color[] nb, Color[] of, Color[] nf, Color[] oe, Color[] ne, int oldSide, bool inNav)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                bool nav = inNav || c == navPanel;
+                if (nav && c.BackColor.ToArgb() == oldSide) c.BackColor = Ui.Sidebar;
+                else
+                {
+                    int i = Find(ob, c.BackColor);
+                    if (i >= 0) c.BackColor = nb[i];
+                }
+                if (!nav)
+                {
+                    int j = Find(of, c.ForeColor);
+                    if (j >= 0) c.ForeColor = nf[j];
+                    var b = c as Button;
+                    if (b != null)
+                    {
+                        int k = Find(oe, b.FlatAppearance.BorderColor);
+                        if (k >= 0) b.FlatAppearance.BorderColor = ne[k];
+                    }
+                }
+                Recolor(c, ob, nb, of, nf, oe, ne, oldSide, nav);
+                c.Invalidate();
+            }
+        }
+
+        // Text boxes, lists and drop-downs don't follow the page color by themselves.
+        static void FixInputs(Control parent)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                if (c is NumberBox) { ((NumberBox)c).Restyle(); continue; }
+                if (c is TextBoxBase || c is ListBox || c is NumericUpDown || c is ComboBox)
+                {
+                    c.BackColor = Ui.Input;
+                    c.ForeColor = Ui.Text;
+                    var cb = c as ComboBox;
+                    if (cb != null) cb.FlatStyle = FlatStyle.Flat;
+                    var nud = c as NumericUpDown;
+                    if (nud != null)
+                    {
+                        nud.BorderStyle = BorderStyle.FixedSingle;
+                        foreach (Control part in nud.Controls) { part.BackColor = Ui.Input; part.ForeColor = Ui.Text; }
+                        if (nud.Tag == null)
+                        {
+                            // Windows repaints the box white when it is turned on again, so put the colors back.
+                            nud.Tag = "themed";
+                            EventHandler recolor = delegate
+                            {
+                                nud.BackColor = Ui.Input; nud.ForeColor = Ui.Text;
+                                foreach (Control part in nud.Controls)
+                                {
+                                    part.BackColor = Color.Empty; part.BackColor = Ui.Input;
+                                    part.ForeColor = Ui.Text;
+                                    part.Invalidate();
+                                }
+                            };
+                            nud.EnabledChanged += recolor;
+                            nud.HandleCreated += recolor;
+                        }
+                    }
+                }
+                else if (c is TrackBar) c.BackColor = parent.BackColor;
+                FixInputs(c);
+            }
+        }
+
+        void SetDarkTitleBar()
+        {
+            if (!IsHandleCreated) return;
+            try { int on = Ui.Dark ? 1 : 0; Native.DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { }
+            // Nudge Windows to repaint the title bar.
+            if (Visible) { var w = Width; Width = w + 1; Width = w; }
+        }
+
+        void BuildBottomBar()
+        {
+            var bar = new Panel { Bounds = new Rectangle(210, 610, 710, 90), BackColor = Ui.Page };
+            bar.Controls.Add(new Panel { Bounds = new Rectangle(0, 0, 710, 1), BackColor = Ui.Gray });
+            keepBtn = Ui.MakeButton("Keep these settings", new Rectangle(24, 12, 250, 52), true);
+            keepBtn.Visible = false;   // changes save by themselves now
+            undoBtn = Ui.MakeButton("Undo my changes", new Rectangle(24, 12, 230, 52), false);
+            defaultsBtn = Ui.MakeButton("Windows defaults", new Rectangle(268, 12, 200, 52), false);
+            saveTimer = new System.Windows.Forms.Timer { Interval = 600 };
+            saveTimer.Tick += delegate { SaveNow(); };
+            status = new Label { Location = new Point(24, 66), Size = new Size(670, 22), Font = Ui.Small, ForeColor = Ui.Muted, AutoEllipsis = true, UseMnemonic = false };
+            bar.Controls.AddRange(new Control[] { keepBtn, undoBtn, defaultsBtn, status });
+            Controls.Add(bar);
+
+            keepBtn.Click += delegate
+            {
+                var s = ReadUI();
+                s.ApplyToWindows(true);
+                baseline = s;
+                UpdateButtons();
+                SetStatus("Saved! Your mouse will stay like this, even after a restart.");
+            };
+            undoBtn.Click += delegate
+            {
+                saveTimer.Stop();
+                baseline.ApplyToWindows(true);
+                ShowState(baseline);
+                UpdateButtons();
+                SetStatus("Changes undone. Back to how it was when you opened GearDeck.");
+            };
+            defaultsBtn.Click += delegate { Preview(new MouseState(), "Windows defaults"); };
+
+            EventHandler changed = OnSettingChanged;
+            speed.Changed += changed; dbl.Changed += changed; wheel.Changed += changed; hwheel.Changed += changed;
+            hover.Changed += changed; dblArea.Changed += changed; drag.Changed += changed;
+            keyDelay.Changed += changed; keyRate.Changed += changed;
+            foreach (var c in new[] { chkPrecision, chkTrails, chkVanish, chkSonar, chkSnap, chkSwap, chkClickLock, chkFocus, chkShadow, chkScrollInactive, chkSticky, chkFilter, chkToggleKeys })
+                c.CheckedChanged += changed;
+        }
+
+        void BuildTray()
+        {
+            tray = new NotifyIcon { Icon = Icon ?? SystemIcons.Application, Text = "GearDeck", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
+            tray.ContextMenuStrip.Font = Ui.Base;
+            tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
+        }
+
+        void RebuildTrayMenu()
+        {
+            var m = tray.ContextMenuStrip;
+            m.Items.Clear();
+            var open = m.Items.Add("Open GearDeck", null, (s, e) => ShowFromTray());
+            open.Font = Ui.Bold;
+            m.Items.Add(new ToolStripSeparator());
+            if (profiles.Count == 0) m.Items.Add("(No saved profiles yet)").Enabled = false;
+            foreach (var p in profiles)
+            {
+                var prof = p;
+                m.Items.Add("Use: " + p.Name, null, (s, e) => UseProfileFromTray(prof));
+            }
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add("Quit", null, (s, e) => QuitApp());
+        }
+
+        // ---------------- behaviour
+
+        void SelectPage(int index)
+        {
+            if (index != curPage) { try { Store.LastPage = index + 1; } catch { } }
+            curPage = index;
+            for (int i = 0; i < pages.Length; i++)
+            {
+                bool on = i == index;
+                pages[i].Visible = on;
+            }
+            int grpIdx = GroupOf(index);
+            groupLast[grpIdx] = index;
+            for (int i = 0; i < navButtons.Length; i++) navButtons[i].Selected = i == grpIdx;
+            UpdateTabBar(index);
+            if (index == PageApp) RefreshAppPage();
+            if (index == PageKb) { RefreshKeyboardInfo(); RefreshKeyboardRate(); }
+            if (index == PageKr && !krBusy) LoadKeyResponse();
+            if (index == PageKl) LoadLights();
+            if (index == PageCt || index == PageVib || index == PageCal) StartPad(); else StopPad();
+            if (index != PageCal) CancelCalibration(false); else UpdateCalChips();
+            if (index == PageCs) LoadPadSettings();
+            if (index == PagePt) RefreshOverclock();
+            if (index == PagePs) { PsConnect(); RefreshPsPage(); psLastRateAt = DateTime.MinValue; psRate.Text = "Polling rate: measuring..."; psRateTimer.Start(); }
+            if (index == PageKt) { if (travelKb == null) StartTravelTest(); } else if (travelKb != null) StopTravelTest();
+            if (index == PageHw || index == PageDpi)
+            {
+                if (logi == null) RefreshMouseInfo();
+                UpdateDpiInfo();
+                StartLogiSearch();
+            }
+            if (index == PageAuto) FillPrograms();
+            if (index == PageTest) tester.Focus();
+            if (index == PageKeys) { keyTester.Focus(); UpdateKeyInfo(); }
+        }
+
+        MouseState ReadUI()
+        {
+            return new MouseState
+            {
+                Speed = speed.Value,
+                DoubleClick = 950 - 50 * dbl.Value,
+                Wheel = wheel.Value,
+                WheelChars = hwheel.Value,
+                Precision = chkPrecision.Checked,
+                Trails = chkTrails.Checked,
+                Swap = chkSwap.Checked,
+                Vanish = chkVanish.Checked,
+                Sonar = chkSonar.Checked,
+                SnapToDefault = chkSnap.Checked,
+                ClickLock = chkClickLock.Checked,
+                HoverTime = hover.Value * 50,
+                DblClickArea = dblArea.Value,
+                DragDist = drag.Value,
+                FocusFollows = chkFocus.Checked,
+                Shadow = chkShadow.Checked,
+                ScrollInactive = chkScrollInactive.Checked,
+                KeyDelay = 3 - keyDelay.Value,
+                KeyRate = keyRate.Value,
+                StickyHotkey = chkSticky.Checked,
+                FilterHotkey = chkFilter.Checked,
+                ToggleHotkey = chkToggleKeys.Checked
+            };
+        }
+
+        void ShowState(MouseState s)
+        {
+            loading = true;
+            speed.Value = s.Speed;
+            dbl.Value = (int)Math.Round((950 - s.DoubleClick) / 50.0);
+            wheel.Value = s.Wheel;
+            hwheel.Value = s.WheelChars;
+            chkPrecision.Checked = s.Precision;
+            chkTrails.Checked = s.Trails;
+            chkSwap.Checked = s.Swap;
+            chkVanish.Checked = s.Vanish;
+            chkSonar.Checked = s.Sonar;
+            chkSnap.Checked = s.SnapToDefault;
+            chkClickLock.Checked = s.ClickLock;
+            hover.Value = (int)Math.Round(s.HoverTime / 50.0);
+            dblArea.Value = s.DblClickArea;
+            drag.Value = s.DragDist;
+            chkFocus.Checked = s.FocusFollows;
+            chkShadow.Checked = s.Shadow;
+            chkScrollInactive.Checked = s.ScrollInactive;
+            keyDelay.Value = 3 - s.KeyDelay;
+            keyRate.Value = s.KeyRate;
+            chkSticky.Checked = s.StickyHotkey;
+            chkFilter.Checked = s.FilterHotkey;
+            chkToggleKeys.Checked = s.ToggleHotkey;
+            loading = false;
+            UpdateButtons();
+            UpdateDpiInfo();
+        }
+
+        System.Windows.Forms.Timer saveTimer;
+
+        // Saves what's on screen so it stays after the app or the PC restarts.
+        void SaveNow()
+        {
+            saveTimer.Stop();
+            try { ReadUI().ApplyToWindows(true); } catch { }
+        }
+
+        void SaveSoon()
+        {
+            saveTimer.Stop();
+            saveTimer.Start();
+        }
+
+        void UpdateButtons()
+        {
+            bool changed = !ReadUI().SameAs(baseline);
+            keepBtn.Enabled = changed;
+            undoBtn.Enabled = changed;
+            keepBtn.BackColor = changed ? Ui.Green : Ui.Gray;
+            keepBtn.FlatAppearance.BorderColor = changed ? Ui.Green : Ui.Gray;
+            keepBtn.ForeColor = changed ? Color.White : Ui.Muted;
+        }
+
+        void OnSettingChanged(object sender, EventArgs e)
+        {
+            if (loading) return;
+            ReadUI().ApplyToWindows(false);
+            SaveSoon();
+            UpdateButtons();
+            UpdateDpiInfo();
+            if (sender == chkSwap && chkSwap.Checked)
+                SetStatus("Buttons swapped! Your RIGHT button now clicks. Untick the box to swap back.");
+            else
+                SetStatus("Changed and saved. Click \"Undo my changes\" to go back.");
+        }
+
+        void Preview(MouseState s, string name)
+        {
+            ShowState(s);
+            ReadUI().ApplyToWindows(false);
+            SaveSoon();
+            UpdateButtons();
+            SetStatus("Switched to \"" + name + "\" and saved. Click \"Undo my changes\" to go back.");
+        }
+
+        void SetStatus(string text) { status.Text = text; }
+
+        // ---------------- key test (any keyboard)
+
+        KeyTester keyTester;
+        Label keyInfo;
+
+        void BuildKeyTestPage(Panel p)
+        {
+            AddTitle(p, "Key test");
+            p.Controls.Add(new Label
+            {
+                Text = "Works with any keyboard. Click the keyboard below, then press every key: each one turns green once it works. " +
+                       "Hold several keys together to see how many your keyboard can send at once.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 44)
+            });
+            keyTester = new KeyTester { Bounds = new Rectangle(0, 88, 662, 250) };
+            keyTester.Updated += delegate { UpdateKeyInfo(); };
+            p.Controls.Add(keyTester);
+            keyInfo = new Label { Location = new Point(0, 350), Size = new Size(662, 96), UseMnemonic = false };
+            p.Controls.Add(keyInfo);
+            var again = Ui.MakeButton("Start over", new Rectangle(0, 456, 160, 40), false);
+            again.Click += delegate { keyTester.Reset(); keyTester.Focus(); };
+            p.Controls.Add(again);
+            p.Controls.Add(new Label
+            {
+                Text = "The Windows key also opens Start: press it again to close Start, then click the keyboard above.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(176, 456), Size = new Size(486, 44)
+            });
+            UpdateKeyInfo();
+        }
+
+        void UpdateKeyInfo()
+        {
+            if (keyInfo == null) return;
+            string head = keyTester.Focused ? "" : "Click the keyboard above to start.\n";
+            keyInfo.Text = head + "Keys that work: " + keyTester.Tested + " of " + keyTester.Total +
+                "     Most keys at once: " + keyTester.MaxTogether +
+                "     Double-types caught: " + keyTester.Chatter + "\n" + keyTester.LastEvent;
+            keyInfo.ForeColor = keyTester.Chatter > 0 ? Ui.Danger : Ui.Text;
+        }
+
+        // ---------------- what's new after an update
+
+        void CheckWhatsNew()
+        {
+            string seen;
+            try { seen = Store.SeenVersion; } catch { return; }
+            if (seen == Updater.Version) return;
+            bool usedBefore = seen.Length > 0 || Store.LastPage != 0;
+            try { Store.SeenVersion = Updater.Version; } catch { }
+            if (!usedBefore || string.IsNullOrEmpty(Updater.WhatsNew)) return;
+            string title = "GearDeck updated to " + Updater.Version;
+            Shown += delegate
+            {
+                BeginInvoke((Action)(() => MessageBox.Show(this, Updater.WhatsNew, title + " - what's new", MessageBoxButtons.OK, MessageBoxIcon.Information)));
+            };
+            try { tray.ShowBalloonTip(6000, title, Updater.WhatsNew.Split('\n')[0], ToolTipIcon.Info); } catch { }
+        }
+
+        // ---------------- low controller battery warning
+
+        System.Windows.Forms.Timer batteryTimer;
+        bool lowBatteryWarned;
+
+        void CheckLowBattery()
+        {
+            int pct = -1; bool charging = false; string who = "Your controller";
+            try
+            {
+                if (psLive != null && psLive.Battery >= 0) { pct = psLive.Battery; charging = psLive.Charging; who = psLive.Name; }
+                else
+                    for (int i = 0; i < 4 && pct < 0; i++)
+                    {
+                        Pad.Battery b;
+                        if (Pad.GetBattery(i, 0, out b) != 0) continue;
+                        if (b.Type == 1) { charging = true; pct = 100; }
+                        else if (b.Type == 2 || b.Type == 3) pct = b.Level == 0 ? 5 : b.Level == 1 ? 15 : b.Level == 2 ? 50 : 100;
+                    }
+            }
+            catch { return; }
+            if (pct < 0) return;
+            if (charging || pct > 30) { lowBatteryWarned = false; return; }
+            if (pct > 20 || lowBatteryWarned) return;
+            lowBatteryWarned = true;
+            try { tray.ShowBalloonTip(5000, "Controller battery low", who + " is at about " + pct + "%. Plug it in soon.", ToolTipIcon.Warning); } catch { }
+        }
+
+        // ---------------- profiles
+
+        void RefreshProfiles()
+        {
+            var sel = profileList.SelectedItem;
+            profileList.BeginUpdate();
+            profileList.Items.Clear();
+            foreach (var p in profiles) profileList.Items.Add(p);
+            if (sel != null && profiles.Contains((Profile)sel)) profileList.SelectedItem = sel;
+            profileList.EndUpdate();
+            UpdateProfileButtons();
+            RebuildTrayMenu();
+            FillRuleProfiles();
+        }
+
+        void SaveProfiles()
+        {
+            try { Store.SaveProfiles(profiles); }
+            catch (Exception ex) { MessageBox.Show(this, "Could not save profiles: " + ex.Message, "GearDeck"); }
+            RefreshProfiles();
+        }
+
+        void UpdateProfileButtons()
+        {
+            bool has = profileList.SelectedItem != null;
+            useBtn.Enabled = updateBtn.Enabled = renameBtn.Enabled = deleteBtn.Enabled = has;
+            useBtn.BackColor = has ? Ui.Accent : Ui.Gray;
+            useBtn.FlatAppearance.BorderColor = has ? Ui.Accent : Ui.Gray;
+        }
+
+        void DrawProfile(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0) return;
+            var p = (Profile)profileList.Items[e.Index];
+            bool sel = (e.State & DrawItemState.Selected) != 0;
+            using (var b = new SolidBrush(sel ? Ui.AccentLight : Ui.Input)) e.Graphics.FillRectangle(b, e.Bounds);
+            using (var pen = new Pen(Ui.Gray)) e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+            TextRenderer.DrawText(e.Graphics, p.Name, Ui.Bold, new Point(e.Bounds.X + 10, e.Bounds.Y + 6), Ui.Text);
+            TextRenderer.DrawText(e.Graphics, p.State.Summary(), Ui.Small, new Point(e.Bounds.X + 10, e.Bounds.Y + 8 + Ui.Bold.Height), Ui.Muted);
+        }
+
+        void UseSelectedProfile()
+        {
+            var sel = profileList.SelectedItem as Profile;
+            if (sel != null) Preview(sel.State, sel.Name);
+        }
+
+        void SaveNewProfile()
+        {
+            int n = 1;
+            while (profiles.Any(x => x.Name == "Profile " + n)) n++;
+            var p = new Profile { Name = "Profile " + n, State = ReadUI() };
+            profiles.Add(p);
+            SaveProfiles();
+            profileList.SelectedItem = p;
+            SetStatus("Saved as \"" + p.Name + "\". Click Rename to give it your own name.");
+        }
+
+        void UseProfileFromTray(Profile p)
+        {
+            var s = p.State.Clone();
+            s.ApplyToWindows(true);
+            ShowState(s);
+            baseline = ReadUI();
+            UpdateButtons();
+            SetStatus("Now using \"" + p.Name + "\".");
+            tray.ShowBalloonTip(2000, "GearDeck", "Now using \"" + p.Name + "\"", ToolTipIcon.Info);
+        }
+
+        string AskName(string current)
+        {
+            using (var f = new Form())
+            {
+                f.AutoScaleDimensions = new SizeF(96F, 96F);
+                f.AutoScaleMode = AutoScaleMode.Dpi;
+                f.Text = "Rename profile";
+                f.Font = Ui.Base;
+                f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.MinimizeBox = false;
+                f.MaximizeBox = false;
+                f.ShowInTaskbar = false;
+                f.ClientSize = new Size(420, 150);
+                var tb = new TextBox { Text = current, Location = new Point(16, 46), Width = 388 };
+                var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Bounds = new Rectangle(204, 94, 96, 42) };
+                var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Bounds = new Rectangle(308, 94, 96, 42) };
+                f.Controls.Add(new Label { Text = "New name:", Location = new Point(16, 16), AutoSize = true });
+                f.Controls.AddRange(new Control[] { tb, ok, cancel });
+                f.AcceptButton = ok;
+                f.CancelButton = cancel;
+                return f.ShowDialog(this) == DialogResult.OK ? tb.Text.Trim() : null;
+            }
+        }
+
+        // ---------------- app page
+
+        void RefreshAppPage()
+        {
+            loading = true;
+            bool inst = Installer.IsInstalled;
+            if (Store.IsRunningInstalled)
+                installInfo.Text = "GearDeck is installed. It is in your Start menu and on your desktop.";
+            else if (inst)
+                installInfo.Text = "GearDeck is installed, but this is a different copy. Click \"Update installed copy\" to replace it with this one.";
+            else
+                installInfo.Text = "GearDeck is not installed yet. Install it to get a Start menu and desktop shortcut.";
+            installBtn.Text = inst ? "Update installed copy" : "Install on this PC";
+            installBtn.Enabled = !Store.IsRunningInstalled;
+            installBtn.BackColor = installBtn.Enabled ? Ui.Accent : Ui.Gray;
+            installBtn.FlatAppearance.BorderColor = installBtn.BackColor;
+            uninstallBtn.Enabled = inst;
+            chkStartup.Enabled = inst;
+            chkStartup.Checked = Store.StartWithWindows;
+            chkTray.Checked = Store.TrayMode;
+            loading = false;
+            publishBtn.Visible = PublishScript != null;
+        }
+
+        void DoInstall()
+        {
+            try { Installer.Install(); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not install: " + ex.Message, "GearDeck", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            RefreshAppPage();
+            var r = MessageBox.Show(this, "Installed! GearDeck is now in your Start menu and on your desktop.\n\nSwitch to the installed app now?",
+                "GearDeck", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (r == DialogResult.Yes)
+            {
+                LaunchInstalledAfterExit = true;
+                QuitApp();
+            }
+        }
+
+        void DoUninstall()
+        {
+            if (MessageBox.Show(this, "Remove GearDeck from this PC?\n\nYour mouse stays set up the way it is now.",
+                "GearDeck", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            bool later;
+            try { later = Installer.Uninstall(); }
+            catch (Exception ex) { MessageBox.Show(this, "Could not remove: " + ex.Message, "GearDeck"); return; }
+            if (later)
+            {
+                MessageBox.Show(this, "Removed. GearDeck will close now.", "GearDeck");
+                DeleteInstallAfterExit = true;
+                QuitApp();
+            }
+            else
+            {
+                RefreshAppPage();
+                SetStatus("Removed from this PC.");
+            }
+        }
+
+        // ---------------- window / tray
+
+        public void ShowFromTray()
+        {
+            if (!Visible)
+            {
+                baseline = MouseState.ReadFromWindows().Normalized();
+                ShowState(baseline);
+                RefreshAppPage();
+            }
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+            BringToFront();
+        }
+
+        void QuitApp()
+        {
+            exiting = true;
+            Close();
+        }
+
+        void OnFormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (e.CloseReason != CloseReason.UserClosing && !exiting) return;
+
+            if (saveTimer != null && saveTimer.Enabled) SaveNow();
+
+            if (!exiting && Store.TrayMode)
+            {
+                e.Cancel = true;
+                Hide();
+                if (!trayHintShown)
+                {
+                    trayHintShown = true;
+                    tray.ShowBalloonTip(3000, "GearDeck is still running", "Click the GearDeck gear icon next to the clock to open it or switch profiles.", ToolTipIcon.Info);
+                }
+            }
+        }
+
+        static void OpenUri(string uri)
+        {
+            try { Process.Start(uri); } catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------ Updates
+    // Checks an online folder for a newer GearDeck. The folder holds update.txt:
+    //   version=1.5
+    //   notes=What changed
+    //   GearDeck.cs=<sha256>
+    //   GearDeck.ps1=<sha256>
+    //   (MouseSettings.cs and .ps1 are the same files, for copies older than 1.5)
+    //   app.ico=<sha256>
+    // plus those files. Every file must match its checksum and the new code must build before anything is
+    // replaced; the old files are kept as .bak so the launcher can fall back to them.
+    public static class Updater
+    {
+        public const string Version = "1.5";
+        // Shown once after GearDeck updates to this version.
+        public const string WhatsNew = "GearDeck's files are now called GearDeck instead of MouseSettings.\n\nNew Key test tab under Keyboard: check every key on any keyboard, see how many keys work together, and catch keys that double-type.\n\nGearDeck now warns you next to the clock when your controller's battery gets low.\n\nAfter each update, this message tells you what changed.";
+        // Where updates come from; options.txt "updateurl" overrides it.
+        public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
+        static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
+
+        public static string Feed
+        {
+            get
+            {
+                string u = Store.UpdateUrl;
+                if (string.IsNullOrEmpty(u)) u = DefaultFeed;
+                if (string.IsNullOrEmpty(u)) return null;
+                return u.EndsWith("/") ? u : u + "/";
+            }
+        }
+
+        public class Result { public string NewVersion, Notes, Error; public bool Installed; }
+
+        static System.Net.WebClient Client()
+        {
+            try { System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12; } catch { }
+            var w = new System.Net.WebClient();
+            w.Headers[System.Net.HttpRequestHeader.UserAgent] = "GearDeck-Updater";
+            w.Headers[System.Net.HttpRequestHeader.CacheControl] = "no-cache";
+            return w;
+        }
+
+        static string Url(string feed, string file, string query)
+        {
+            return feed.StartsWith("http", StringComparison.OrdinalIgnoreCase) ? feed + file + "?" + query : feed + file;
+        }
+
+        static bool Newer(string a, string b)
+        {
+            Version va, vb;
+            return System.Version.TryParse(a, out va) && System.Version.TryParse(b, out vb) && va > vb;
+        }
+
+        static string Sha256(byte[] data)
+        {
+            using (var h = System.Security.Cryptography.SHA256.Create())
+                return BitConverter.ToString(h.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+        }
+
+        // Builds the new code in memory the same way the launcher does, so a broken update is never installed.
+        static string BuildError(string code)
+        {
+            using (var cp = new Microsoft.CSharp.CSharpCodeProvider())
+            {
+                var p = new System.CodeDom.Compiler.CompilerParameters { GenerateInMemory = true, TreatWarningsAsErrors = false };
+                foreach (var r in new[] { "System.dll", "System.Core.dll", "System.Windows.Forms.dll", "System.Drawing.dll" }) p.ReferencedAssemblies.Add(r);
+                var res = cp.CompileAssemblyFromSource(p, code);
+                foreach (System.CodeDom.Compiler.CompilerError e in res.Errors)
+                    if (!e.IsWarning) return "line " + e.Line + ": " + e.ErrorText;
+            }
+            return null;
+        }
+
+        // Looks for a newer version and, when install is true, puts it in place. Runs on a background thread.
+        public static Result Check(bool install)
+        {
+            var r = new Result();
+            string feed = Feed;
+            if (feed == null) { r.Error = "No update place is set up yet."; return r; }
+            try
+            {
+                string text;
+                using (var w = Client()) text = w.DownloadString(Url(feed, "update.txt", "t=" + DateTime.UtcNow.Ticks));
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var line in text.Split('\n'))
+                {
+                    int eq = line.IndexOf('=');
+                    if (eq > 0) map[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+                }
+                string ver;
+                if (!map.TryGetValue("version", out ver)) { r.Error = "The update file is missing its version."; return r; }
+                string notes; map.TryGetValue("notes", out notes);
+                if (!Newer(ver, Version)) return r;
+                r.NewVersion = ver; r.Notes = notes;
+                if (!install) return r;
+
+                var got = new Dictionary<string, byte[]>();
+                using (var w = Client())
+                    foreach (var f in Files)
+                    {
+                        string want;
+                        if (!map.TryGetValue(f, out want)) { r.Error = "The update file doesn't list " + f + "."; return r; }
+                        var data = w.DownloadData(Url(feed, f, "v=" + Uri.EscapeDataString(ver)));
+                        if (Sha256(data) != want.ToLowerInvariant()) { r.Error = f + " didn't download correctly (checksum mismatch). Nothing was changed."; return r; }
+                        got[f] = data;
+                    }
+                string err = BuildError(Encoding.UTF8.GetString(got["GearDeck.cs"]));
+                if (err != null) { r.Error = "Version " + ver + " didn't pass the safety build (" + err + "). Nothing was changed."; return r; }
+
+                string dir = Store.AppDir;
+                foreach (var f in Files) File.WriteAllBytes(Path.Combine(dir, f + ".new"), got[f]);
+                foreach (var f in Files)
+                {
+                    string cur = Path.Combine(dir, f), bak = cur + ".bak", nw = cur + ".new";
+                    if (File.Exists(cur)) File.Copy(cur, bak, true);
+                    File.Copy(nw, cur, true);
+                    File.Delete(nw);
+                }
+                r.Installed = true;
+            }
+            catch (UnauthorizedAccessException) { r.Error = "GearDeck can't write to its own folder (" + Store.AppDir + "). Move it to a folder you own, or use App → Install on this PC."; }
+            catch (IOException ex) { r.Error = "Couldn't save the update (" + ex.Message + "). Nothing important was changed; try again later."; }
+            catch (Exception ex) { r.Error = "Couldn't reach the update place (" + ex.Message + ")."; }
+            return r;
+        }
+    }
+
+    public static class UpdateProbe
+    {
+        public static string Check(bool install)
+        {
+            var r = Updater.Check(install);
+            return "new=" + r.NewVersion + " installed=" + r.Installed + " error=" + r.Error + " notes=" + r.Notes;
+        }
+    }
+
+    // ------------------------------------------------------------------ Start-up
+    public static class Program
+    {
+        // Copies from before 1.5 have MouseSettings.cs / MouseSettings.ps1: give them the GearDeck names.
+        // Returns true when the installed copy was moved to its new folder and has to be started from there.
+        static bool MoveFromOldNames()
+        {
+            try
+            {
+                string dir = Store.AppDir;
+                string oldCs = Path.Combine(dir, "MouseSettings.cs"), oldPs = Path.Combine(dir, "MouseSettings.ps1");
+                if (!File.Exists(oldCs)) return false;
+                File.Copy(oldCs, Path.Combine(dir, "GearDeck.cs"), true);
+                if (File.Exists(oldPs))
+                    File.WriteAllText(Path.Combine(dir, "GearDeck.ps1"), File.ReadAllText(oldPs).Replace("'MouseSettings.cs'", "'GearDeck.cs'"), new UTF8Encoding(true));
+                string cmd = Path.Combine(dir, "Start GearDeck.cmd");
+                if (File.Exists(cmd)) File.WriteAllText(cmd, File.ReadAllText(cmd).Replace("MouseSettings.ps1", "GearDeck.ps1"), new ASCIIEncoding());
+                bool installed = string.Equals(Path.GetFullPath(dir).TrimEnd('\\'), Path.GetFullPath(Store.OldInstallDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+                if (installed)
+                {
+                    // Everything is copied and the shortcuts moved before anything old is removed,
+                    // so a failure on the way leaves the old copy working.
+                    Directory.CreateDirectory(Store.InstallDir);
+                    foreach (var f in Store.AppFiles) File.Copy(Path.Combine(dir, f), Path.Combine(Store.InstallDir, f), true);
+                    Installer.RefreshShortcuts();
+                    if (Store.StartWithWindows) Store.StartWithWindows = true;
+                    Store.AppDir = Store.InstallDir;
+                    return true;
+                }
+                foreach (var n in new[] { "MouseSettings.cs", "MouseSettings.ps1" })
+                    foreach (var ext in new[] { "", ".bak", ".new" })
+                        try { File.Delete(Path.Combine(dir, n + ext)); } catch { }
+                return false;
+            }
+            catch { return false; }
+        }
+
+        const string ShowEventName = "MouseSettingsApp_Show";
+
+        [STAThread]
+        public static void Main(string[] args)
+        {
+            try { Native.SetProcessDPIAware(); } catch { }
+            foreach (var a in args)
+                if (a.StartsWith("--appdir=", StringComparison.OrdinalIgnoreCase)) Store.AppDir = a.Substring(9);
+            bool hiddenStart = args.Any(a => a.TrimStart('-', '/').Equals("tray", StringComparison.OrdinalIgnoreCase));
+            if (MoveFromOldNames())
+            {
+                // The installed copy moved to its new folder: start it from there and remove the old folder.
+                try
+                {
+                    Process.Start(new ProcessStartInfo(Store.PowerShellExe, Store.LauncherArgs(Store.InstalledLauncher, hiddenStart ? "tray" : null))
+                    { WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = true });
+                    var psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 6 > nul & rmdir /s /q \"" + Store.OldInstallDir + "\"");
+                    psi.CreateNoWindow = true; psi.UseShellExecute = false;
+                    Process.Start(psi);
+                    return;
+                }
+                catch { Store.AppDir = Store.OldInstallDir; }
+            }
+
+            bool created;
+            using (var mutex = new Mutex(true, "MouseSettingsApp_SingleInstance", out created))
+            {
+                if (!created)
+                {
+                    // Already running: bring that window to the front instead.
+                    try { using (var existing = EventWaitHandle.OpenExisting(ShowEventName)) existing.Set(); } catch { }
+                    return;
+                }
+
+                Application.EnableVisualStyles();
+                try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
+                bool hidden = hiddenStart;
+                try
+                {
+                    int cc = Store.CustomColor;
+                    if (cc != 0) Ui.Custom = Color.FromArgb(255, Color.FromArgb(cc));
+                    Ui.ApplyMode(Ui.ModeIsDark(Store.Mode)); Ui.ApplyTheme(Store.Theme);
+                }
+                catch { }
+                var form = new MainForm(hidden);
+
+                var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+                var listener = new Thread(() =>
+                {
+                    while (true)
+                    {
+                        showEvent.WaitOne();
+                        try { form.BeginInvoke(new Action(form.ShowFromTray)); } catch { }
+                    }
+                });
+                listener.IsBackground = true;
+                listener.Start();
+
+                Application.Run(form);
+                mutex.ReleaseMutex();
+
+                if (form.RestartAfterExit && File.Exists(Path.Combine(Store.AppDir, Store.LauncherName)))
+                    Process.Start(new ProcessStartInfo(Store.PowerShellExe, Store.LauncherArgs(Path.Combine(Store.AppDir, Store.LauncherName), null))
+                    { WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = true });
+                else if (form.LaunchInstalledAfterExit && File.Exists(Store.InstalledLauncher))
+                    Process.Start(new ProcessStartInfo(Store.PowerShellExe, Store.LauncherArgs(Store.InstalledLauncher, null))
+                    { WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = true });
+                if (form.DeleteInstallAfterExit)
+                    Installer.DeleteFolderLater();
+            }
+        }
+    }
+}
