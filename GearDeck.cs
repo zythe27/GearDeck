@@ -310,24 +310,24 @@ namespace MouseSettingsApp
             using (var p2 = Round(back, 6 * s))
             using (var b2 = new SolidBrush(down.Contains(MouseButtons.XButton1) ? on : Ui.ToggleOff))
                 g.FillPath(b2, p2);
-            TextRenderer.DrawText(g, "Forward", Ui.Small, new Rectangle(0, (int)(fwd.Y + 6 * s), (int)(bx - 16 * s), 24), Ui.Muted, TextFormatFlags.Right);
-            TextRenderer.DrawText(g, "Back", Ui.Small, new Rectangle(0, (int)(back.Y + 6 * s), (int)(bx - 16 * s), 24), Ui.Muted, TextFormatFlags.Right);
+            Ui.DrawText(g, "Forward", Ui.Zf(Ui.Small), new Rectangle(0, (int)(fwd.Y + 6 * s), (int)(bx - 16 * s), 24), Ui.Muted, TextFormatFlags.Right);
+            Ui.DrawText(g, "Back", Ui.Zf(Ui.Small), new Rectangle(0, (int)(back.Y + 6 * s), (int)(bx - 16 * s), 24), Ui.Muted, TextFormatFlags.Right);
 
             // Counters on the right
             int x = (int)(bx + bw + 50 * s), y = (int)(30 * s), lh = Ui.Base.Height + 8;
-            TextRenderer.DrawText(g, "Presses", Ui.Bold, new Point(x, y), Ui.Text);
+            Ui.DrawText(g, "Presses", Ui.Zf(Ui.Bold), new Point(x, y), Ui.Text);
             y += lh;
             foreach (var btn in All)
             {
                 int c; counts.TryGetValue(btn, out c);
-                TextRenderer.DrawText(g, NameOf(btn), Ui.Base, new Point(x, y), down.Contains(btn) ? Ui.Accent : Ui.BodyText);
-                TextRenderer.DrawText(g, c.ToString(), Ui.Bold, new Point(x + (int)(170 * s), y), c > 0 ? Ui.Green : Ui.Muted);
+                Ui.DrawText(g, NameOf(btn), Ui.Zf(Ui.Base), new Point(x, y), down.Contains(btn) ? Ui.Accent : Ui.BodyText);
+                Ui.DrawText(g, c.ToString(), Ui.Zf(Ui.Bold), new Point(x + (int)(170 * s), y), c > 0 ? Ui.Green : Ui.Muted);
                 y += lh;
             }
             y += 6;
-            TextRenderer.DrawText(g, "Wheel  ↑ " + wheelUp + "   ↓ " + wheelDown, Ui.Base, new Point(x, y), Ui.BodyText);
+            Ui.DrawText(g, "Wheel  ↑ " + wheelUp + "   ↓ " + wheelDown, Ui.Zf(Ui.Base), new Point(x, y), Ui.BodyText);
             y += lh;
-            TextRenderer.DrawText(g, "Tilt   ← " + tiltLeft + "   → " + tiltRight, Ui.Base, new Point(x, y), Ui.BodyText);
+            Ui.DrawText(g, "Tilt   ← " + tiltLeft + "   → " + tiltRight, Ui.Zf(Ui.Base), new Point(x, y), Ui.BodyText);
             using (var pen = new Pen(line) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash })
                 g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
         }
@@ -501,8 +501,8 @@ namespace MouseSettingsApp
                     using (var pen = new Pen(on ? Ui.Accent : Ui.Border)) g.DrawPath(pen, p);
                 }
                 Color tc = on ? Color.White : Ui.Text;
-                var font = TextRenderer.MeasureText(k.Label, Ui.Small).Width > r.Width - 2 ? Tiny : Ui.Small;
-                TextRenderer.DrawText(g, k.Label, font, Rectangle.Round(r), tc,
+                var font = TextRenderer.MeasureText(k.Label, Ui.Zf(Ui.Small)).Width > r.Width - 2 ? Tiny : Ui.Small;
+                Ui.DrawText(g, k.Label, Ui.Zf(font), Rectangle.Round(r), tc,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
        }
@@ -1114,6 +1114,7 @@ namespace MouseSettingsApp
     {
         public static readonly string[] Names = { "Left stick", "Right stick", "LT", "RT" };
         public int[] Start = { -1, -1, -1, -1 }, End = { -1, -1, -1, -1 };
+        public int[] MinOut = { 0, 0, 0, 0 }, MaxOut = { 1000, 1000, 1000, 1000 };   // output range ("anti-deadzone"), tenths of a percent
         public bool[] Has = new bool[4];
         byte[][] raw = new byte[4][];
         public int Profile;
@@ -1131,7 +1132,12 @@ namespace MouseSettingsApp
                 if (b == null || b[2] > 1) continue;
                 d.raw[i] = b;
                 d.Has[i] = true;
-                if (b[2] == 1) { d.Start[i] = b[3] << 8 | b[4]; d.End[i] = b[5] << 8 | b[6]; }
+                if (b[2] == 1)
+                {
+                    d.Start[i] = b[3] << 8 | b[4]; d.End[i] = b[5] << 8 | b[6];
+                    int lo = b[7] << 8 | b[8], hi = b[9] << 8 | b[10];
+                    if (lo <= 1000 && hi <= 1000 && hi > lo) { d.MinOut[i] = lo; d.MaxOut[i] = hi; }
+                }
             }
             return d;
         }
@@ -1140,24 +1146,38 @@ namespace MouseSettingsApp
         {
             var c = (GsDeadzones)MemberwiseClone();
             c.Start = (int[])Start.Clone(); c.End = (int[])End.Clone();
+            c.MinOut = (int[])MinOut.Clone(); c.MaxOut = (int[])MaxOut.Clone();
             return c;
         }
 
-        public bool SameAs(GsDeadzones o) { return o != null && Start.SequenceEqual(o.Start) && End.SequenceEqual(o.End); }
+        public bool SameAs(GsDeadzones o)
+        {
+            return o != null && Start.SequenceEqual(o.Start) && End.SequenceEqual(o.End) && MinOut.SequenceEqual(o.MinOut) && MaxOut.SequenceEqual(o.MaxOut);
+        }
+
+        // What the game gets (0..1) for how far the stick or trigger is pushed (0..1).
+        public double Output(int i, double input)
+        {
+            if (Start[i] < 0) return input;
+            double st = Start[i] / 1000.0, en = Math.Max(st + 0.001, End[i] / 1000.0), lo = MinOut[i] / 1000.0, hi = MaxOut[i] / 1000.0;
+            if (input <= st) return 0;
+            if (input >= en) return hi;
+            return lo + (input - st) / (en - st) * (hi - lo);
+        }
 
         public string Write(GameSirPad k, GsDeadzones before)
         {
             if (stickAt != k.StickAt || triggerAt != k.TriggerAt) return "A different controller is plugged in now.";
             for (int i = 0; i < 4; i++)
             {
-                if (!Has[i] || (Start[i] == before.Start[i] && End[i] == before.End[i])) continue;
+                if (!Has[i] || (Start[i] == before.Start[i] && End[i] == before.End[i] && MinOut[i] == before.MinOut[i] && MaxOut[i] == before.MaxOut[i])) continue;
                 var b = raw[i];
                 bool ok;
                 if (Start[i] < 0 && End[i] < 0) ok = k.WriteProfile(Profile, At(i) + 2, new byte[] { 0 });
                 else
                 {
                     int st = Math.Max(0, Start[i] < 0 ? (i < 2 ? 50 : 0) : Start[i]), en = Math.Min(1000, End[i] < 0 ? 1000 : End[i]);
-                    int antiStart = b[2] == 1 ? b[7] << 8 | b[8] : 0, antiEnd = b[2] == 1 ? b[9] << 8 | b[10] : 1000;
+                    int antiStart = Math.Max(0, Math.Min(500, MinOut[i])), antiEnd = Math.Max(antiStart + 10, Math.Min(1000, MaxOut[i]));
                     var data = new byte[] { 1, (byte)(st >> 8), (byte)st, (byte)(en >> 8), (byte)en, (byte)(antiStart >> 8), (byte)antiStart, (byte)(antiEnd >> 8), (byte)antiEnd };
                     if (i < 2 && b[0] == 0)
                     {
@@ -4586,6 +4606,42 @@ namespace MouseSettingsApp
             return m.Success ? m.Groups[1].Value.ToLowerInvariant() == "true" : def;
         }
 
+        // Stick drift checks, newest last: "controller<TAB>date<TAB>left<TAB>right" (fractions 0..1).
+        static string DriftFile { get { return Path.Combine(DataDir, "drift.txt"); } }
+        public static void AddDrift(string pad, double l, double r)
+        {
+            try
+            {
+                Directory.CreateDirectory(DataDir);
+                var lines = File.Exists(DriftFile) ? File.ReadAllLines(DriftFile).ToList() : new List<string>();
+                lines.Add((pad ?? "Controller").Replace("\t", " ") + "\t" + DateTime.Now.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + "\t" +
+                          l.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture) + "\t" + r.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
+                if (lines.Count > 200) lines = lines.Skip(lines.Count - 200).ToList();
+                File.WriteAllLines(DriftFile, lines.ToArray());
+            }
+            catch { }
+        }
+        // Earlier checks of one controller: (date, left, right), newest first.
+        public static List<Tuple<DateTime, double, double>> DriftHistory(string pad)
+        {
+            var list = new List<Tuple<DateTime, double, double>>();
+            try
+            {
+                if (!File.Exists(DriftFile)) return list;
+                foreach (var line in File.ReadAllLines(DriftFile).Reverse())
+                {
+                    var p = line.Split('\t');
+                    DateTime d; double l, r;
+                    if (p.Length < 4 || p[0] != (pad ?? "Controller")) continue;
+                    if (!DateTime.TryParseExact(p[1], "yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out d)) continue;
+                    if (!double.TryParse(p[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out l) || !double.TryParse(p[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out r)) continue;
+                    list.Add(Tuple.Create(d, l, r));
+                }
+            }
+            catch { }
+            return list;
+        }
+
         public static void SaveProfiles(List<Profile> list)
         {
             Directory.CreateDirectory(DataDir);
@@ -4893,6 +4949,56 @@ namespace MouseSettingsApp
     // ------------------------------------------------------------------ Look and feel
     static class Ui
     {
+        // How much bigger everything is drawn when the window is bigger than normal (1 = normal).
+        public static float Zoom = 1f;
+        static readonly Dictionary<string, Font> zoomed = new Dictionary<string, Font>();
+        static readonly HashSet<Font> zoomMade = new HashSet<Font>();
+        public static bool IsZoomed(Font f) { return f != null && zoomMade.Contains(f); }
+        // The font at the current zoom (a font that is already zoomed comes back as it is).
+        public static Font Zf(Font f)
+        {
+            if (f == null || Zoom == 1f || zoomMade.Contains(f)) return f;
+            string key = f.FontFamily.Name + "|" + f.Size + "|" + (int)f.Style + "|" + (int)f.Unit + "|" + Zoom;
+            Font z;
+            if (!zoomed.TryGetValue(key, out z))
+            {
+                z = new Font(f.FontFamily, f.Size * Zoom, f.Style, f.Unit);
+                zoomed[key] = z;
+                zoomMade.Add(z);
+            }
+            return z;
+        }
+        // TextRenderer.DrawText that also follows a zoom the painting code set with g.ScaleTransform.
+        public static void DrawText(Graphics g, string s, Font f, Rectangle r, Color c) { DrawText(g, s, f, r, c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter); }
+        public static void DrawText(Graphics g, string s, Font f, Point p, Color c) { DrawText(g, s, f, p, c, TextFormatFlags.Default); }
+        public static void DrawText(Graphics g, string s, Font f, Point p, Color c, TextFormatFlags fl)
+        {
+            using (var m = g.Transform)
+            {
+                if (m.IsIdentity || Math.Abs(m.Elements[0] - 1f) < 0.001f) { TextRenderer.DrawText(g, s, Zf(f), p, c, fl); return; }
+                var pts = new[] { p };
+                m.TransformPoints(pts);
+                g.ResetTransform();
+                try { TextRenderer.DrawText(g, s, Zf(f), pts[0], c, fl); }
+                finally { g.Transform = m; }
+            }
+        }
+        public static void DrawText(Graphics g, string s, Font f, Rectangle r, Color c, TextFormatFlags fl)
+        {
+            using (var m = g.Transform)
+            {
+                if (m.IsIdentity || Math.Abs(m.Elements[0] - 1f) < 0.001f) { TextRenderer.DrawText(g, s, Zf(f), r, c, fl); return; }
+                var pts = new[] { new Point(r.Left, r.Top), new Point(r.Right, r.Bottom) };
+                m.TransformPoints(pts);
+                g.ResetTransform();
+                try { TextRenderer.DrawText(g, s, Zf(f), Rectangle.FromLTRB(pts[0].X, pts[0].Y, pts[1].X, pts[1].Y), c, fl); }
+                finally { g.Transform = m; }
+            }
+        }
+        public static Rectangle Zr(Rectangle r)
+        {
+            return new Rectangle((int)Math.Round(r.X * Zoom), (int)Math.Round(r.Y * Zoom), (int)Math.Round(r.Width * Zoom), (int)Math.Round(r.Height * Zoom));
+        }
         public static readonly Font Base = new Font("Segoe UI", 11F);
         public static readonly Font Bold = new Font("Segoe UI", 11F, FontStyle.Bold);
         public static readonly Font Small = new Font("Segoe UI", 9.5F);
@@ -5119,7 +5225,7 @@ namespace MouseSettingsApp
                 if (border.A > 0 && border.ToArgb() != BackColor.ToArgb())
                     using (var pen = new Pen(border)) g.DrawPath(pen, path);
             }
-            TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? ForeColor : Ui.Muted,
+            Ui.DrawText(g, Text, Ui.Zf(Font), ClientRectangle, Enabled ? ForeColor : Ui.Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
         }
     }
@@ -5162,7 +5268,7 @@ namespace MouseSettingsApp
                     g.DrawLines(pen, new[] { new PointF(cx - 7, cy), new PointF(cx - 2, cy + 5), new PointF(cx + 7, cy - 5) });
                 }
             if (Height > Width + 4)
-                TextRenderer.DrawText(g, Ui.ThemeNames[Index], selected ? Ui.Bold : Ui.Small, new Rectangle(0, Width, Width, Height - Width),
+                Ui.DrawText(g, Ui.ThemeNames[Index], Ui.Zf(selected ? Ui.Bold : Ui.Small), new Rectangle(0, Width, Width, Height - Width),
                     selected ? Ui.Text : Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
         }
     }
@@ -5291,6 +5397,7 @@ namespace MouseSettingsApp
         bool hover, selected;
         public bool Selected { get { return selected; } set { selected = value; Invalidate(); } }
         public string Sub, Icon;
+        public int Dot;            // 1 = connected (green), 2 = not connected (grey), 0 = none
         public NavButton()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -5321,30 +5428,39 @@ namespace MouseSettingsApp
             int tx = 18;
             if (!string.IsNullOrEmpty(Icon))
             {
-                TextRenderer.DrawText(g, Icon, Ui.IconFont, new Rectangle(12, 0, 30, Height), selected ? (lightBar ? Ui.Accent : Ui.Mix(Ui.Accent, Color.White, 0.25)) : fore,
+                Ui.DrawText(g, Icon, Ui.Zf(Ui.IconFont), new Rectangle(12, 0, 30, Height), selected ? (lightBar ? Ui.Accent : Ui.Mix(Ui.Accent, Color.White, 0.25)) : fore,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 tx = 48;
             }
             if (string.IsNullOrEmpty(Sub))
             {
-                TextRenderer.DrawText(g, Text, Font, new Rectangle(tx, 0, Width - tx - 2, Height), fore,
+                Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle(tx, 0, Width - tx - 2, Height), fore,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                 return;
             }
             var bg = selected ? selBg : hover ? Ui.SidebarHover : Ui.Sidebar;
+            if (Dot > 0)
+            {
+                var dc = Dot == 1 ? Color.FromArgb(52, 211, 120) : Ui.Mix(Ui.SidebarText, bg, 0.55);
+                float dx = Width - 16, dy = Height / 2f - 9;
+                if (Dot == 1) using (var glow = new SolidBrush(Color.FromArgb(70, dc))) g.FillEllipse(glow, dx - 4, dy - 4, 15, 15);
+                using (var b = new SolidBrush(dc)) g.FillEllipse(b, dx, dy, 7, 7);
+            }
             var subColor = Color.FromArgb((fore.R * 2 + bg.R) / 3, (fore.G * 2 + bg.G) / 3, (fore.B * 2 + bg.B) / 3);
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(tx, 0, Width - tx - 6, Height / 2 + 2), fore,
+            Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle(tx, 0, Width - tx - 6, Height / 2 + 2), fore,
                 TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-            TextRenderer.DrawText(g, Sub, Ui.Small, new Rectangle(tx, Height / 2 + 2, Width - tx - 6, Height / 2 - 2), subColor,
+            Ui.DrawText(g, Sub, Ui.Zf(Ui.Small), new Rectangle(tx, Height / 2 + 2, Width - tx - 6, Height / 2 - 2), subColor,
                 TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
     }
 
-    // A page tab: capital letters, with an accent line under the one that's open.
+    // A page tab inside one rounded bar, with an icon; the open tab is a tinted chip with a glowing edge.
     class TabButton : Button
     {
         bool hover, selected;
         public bool Selected { get { return selected; } set { selected = value; Invalidate(); } }
+        public string Icon;
+        public bool ShowIcon = true;
         public TabButton()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -5353,30 +5469,40 @@ namespace MouseSettingsApp
             Cursor = Cursors.Hand;
             Font = TabFont;
         }
-        public static readonly Font TabFont = new Font("Segoe UI Semibold", 9.5F);
-        public static int WidthFor(string text) { return TextRenderer.MeasureText(text.ToUpperInvariant().Replace("HZ", "Hz"), TabFont).Width + 22; }
+        public static readonly Font TabFont = new Font("Segoe UI Semibold", 9F);
+        static Font iconSmall;
+        static Font IconSmall { get { return iconSmall ?? (iconSmall = new Font(Ui.IconFont.FontFamily, 9.5F)); } }
+        public int WidthFor(bool icon) { return TextRenderer.MeasureText(Text, TabFont).Width + (icon && !string.IsNullOrEmpty(Icon) ? 40 : 22); }
+        public static Color Track { get { return Ui.Mix(Ui.Page, Ui.ButtonBg, Ui.Dark ? 0.75 : 0.9); } }
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            var bg = Parent != null ? Parent.BackColor : Ui.Page;
-            g.Clear(bg);
+            var track = Track;
+            g.Clear(track);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            var fore = selected ? Ui.Text : hover ? Ui.Mix(Ui.Muted, Ui.Text, 0.6) : Ui.Muted;
-            TextRenderer.DrawText(g, Text.ToUpperInvariant().Replace("HZ", "Hz"), Font, new Rectangle(0, 0, Width, Height - 6), fore,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             if (selected || hover)
             {
-                var c = selected ? Ui.Accent : Ui.Mix(Ui.Border, bg, 0.2);
-                if (selected)
-                    using (var glow = new SolidBrush(Color.FromArgb(Ui.Dark ? 70 : 40, Ui.Accent)))
-                    using (var gp = Ui.Round(new RectangleF(6, Height - 7, Width - 12, 6), 3))
-                        g.FillPath(glow, gp);
-                using (var b = new SolidBrush(c))
-                using (var p = Ui.Round(new RectangleF(10, Height - 5, Width - 20, 3), 1.5f))
-                    g.FillPath(b, p);
+                var r = new RectangleF(1, 1, Width - 2.5f, Height - 2.5f);
+                using (var p = Ui.Round(r, Height / 2f - 1))
+                {
+                    var fill = selected ? Ui.Mix(track, Ui.Accent, Ui.Dark ? 0.3 : 0.18) : Ui.Mix(track, Ui.Text, 0.07);
+                    using (var b = new SolidBrush(fill)) g.FillPath(b, p);
+                    if (selected) using (var pen = new Pen(Ui.Mix(track, Ui.Accent, 0.75), 1.2f)) g.DrawPath(pen, p);
+                }
             }
+            var fore = selected ? Ui.Text : hover ? Ui.Mix(Ui.Muted, Ui.Text, 0.6) : Ui.Muted;
+            int tx = 0;
+            if (ShowIcon && !string.IsNullOrEmpty(Icon))
+            {
+                var ic = selected ? Ui.Mix(Ui.Accent, Ui.Text, Ui.Dark ? 0.35 : 0.1) : fore;
+                Ui.DrawText(g, Icon, Ui.Zf(IconSmall), new Rectangle(10, 0, 20, Height), ic,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                tx = 18;
+            }
+            Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle(tx, 0, Width - tx, Height), fore,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
         }
     }
 
@@ -5392,6 +5518,7 @@ namespace MouseSettingsApp
             FlatStyle = FlatStyle.Flat;
             ItemHeight = 26;
             Cursor = Cursors.Hand;
+            FontChanged += delegate { int h = (int)Math.Round(26 * Ui.Zoom); if (ItemHeight != h) ItemHeight = h; };
             BackColor = Ui.Input; ForeColor = Ui.Text;
         }
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -5413,7 +5540,7 @@ namespace MouseSettingsApp
             if (e.Index < 0 || (e.State & DrawItemState.ComboBoxEdit) != 0) return;   // the closed box is drawn in WndProc
             bool sel = (e.State & DrawItemState.Selected) != 0;
             using (var b = new SolidBrush(sel ? Ui.Accent : Ui.Input)) e.Graphics.FillRectangle(b, e.Bounds);
-            TextRenderer.DrawText(e.Graphics, GetItemText(Items[e.Index]), Font, new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 10, e.Bounds.Height),
+            Ui.DrawText(e.Graphics, GetItemText(Items[e.Index]), Ui.Zf(Font), new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 10, e.Bounds.Height),
                 sel ? Color.White : Ui.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
 
@@ -5449,7 +5576,7 @@ namespace MouseSettingsApp
             }
             string text = SelectedIndex >= 0 ? GetItemText(SelectedItem) : "";
             var fore = !Enabled ? Ui.Muted : Changed ? Ui.Accent : Ui.Text;
-            TextRenderer.DrawText(g, text, Changed ? Ui.Bold : Font, new Rectangle(10, 0, Width - 38, Height), fore,
+            Ui.DrawText(g, text, Ui.Zf(Changed ? Ui.Bold : Font), new Rectangle(10, 0, Width - 38, Height), fore,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             float cx = Width - 17, cy = Height / 2f;
             using (var pen = new Pen(Enabled ? Ui.Muted : Ui.Border, 1.8f))
@@ -5477,7 +5604,7 @@ namespace MouseSettingsApp
                 using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, p);
             }
             if (!string.IsNullOrEmpty(Title))
-                TextRenderer.DrawText(g, Title, Ui.Bold, new Point(14, 8), Ui.Text, TextFormatFlags.NoPrefix);
+                Ui.DrawText(g, Title, Ui.Zf(Ui.Bold), new Point(14, 8), Ui.Text, TextFormatFlags.NoPrefix);
         }
     }
 
@@ -5658,9 +5785,10 @@ namespace MouseSettingsApp
             g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
             if (!Connected)
             {
-                TextRenderer.DrawText(g, "No controller found. Plug in your controller or turn it on.", Ui.Base, ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Ui.DrawText(g, "No controller found. Plug in your controller or turn it on.", Ui.Zf(Ui.Base), ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 return;
             }
+            if (Ui.Zoom != 1f) g.ScaleTransform(Ui.Zoom, Ui.Zoom);
             using (var body = BodyPath())
             {
                 using (var b = new SolidBrush(Ui.Surface)) g.FillPath(b, body);
@@ -5679,7 +5807,7 @@ namespace MouseSettingsApp
                     using (var b = new SolidBrush(Ui.Mix(Ui.Accent, Ui.Surface, 0.3))) g.FillRectangle(b, sp[19].X + 10, sp[19].Y - 6, sp[19].Width - 20, 3);
             }
             string name = !string.IsNullOrEmpty(Caption) ? Caption : Style == Edge ? "DualSense Edge" : Style == DualSense ? "DualSense" : Style == DualShock4 ? "DualShock 4" : "Xbox-style controller";
-            TextRenderer.DrawText(g, name, Ui.Small, new Rectangle(171, 302, 320, 22), Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            Ui.DrawText(g, name, Ui.Zf(Ui.Small), new Rectangle(171, 302, 320, 22), Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             for (int i = 0; i < sp.Length; i++) if (i != 19 && sp[i].Width > 0) DrawSpot(g, i, sp[i]);
             if (Editable) { DrawTags(g, true); DrawTags(g, false); }
         }
@@ -5709,7 +5837,7 @@ namespace MouseSettingsApp
                 using (var b = new SolidBrush(Ui.Mix(down ? Color.White : Ui.Accent, fill, 0.45))) g.FillEllipse(b, cx - 9, cy - 9, 18, 18);
             }
             var font = IconMark(i) ? Ui.IconFont : face ? Ui.Bold : Ui.Small;
-            TextRenderer.DrawText(g, Mark(i), font, r, text,
+            Ui.DrawText(g, Mark(i), Ui.Zf(font), r, text,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
         }
 
@@ -5732,7 +5860,7 @@ namespace MouseSettingsApp
                     using (var b = new SolidBrush(Ui.AccentLight)) g.FillPath(b, p);
                     using (var pen = new Pen(Ui.Accent)) g.DrawPath(pen, p);
                 }
-                TextRenderer.DrawText(g, "\u2192 " + EdgeProfiles.Buttons[Map[i]], Ui.Small, tag, Ui.Text,
+                Ui.DrawText(g, "\u2192 " + EdgeProfiles.Buttons[Map[i]], Ui.Zf(Ui.Small), tag, Ui.Text,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             }
         }
@@ -5740,6 +5868,7 @@ namespace MouseSettingsApp
         int HitTest(Point p)
         {
             if (!Editable) return -1;
+            p = new Point((int)(p.X / Ui.Zoom), (int)(p.Y / Ui.Zoom));
             var sp = Spots;
             for (int i = 0; i < 16; i++) { var r = sp[i]; if (r.Width == 0) continue; r.Inflate(3, 3); if (r.Contains(p)) return i; }
             return -1;
@@ -5759,7 +5888,7 @@ namespace MouseSettingsApp
             base.OnMouseClick(e);
             int i = HitTest(e.Location);
             if (i < 0 || !Enabled) return;
-            var r = Spots[i];
+            var r = Ui.Zr(Spots[i]);
             ShowMapMenu(this, LeftSide[i] ? new Point(r.Right + 6, r.Top) : new Point(-(r.Left - 6), r.Top), Map, i, () => { Invalidate(); RaiseMapChanged(); });
         }
 
@@ -5919,7 +6048,7 @@ namespace MouseSettingsApp
                 using (var b = new SolidBrush(Ui.Surface)) g.FillPath(b, p);
                 using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, p);
             }
-            int textH = 66, ph = Height - textH - 16;
+            int textH = (int)(66 * Ui.Zoom), ph = Height - textH - 16;
             if (photo != null && ph > 20)
             {
                 if (glow.IsEmpty) glow = MainColor(photo);
@@ -5940,9 +6069,9 @@ namespace MouseSettingsApp
                 float w = photo.Width * scale, h = photo.Height * scale;
                 g.DrawImage(photo, cx - w / 2, cy - h / 2, w, h);
             }
-            TextRenderer.DrawText(g, Title ?? "", TitleFont, new Rectangle(10, Height - textH - 4, Width - 20, 34), Ui.Text,
+            Ui.DrawText(g, Title ?? "", Ui.Zf(TitleFont), new Rectangle(10, Height - textH - 4, Width - 20, (int)(34 * Ui.Zoom)), Ui.Text,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-            TextRenderer.DrawText(g, Sub ?? "", Ui.Small, new Rectangle(10, Height - 34, Width - 20, 24), Ui.Muted,
+            Ui.DrawText(g, Sub ?? "", Ui.Zf(Ui.Small), new Rectangle(10, Height - (int)(34 * Ui.Zoom), Width - 20, (int)(24 * Ui.Zoom)), Ui.Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
     }
@@ -5979,9 +6108,9 @@ namespace MouseSettingsApp
                     using (var pen = new Pen(changed || hot ? Ui.Accent : Ui.ButtonBorder, changed || hot ? 1.8f : 1f)) g.DrawPath(pen, p);
                 }
                 string does = !changed ? "normal" : i >= 14 && Pad.Map[i] == i ? "Nothing" : EdgeProfiles.Buttons[Pad.Map[i]];
-                TextRenderer.DrawText(g, EdgeProfiles.Buttons[i], Ui.Small, new Rectangle(r.X + 10, r.Y + 2, r.Width - 14, r.Height / 2), Enabled ? Ui.Muted : Ui.Border,
+                Ui.DrawText(g, EdgeProfiles.Buttons[i], Ui.Zf(Ui.Small), new Rectangle(r.X + 10, r.Y + 2, r.Width - 14, r.Height / 2), Enabled ? Ui.Muted : Ui.Border,
                     TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                TextRenderer.DrawText(g, (changed ? "\u2192 " : "") + does, changed ? Ui.Bold : Ui.Small, new Rectangle(r.X + 10, r.Y + r.Height / 2, r.Width - 14, r.Height / 2 - 2),
+                Ui.DrawText(g, (changed ? "\u2192 " : "") + does, Ui.Zf(changed ? Ui.Bold : Ui.Small), new Rectangle(r.X + 10, r.Y + r.Height / 2, r.Width - 14, r.Height / 2 - 2),
                     !Enabled ? Ui.Muted : changed ? Ui.Accent : Ui.Text, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             }
         }
@@ -6037,9 +6166,9 @@ namespace MouseSettingsApp
                     using (var pen = new Pen(changed || hot ? Ui.Accent : Ui.ButtonBorder, changed || hot ? 1.8f : 1f)) g.DrawPath(pen, p);
                 }
                 string does = !has ? "not here" : Settings.Does(i);
-                TextRenderer.DrawText(g, GsSettings.Slots[i], Ui.Small, new Rectangle(r.X + 10, r.Y + 2, r.Width - 14, r.Height / 2), Enabled && has ? Ui.Muted : Ui.Border,
+                Ui.DrawText(g, GsSettings.Slots[i], Ui.Zf(Ui.Small), new Rectangle(r.X + 10, r.Y + 2, r.Width - 14, r.Height / 2), Enabled && has ? Ui.Muted : Ui.Border,
                     TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                TextRenderer.DrawText(g, (changed ? "\u2192 " : "") + does, changed ? Ui.Bold : Ui.Small, new Rectangle(r.X + 10, r.Y + r.Height / 2, r.Width - 14, r.Height / 2 - 2),
+                Ui.DrawText(g, (changed ? "\u2192 " : "") + does, Ui.Zf(changed ? Ui.Bold : Ui.Small), new Rectangle(r.X + 10, r.Y + r.Height / 2, r.Width - 14, r.Height / 2 - 2),
                     !Enabled || !has ? Ui.Muted : changed ? Ui.Accent : Ui.Text, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             }
         }
@@ -6131,7 +6260,7 @@ namespace MouseSettingsApp
             float k = h - 6;
             float kx = Checked ? track.Right - k - 3 : track.X + 3;
             g.FillEllipse(Brushes.White, kx, y + 3, k, k);
-            TextRenderer.DrawText(g, Text, Font, new Rectangle((int)(w + 12), 0, Width - (int)w - 12, Height), Enabled ? ForeColor : Ui.Muted,
+            Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle((int)(w + 12), 0, Width - (int)w - 12, Height), Enabled ? ForeColor : Ui.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
     }
@@ -6290,7 +6419,7 @@ namespace MouseSettingsApp
             using (var pen = new Pen(Ui.ButtonBorder)) g.DrawRectangle(pen, area);
             if (Values == null || Values.Count == 0)
             {
-                TextRenderer.DrawText(g, "Results show here", Ui.Base, area, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Ui.DrawText(g, "Results show here", Ui.Zf(Ui.Base), area, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 return;
             }
             double top = Math.Max(Target, Values.Max()) * 1.1;
@@ -6306,10 +6435,10 @@ namespace MouseSettingsApp
             {
                 float y = (float)(area.Bottom - 4 - Target / top * (area.Height - 8));
                 using (var pen = new Pen(Ui.Muted, 1.5f) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash }) g.DrawLine(pen, area.X + 2, y, area.Right - 2, y);
-                TextRenderer.DrawText(g, "Set: " + Target + " Hz", Ui.Small, new Point(area.X + 6, (int)y - 18), Ui.Muted);
+                Ui.DrawText(g, "Set: " + Target + " Hz", Ui.Zf(Ui.Small), new Point(area.X + 6, (int)y - 18), Ui.Muted);
             }
-            TextRenderer.DrawText(g, "0 s", Ui.Small, new Point(0, Height - 18), Ui.Muted);
-            TextRenderer.DrawText(g, "3 s", Ui.Small, new Rectangle(0, Height - 18, Width, 18), Ui.Muted, TextFormatFlags.Right);
+            Ui.DrawText(g, "0 s", Ui.Zf(Ui.Small), new Point(0, Height - 18), Ui.Muted);
+            Ui.DrawText(g, "3 s", Ui.Zf(Ui.Small), new Rectangle(0, Height - 18, Width, 18), Ui.Muted, TextFormatFlags.Right);
         }
     }
 
@@ -6374,9 +6503,10 @@ namespace MouseSettingsApp
             g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
             if (!Connected)
             {
-                TextRenderer.DrawText(g, "No controller found. Plug in your controller or turn it on.", Ui.Base, ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Ui.DrawText(g, "No controller found. Plug in your controller or turn it on.", Ui.Zf(Ui.Base), ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 return;
             }
+            if (Ui.Zoom != 1f) g.ScaleTransform(Ui.Zoom, Ui.Zoom);
             var p = State.Pad;
             Trigger(g, Sony ? "L2" : "LT", p.LT, new Rectangle(40, 4, 140, 22));
             Trigger(g, Sony ? "R2" : "RT", p.RT, new Rectangle(462, 4, 140, 22));
@@ -6433,7 +6563,7 @@ namespace MouseSettingsApp
                 }
                 using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, path);
             }
-            TextRenderer.DrawText(g, name + "  " + (v * 100 / 255) + "%", Ui.Small, r, v > 127 ? Color.White : Ui.ButtonText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            Ui.DrawText(g, name + "  " + (v * 100 / 255) + "%", Ui.Zf(Ui.Small), r, v > 127 ? Color.White : Ui.ButtonText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
 
         void Pill(Graphics g, string text, bool on, Rectangle r, Color lit)
@@ -6443,7 +6573,7 @@ namespace MouseSettingsApp
                 using (var b = new SolidBrush(on ? lit : Ui.ButtonBg)) g.FillPath(b, path);
                 using (var pen = new Pen(on ? lit : Ui.ButtonBorder)) g.DrawPath(pen, path);
             }
-            TextRenderer.DrawText(g, text, Ui.Small, r, on ? Color.White : Ui.ButtonText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            Ui.DrawText(g, text, Ui.Zf(Ui.Small), r, on ? Color.White : Ui.ButtonText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
 
         void Face(Graphics g, string text, bool on, int cx, int cy, Color c)
@@ -6451,21 +6581,203 @@ namespace MouseSettingsApp
             var r = new Rectangle(cx - 14, cy - 14, 28, 28);
             using (var b = new SolidBrush(on ? c : Ui.ButtonBg)) g.FillEllipse(b, r);
             using (var pen = new Pen(c, 2f)) g.DrawEllipse(pen, r);
-            TextRenderer.DrawText(g, text, Ui.Bold, r, on ? Color.White : c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            Ui.DrawText(g, text, Ui.Zf(Ui.Bold), r, on ? Color.White : c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+
+        // Stick trails and the range test: where each stick has been lately, and how far it reached in each direction.
+        const int Bins = 72, TrailLen = 28;
+        readonly double[][] reach = { new double[Bins], new double[Bins] };
+        readonly List<PointF>[] trail = { new List<PointF>(), new List<PointF>() };
+        public bool ShowRange = true;
+
+        public void ClearRange()
+        {
+            for (int s = 0; s < 2; s++) { Array.Clear(reach[s], 0, Bins); trail[s].Clear(); }
+            Invalidate();
+        }
+
+        void Record(int s, short x, short y)
+        {
+            float fx = x / 32767f, fy = y / 32767f;
+            var t = trail[s];
+            if (t.Count == 0 || Math.Abs(t[t.Count - 1].X - fx) > 0.004f || Math.Abs(t[t.Count - 1].Y - fy) > 0.004f) t.Add(new PointF(fx, fy));
+            else if (t.Count > 0) t.RemoveAt(0);           // fades out while the stick rests
+            while (t.Count > TrailLen) t.RemoveAt(0);
+            double r = Math.Sqrt(fx * fx + fy * fy);
+            if (r < 0.5) return;                            // only the outer part counts for range
+            int bin = (int)((Math.Atan2(fy, fx) + Math.PI) / (2 * Math.PI) * Bins) % Bins;
+            if (r > reach[s][bin]) reach[s][bin] = r;
+        }
+
+        // Average of how far the stick reached at the edge (1.0 = all the way), 0 if not tested.
+        public double AvgReach(int s)
+        {
+            var got = reach[s].Where(r => r > 0).ToList();
+            return got.Count == 0 ? 0 : got.Average();
+        }
+
+        // Share of directions reached, and the average distance from a perfect circle (0.06 = 6%).
+        public void RangeResult(int s, out double covered, out double error)
+        {
+            int n = 0; double sum = 0;
+            foreach (var r in reach[s]) if (r > 0) { n++; sum += Math.Abs(Math.Min(r, 1.5) - 1); }
+            covered = n / (double)Bins;
+            error = n > 0 ? sum / n : 0;
         }
 
         void Stick(Graphics g, int cx, int cy, short x, short y, bool pressed, string label)
         {
             const int R = 70;
+            int s = cx < Width / Ui.Zoom / 2 ? 0 : 1;
+            Record(s, x, y);
             var outer = new Rectangle(cx - R, cy - R, R * 2, R * 2);
             using (var b = new SolidBrush(Ui.ButtonBg)) g.FillEllipse(b, outer);
             using (var pen = new Pen(Ui.Border)) { g.DrawLine(pen, cx - R, cy, cx + R, cy); g.DrawLine(pen, cx, cy - R, cx, cy + R); }
             int dz = (int)(R * 0.24);
             using (var pen = new Pen(Ui.Muted) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash }) g.DrawEllipse(pen, cx - dz, cy - dz, dz * 2, dz * 2);
             using (var pen = new Pen(pressed ? Ui.Accent : Ui.ButtonBorder, pressed ? 4f : 1f)) g.DrawEllipse(pen, outer);
+
+            // How far the stick reached in each direction
+            double covered, error;
+            RangeResult(s, out covered, out error);
+            if (ShowRange && covered > 0)
+            {
+                var pts = new List<PointF>();
+                for (int i = 0; i < Bins; i++)
+                {
+                    double r = Math.Min(reach[s][i], 1.2);
+                    if (r <= 0) continue;
+                    double a = (i + 0.5) / Bins * 2 * Math.PI - Math.PI;
+                    pts.Add(new PointF(cx + (float)(Math.Cos(a) * r * R), cy - (float)(Math.Sin(a) * r * R)));
+                }
+                var col = Ui.Mix(Ui.Accent, Color.White, 0.3f);
+                if (covered >= 0.98 && pts.Count > 2)
+                {
+                    using (var b = new SolidBrush(Color.FromArgb(40, Ui.Accent))) g.FillPolygon(b, pts.ToArray());
+                    using (var pen = new Pen(col, 1.6f)) g.DrawPolygon(pen, pts.ToArray());
+                }
+                else using (var b = new SolidBrush(col)) foreach (var pt in pts) g.FillEllipse(b, pt.X - 1.6f, pt.Y - 1.6f, 3.2f, 3.2f);
+            }
+
+            // Fading trail behind the dot
+            var t = trail[s];
+            for (int i = 1; i < t.Count; i++)
+            {
+                int alpha = 30 + 170 * i / t.Count;
+                using (var pen = new Pen(Color.FromArgb(alpha, Ui.Accent), 1.5f + 3f * i / t.Count) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round })
+                    g.DrawLine(pen, cx + t[i - 1].X * R, cy - t[i - 1].Y * R, cx + t[i].X * R, cy - t[i].Y * R);
+            }
+
             float dx = cx + x / 32767f * R, dy = cy - y / 32767f * R;
+            using (var glow = new SolidBrush(Color.FromArgb(60, Ui.Accent))) g.FillEllipse(glow, dx - 14, dy - 14, 28, 28);
             using (var b = new SolidBrush(Ui.Accent)) g.FillEllipse(b, dx - 9, dy - 9, 18, 18);
-            TextRenderer.DrawText(g, label + (pressed ? " (pressed)" : ""), Ui.Small, new Rectangle(cx - 90, cy + R + 6, 180, 22), Ui.Muted, TextFormatFlags.HorizontalCenter);
+            string range = !ShowRange ? "" : covered < 0.98 ? "  ·  range " + (int)(covered * 100) + "%" : "  ·  " + Math.Round(error * 100, 1) + "% off round";
+            Ui.DrawText(g, label + (pressed ? " (pressed)" : "") + range, Ui.Zf(Ui.Small), new Rectangle(cx - 105, cy + R + 6, 210, 22), Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // A row of small stat tiles: a label on top, a big value under it.
+    class StatTiles : Control
+    {
+        public string[] Labels = new string[0], Values = new string[0];
+        public Color[] ValueColors;
+        public StatTiles()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+        static readonly Font LabelFont = new Font("Segoe UI", 8.5F), ValueFont = new Font("Segoe UI Semibold", 11F);
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            var bg = Parent != null ? Parent.BackColor : Ui.Page;
+            g.Clear(bg);
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            int n = Math.Max(1, Labels.Length), gap = 8;
+            float w = (Width - gap * (n - 1)) / (float)n;
+            for (int i = 0; i < Labels.Length; i++)
+            {
+                var r = new RectangleF(i * (w + gap), 0.5f, w - 1, Height - 1.5f);
+                using (var p = Ui.Round(r, 8))
+                {
+                    using (var b = new SolidBrush(Ui.Mix(bg, Ui.ButtonBg, 0.8))) g.FillPath(b, p);
+                    using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, p);
+                }
+                var rr = Rectangle.Round(r);
+                Ui.DrawText(g, Labels[i], Ui.Zf(LabelFont), new Rectangle(rr.X + 10, rr.Y + (int)(6 * Ui.Zoom), rr.Width - 14, (int)(18 * Ui.Zoom)), Ui.Muted,
+                    TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                string v = i < Values.Length && !string.IsNullOrEmpty(Values[i]) ? Values[i] : "—";
+                var vc = ValueColors != null && i < ValueColors.Length && ValueColors[i] != Color.Empty ? ValueColors[i] : Ui.Text;
+                Ui.DrawText(g, v, Ui.Zf(ValueFont), new Rectangle(rr.X + 10, rr.Y + (int)(26 * Ui.Zoom), rr.Width - 14, rr.Height - (int)(30 * Ui.Zoom)), vc,
+                    TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            }
+        }
+    }
+
+    // Input -> output graph for GameSir deadzones and output range, one line per stick and trigger.
+    class DzGraph : Control
+    {
+        public GsDeadzones Data;
+        public int Highlight = -1;
+        public static readonly Color[] LineColors = { Color.FromArgb(244, 63, 94), Color.FromArgb(56, 189, 248), Color.FromArgb(250, 204, 21), Color.FromArgb(52, 211, 153) };
+        public DzGraph() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            var bg = Parent != null ? Parent.BackColor : Ui.Page;
+            g.Clear(bg);
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            var box = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var p = Ui.Round(box, 10))
+            {
+                using (var b = new SolidBrush(Ui.Mix(bg, Ui.ButtonBg, 0.7))) g.FillPath(b, p);
+                using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, p);
+            }
+            float zw = Width / Ui.Zoom, zh = Height / Ui.Zoom;
+            if (Ui.Zoom != 1f) g.ScaleTransform(Ui.Zoom, Ui.Zoom);   // drawn at normal size, then zoomed
+            var plot = new RectangleF(34, 14, zw - 50, zh - 44);
+            using (var pen = new Pen(Ui.Mix(Ui.ButtonBorder, bg, 0.2)))
+                for (int k = 0; k <= 4; k++)
+                {
+                    float x = plot.X + plot.Width * k / 4f, y = plot.Y + plot.Height * k / 4f;
+                    g.DrawLine(pen, x, plot.Y, x, plot.Bottom);
+                    g.DrawLine(pen, plot.X, y, plot.Right, y);
+                }
+            Ui.DrawText(g, "out", Ui.Zf(Ui.Small), new Rectangle(2, (int)plot.Y - 4, 32, 18), Ui.Muted, TextFormatFlags.Left);
+            Ui.DrawText(g, "how far you push →", Ui.Zf(Ui.Small), new Rectangle((int)plot.X, (int)plot.Bottom + 6, (int)plot.Width, 18), Ui.Muted, TextFormatFlags.HorizontalCenter);
+            for (int i = 0; i < 4; i++)
+            {
+                if (Data == null || !Data.Has[i]) continue;
+                var pts = new PointF[61];
+                for (int s = 0; s <= 60; s++)
+                {
+                    double inp = s / 60.0, outp = Data.Output(i, inp);
+                    pts[s] = new PointF(plot.X + (float)inp * plot.Width, plot.Bottom - (float)outp * plot.Height);
+                }
+                bool hi = Highlight < 0 || Highlight == i;
+                using (var pen = new Pen(Color.FromArgb(hi ? 255 : 70, LineColors[i]), hi ? 2.4f : 1.4f)) g.DrawLines(pen, pts);
+            }
+            if (Data == null)
+                Ui.DrawText(g, "Read your controller to see its curves", Ui.Zf(Ui.Small), Rectangle.Round(plot), Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    // A small colored tag like "INPUT RANGE".
+    class TagChip : Control
+    {
+        static readonly Font TagFont = new Font("Segoe UI Semibold", 7.5F);
+        public TagChip(string text) { Text = text; SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true); Size = new Size(TextRenderer.MeasureText(text, TagFont).Width + 14, 20); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            var bg = Parent != null ? Parent.BackColor : Ui.Page;
+            g.Clear(bg);
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var p = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 5))
+            {
+                using (var b = new SolidBrush(Ui.Mix(bg, Ui.Accent, 0.18))) g.FillPath(b, p);
+                using (var pen = new Pen(Ui.Mix(bg, Ui.Accent, 0.55))) g.DrawPath(pen, p);
+            }
+            Ui.DrawText(g, Text, Ui.Zf(TagFont), ClientRectangle, Ui.Mix(Ui.Accent, Ui.Text, Ui.Dark ? 0.45 : 0.1), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
     }
 
@@ -6487,7 +6799,7 @@ namespace MouseSettingsApp
             g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
             if (Keys == null)
             {
-                TextRenderer.DrawText(g, "Waiting for the keyboard...", Ui.Base, ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Ui.DrawText(g, "Waiting for the keyboard...", Ui.Zf(Ui.Base), ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 return;
             }
             int cols = 0;
@@ -6523,12 +6835,12 @@ namespace MouseSettingsApp
                         bool deep = d > MaxUm / 2;
                         string name = NameOf != null ? NameOf(code) : code.ToString();
                         var font = Ui.Small;
-                        if (TextRenderer.MeasureText(name, font).Width > box.Width - 2)
+                        if (TextRenderer.MeasureText(name, Ui.Zf(font)).Width > box.Width - 2)
                         {
                             if (tiny == null || tiny.Size != font.Size * 0.8f) tiny = new Font(font.FontFamily, font.Size * 0.8f);
                             font = tiny;
                         }
-                        TextRenderer.DrawText(g, name, font, Rectangle.Round(box), deep ? Color.White : Ui.ButtonText,
+                        Ui.DrawText(g, name, Ui.Zf(font), Rectangle.Round(box), deep ? Color.White : Ui.ButtonText,
                             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                     }
                 }
@@ -6567,7 +6879,7 @@ namespace MouseSettingsApp
             var flags = TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis;
             if (TextAlign == ContentAlignment.TopRight || TextAlign == ContentAlignment.MiddleRight || TextAlign == ContentAlignment.BottomRight) flags |= TextFormatFlags.Right;
             else if (TextAlign == ContentAlignment.TopCenter || TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.BottomCenter) flags |= TextFormatFlags.HorizontalCenter;
-            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Ui.Mix(Ui.Muted, BackColor.A == 0 && Parent != null ? Parent.BackColor : BackColor, 0.35), flags);
+            Ui.DrawText(e.Graphics, Text, Ui.Zf(Font), ClientRectangle, Ui.Mix(Ui.Muted, BackColor.A == 0 && Parent != null ? Parent.BackColor : BackColor, 0.35), flags);
         }
     }
 
@@ -6733,7 +7045,7 @@ namespace MouseSettingsApp
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageAuto = 12, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageAuto = 12, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -6915,9 +7227,10 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 19, 14, 21, 17, 18, 15 }, new[] { 11 }, new[] { 12 }, new[] { 13 } };
-        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, null, "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons" };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 11 }, new[] { 12 }, new[] { 13 } };
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, null, "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks" };
         readonly int[] groupLast = { 0, 6, 16, 11, 12, 13 };
+        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, null, "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2" };
         Panel tabBar;
         int curPage = -1;
         Devices devs;
@@ -6929,7 +7242,7 @@ namespace MouseSettingsApp
         {
             if (devs == null) return true;
             if (page == PageKr || page == PageKt || page == PageKl) return devs.KeyboardGrava;
-            if (page == PageCs) return devs.PadTarantula && !devs.PadSony;
+            if (page == PageCs || page == PageSticks) return devs.PadTarantula && !devs.PadSony;
             if (page == PagePs) return devs.PadSony;
             if (page == PageCal) return devs.PadTarantula || devs.PadSony;
             if (page == PageVib) return devs.PadXInput || devs.PadSony || devs.PadSwitch;
@@ -6951,6 +7264,9 @@ namespace MouseSettingsApp
             navButtons[0].Sub = logi != null ? logi.ToString() : activeMouseName ?? d.Mouse ?? "No mouse found";
             navButtons[1].Sub = d.Keyboard ?? "No keyboard found";
             navButtons[2].Sub = d.Controller ?? "Not connected";
+            navButtons[0].Dot = d.Mouse != null || logi != null ? 1 : 2;
+            navButtons[1].Dot = d.Keyboard != null ? 1 : 2;
+            navButtons[2].Dot = d.Controller != null ? 1 : 2;
             for (int i = 0; i < 3; i++) navButtons[i].Invalidate();
             PsConnect();
             SwConnect();
@@ -7002,13 +7318,25 @@ namespace MouseSettingsApp
         void BuildTabBar()
         {
             tabBar = new Panel { Bounds = new Rectangle(238, 14, 662, 42), BackColor = Ui.Page, Visible = false };
-            tabBar.Paint += (s, e) => { using (var pen = new Pen(Ui.Mix(Ui.Border, tabBar.BackColor, 0.5))) e.Graphics.DrawLine(pen, 0, tabBar.Height - 3, tabBar.Width, tabBar.Height - 3); };
+            // One rounded bar behind the visible tabs.
+            tabBar.Paint += (s, e) =>
+            {
+                if (!(tabBar.Tag is Rectangle)) return;
+                var r = Ui.Zr((Rectangle)tabBar.Tag);
+                var g = e.Graphics;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using (var p = Ui.Round(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1), r.Height / 2f))
+                {
+                    using (var b = new SolidBrush(TabButton.Track)) g.FillPath(b, p);
+                    using (var pen = new Pen(Ui.Mix(TabButton.Track, Ui.Border, 0.45))) g.DrawPath(pen, p);
+                }
+            };
             tabBtns = new Button[TabNames.Length];
             for (int i = 0; i < TabNames.Length; i++)
             {
                 int idx = i;
                 if (TabNames[i] == null) continue;
-                var b = new TabButton { Text = TabNames[i], Bounds = new Rectangle(0, 2, TabButton.WidthFor(TabNames[i]), 38), UseMnemonic = false };
+                var b = new TabButton { Text = TabNames[i], Icon = TabIcons[i], Bounds = new Rectangle(0, 5, 80, 32), UseMnemonic = false };
                 b.Click += delegate { SelectPage(idx); };
                 tabBtns[i] = b;
                 tabBar.Controls.Add(b);
@@ -7029,20 +7357,29 @@ namespace MouseSettingsApp
                 b.Visible = show;
                 if (!show) continue;
             }
-            foreach (int pg in grp)
+            // Icons when they fit, centered in one rounded bar.
+            var shown = grp.Where(pg => pg < tabBtns.Length && tabBtns[pg] != null && PageAvailable(pg)).Select(pg => (TabButton)tabBtns[pg]).ToList();
+            const int barWidth = 662;   // normal size; zoomed below
+            bool icons = shown.Sum(b => b.WidthFor(true) + 2) + 8 <= barWidth;
+            int total = shown.Sum(b => b.WidthFor(icons) + 2) - 2 + 8;
+            x = Math.Max(0, (barWidth - total) / 2) + 4;
+            tabBar.Tag = new Rectangle(x - 4, 1, total, 40);
+            foreach (var b in shown)
             {
-                if (pg >= tabBtns.Length || tabBtns[pg] == null || !PageAvailable(pg)) continue;
-                var b = tabBtns[pg];
-                b.Left = x; x += b.Width + 2;
-                ((TabButton)b).Selected = pg == index;
+                b.ShowIcon = icons;
+                int w = b.WidthFor(icons);
+                Place(b, new Rectangle(x, 5, w, 32));
+                x += w + 2;
+                b.Selected = Array.IndexOf(tabBtns, b) == index;
             }
+            tabBar.Invalidate();
             tabBar.BringToFront();
         }
 
         void BuildPages()
         {
             BuildTabBar();
-            pages = new Panel[22];
+            pages = new Panel[23];
             for (int i = 0; i < pages.Length; i++)
             {
                 pages[i] = new Panel { Bounds = new Rectangle(238, 22, 662, 582), Visible = false, BackColor = Ui.Page };
@@ -7061,6 +7398,7 @@ namespace MouseSettingsApp
             BuildControllerPage(pages[PageCt]);
             BuildVibrationPage(pages[PageVib]);
             BuildPadSettingsPage(pages[PageCs]);
+            BuildSticksPage(pages[PageSticks]);
             BuildPollTestPage(pages[PagePt]);
             BuildCalibratePage(pages[PageCal]);
             BuildPsSettingsPage(pages[PagePs]);
@@ -7456,7 +7794,7 @@ namespace MouseSettingsApp
             {
                 bool show = (kbHasRate || kbBusy) && (kbRates.Count == 0 || kbRates.Contains((int)b.Tag));
                 b.Visible = show;
-                if (show) { b.Left = kx; kx += 93; }
+                if (show) { PlaceX(b, kx); kx += 93; }
             }
             foreach (var b in kbRateBtns)
             {
@@ -8103,6 +8441,11 @@ namespace MouseSettingsApp
         Button padRumbleSave;
         int padGear = -1;
         bool padBusy;
+        // Stick bit depth: byte 48 of each profile holds 12 minus the bits (0 = 12 bit ... 4 = 8 bit).
+        const int PadBitOffset = 48;
+        Button[] padBitBtns;
+        Label padBitNow;
+        int padBits = -1;
 
         // Deadzones (Settings tab): start and end for both sticks and both triggers, in the profile in use
         FlatCombo[] padDzStart, padDzEnd;
@@ -8116,37 +8459,65 @@ namespace MouseSettingsApp
         static readonly int[] DzTrigStart = { 0, 10, 20, 30, 50, 80, 100, 150, 200, 250, 300 };
         static readonly int[] DzTrigEnd = { 700, 750, 800, 850, 900, 950, 1000 };
 
-        void BuildPadDeadzones(Panel p)
+        FlatCombo[] padDzMin, padDzMax;
+        int[][] padDzMinVals = new int[4][], padDzMaxVals = new int[4][];
+        DzGraph padDzGraph;
+        Label padDzInfo;
+        static readonly int[] DzMinOut = { 0, 20, 50, 100, 150, 200, 250, 300 };
+        static readonly int[] DzMaxOut = { 800, 850, 900, 950, 1000 };
+
+        // Sticks tab (GameSir): where each stick and trigger starts and ends (input range) and what the game gets (output range).
+        void BuildSticksPage(Panel p)
         {
-            p.Controls.Add(new Label { Text = "Deadzones (profile in use)", Font = Ui.Bold, Location = new Point(0, 412), Size = new Size(330, 26) });
-            padDzStart = new FlatCombo[4]; padDzEnd = new FlatCombo[4];
-            for (int half = 0; half < 2; half++)
-            {
-                int x = half * 340;
-                p.Controls.Add(new Label { Text = "Start", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(x + 112, 440), Size = new Size(100, 20) });
-                p.Controls.Add(new Label { Text = "Full at", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(x + 218, 440), Size = new Size(100, 20) });
-            }
+            padDzInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 30), Size = new Size(650, 22), UseMnemonic = false };
+            p.Controls.Add(padDzInfo);
+            var tagIn = new TagChip("INPUT RANGE") { Location = new Point(112, 62) };
+            var tagOut = new TagChip("OUTPUT RANGE") { Location = new Point(374, 62) };
+            p.Controls.Add(tagIn); p.Controls.Add(tagOut);
+            string[] heads = { "Start", "Full at", "Lowest out", "Highest out" };
+            for (int c = 0; c < 4; c++)
+                p.Controls.Add(new Label { Text = heads[c], Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(112 + c * 131, 88), Size = new Size(126, 20) });
+            padDzStart = new FlatCombo[4]; padDzEnd = new FlatCombo[4]; padDzMin = new FlatCombo[4]; padDzMax = new FlatCombo[4];
             for (int i = 0; i < 4; i++)
             {
-                int idx = i, x = (i < 2 ? 0 : 340), y = 464 + (i % 2) * 38;
-                p.Controls.Add(new Label { Text = GsDeadzones.Names[i], Font = Ui.Base, Location = new Point(x, y + 4), Size = new Size(108, 26) });
-                padDzStart[i] = new FlatCombo { Location = new Point(x + 112, y), Width = 98 };
-                padDzEnd[i] = new FlatCombo { Location = new Point(x + 218, y), Width = 98 };
-                padDzStart[i].SelectedIndexChanged += delegate { PadDzPicked(idx, true); };
-                padDzEnd[i].SelectedIndexChanged += delegate { PadDzPicked(idx, false); };
-                p.Controls.Add(padDzStart[i]); p.Controls.Add(padDzEnd[i]);
+                int idx = i, y = 112 + i * 40;
+                var dot = new ColorDot { Bounds = new Rectangle(-4, y + 3, 26, 26), Dot = DzGraph.LineColors[i], Cursor = Cursors.Default };
+                p.Controls.Add(dot);
+                p.Controls.Add(new Label { Text = GsDeadzones.Names[i], Font = Ui.Base, Location = new Point(22, y + 4), Size = new Size(88, 26) });
+                padDzStart[i] = new FlatCombo { Location = new Point(112, y), Width = 120 };
+                padDzEnd[i] = new FlatCombo { Location = new Point(243, y), Width = 120 };
+                padDzMin[i] = new FlatCombo { Location = new Point(374, y), Width = 120 };
+                padDzMax[i] = new FlatCombo { Location = new Point(505, y), Width = 120 };
+                padDzStart[i].SelectedIndexChanged += delegate { PadDzPicked(idx, 0); };
+                padDzEnd[i].SelectedIndexChanged += delegate { PadDzPicked(idx, 1); };
+                padDzMin[i].SelectedIndexChanged += delegate { PadDzPicked(idx, 2); };
+                padDzMax[i].SelectedIndexChanged += delegate { PadDzPicked(idx, 3); };
+                foreach (var c in new[] { padDzStart[i], padDzEnd[i], padDzMin[i], padDzMax[i] })
+                {
+                    c.Enter += delegate { padDzGraph.Highlight = idx; padDzGraph.Invalidate(); };
+                    p.Controls.Add(c);
+                }
             }
-            padDzSave = Ui.MakeButton("Save deadzones", new Rectangle(0, 542, 200, 38), true);
+            padDzGraph = new DzGraph { Bounds = new Rectangle(0, 286, 330, 230) };
+            p.Controls.Add(padDzGraph);
+            p.Controls.Add(new Label
+            {
+                Text = "Start: how far you push before anything happens. Hides stick drift.\n\n" +
+                       "Full at: how far you push for 100%. Lower it if a stick can't reach the edge.\n\n" +
+                       "Lowest out: the game gets this as soon as you pass Start. Match it to the game's own deadzone to skip it.\n\n" +
+                       "Highest out: the most the game ever gets.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(346, 290), Size = new Size(300, 226)
+            });
+            padDzSave = Ui.MakeButton("Save to controller", new Rectangle(0, 530, 220, 42), true);
             padDzSave.Click += delegate { SavePadDeadzones(); };
             p.Controls.Add(padDzSave);
-            padDzNote = new Label
-            {
-                Text = "Start: how far you move before it reacts. Full at: how far for 100%. Default leaves the controller's own setting.",
-                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(212, 542), Size = new Size(440, 40), UseMnemonic = false
-            };
+            var reread = Ui.MakeButton("Read from controller", new Rectangle(232, 530, 210, 42), false);
+            reread.Click += delegate { LoadPadSettings(); };
+            p.Controls.Add(reread);
+            padDzNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(454, 530), Size = new Size(200, 44), UseMnemonic = false,
+                                    Text = "Saved in the profile in use." };
             p.Controls.Add(padDzNote);
         }
-
         static string DzText(int v) { return v < 0 ? "Default" : (v % 10 == 0 ? (v / 10).ToString() : (v / 10.0).ToString("0.0")) + "%"; }
 
         void FillDzCombo(FlatCombo c, int[] steps, int cur, out int[] vals)
@@ -8169,15 +8540,44 @@ namespace MouseSettingsApp
                 bool has = d != null && d.Has[i];
                 FillDzCombo(padDzStart[i], i < 2 ? DzStickStart : DzTrigStart, has ? d.Start[i] : -1, out padDzStartVals[i]);
                 FillDzCombo(padDzEnd[i], i < 2 ? DzStickEnd : DzTrigEnd, has ? d.End[i] : -1, out padDzEndVals[i]);
+                FillOutCombo(i, d);
                 padDzStart[i].Enabled = padDzEnd[i].Enabled = has;
             }
             padDzFilling = false;
             padDzSave.Enabled = false;
+            padDzGraph.Data = padDzEdit;
+            padDzGraph.Invalidate();
         }
 
-        void PadDzPicked(int i, bool start)
+        // Output range boxes: only when the deadzone is on (the controller ignores them otherwise).
+        void FillOutCombo(int i, GsDeadzones d)
+        {
+            bool on = d != null && d.Has[i] && d.Start[i] >= 0;
+            int lo = d != null ? d.MinOut[i] : 0, hi = d != null ? d.MaxOut[i] : 1000;
+            var l1 = DzMinOut.ToList(); if (!l1.Contains(lo)) { l1.Add(lo); l1.Sort(); }
+            var l2 = DzMaxOut.ToList(); if (!l2.Contains(hi)) { l2.Add(hi); l2.Sort(); }
+            padDzMin[i].Items.Clear(); foreach (int v in l1) padDzMin[i].Items.Add(DzText(v));
+            padDzMax[i].Items.Clear(); foreach (int v in l2) padDzMax[i].Items.Add(DzText(v));
+            padDzMin[i].SelectedIndex = l1.IndexOf(lo); padDzMax[i].SelectedIndex = l2.IndexOf(hi);
+            padDzMinVals[i] = l1.ToArray(); padDzMaxVals[i] = l2.ToArray();
+            padDzMin[i].Enabled = padDzMax[i].Enabled = on && !padBusy;
+        }
+
+        void PadDzPicked(int i, int col)
         {
             if (padDzFilling || padDzEdit == null) return;
+            padDzGraph.Highlight = i;
+            if (col >= 2)
+            {
+                var oc = col == 2 ? padDzMin[i] : padDzMax[i];
+                if (oc.SelectedIndex < 0) return;
+                int ov = (col == 2 ? padDzMinVals[i] : padDzMaxVals[i])[oc.SelectedIndex];
+                if (col == 2) padDzEdit.MinOut[i] = ov; else padDzEdit.MaxOut[i] = ov;
+                padDzGraph.Invalidate();
+                padDzSave.Enabled = !padBusy && !padDzEdit.SameAs(padDzRead);
+                return;
+            }
+            bool start = col == 0;
             var c = start ? padDzStart[i] : padDzEnd[i];
             if (c.SelectedIndex < 0) return;
             int v = (start ? padDzStartVals[i] : padDzEndVals[i])[c.SelectedIndex];
@@ -8192,6 +8592,8 @@ namespace MouseSettingsApp
                 if (padDzEdit.End[i] < 0) { padDzEdit.End[i] = 1000; padDzEnd[i].SelectedIndex = Array.IndexOf(padDzEndVals[i], 1000); }
                 padDzFilling = false;
             }
+            padDzFilling = true; FillOutCombo(i, padDzEdit); padDzFilling = false;
+            padDzGraph.Invalidate();
             padDzSave.Enabled = !padBusy && !padDzEdit.SameAs(padDzRead);
         }
 
@@ -8253,7 +8655,29 @@ namespace MouseSettingsApp
                 Text = "Works with GameSir Tarantula CE, G7 Pro 8K and K2 8K, by cable or their 2.4G dongle. Close GameSir Connect while using this page.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 366), Size = new Size(650, 40)
             });
-            BuildPadDeadzones(p);
+            p.Controls.Add(new Label
+            {
+                Text = "Deadzones and output range are on the Sticks tab.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 410), Size = new Size(650, 22)
+            });
+
+            p.Controls.Add(new Label { Text = "Stick bit depth:", Font = Ui.Bold, Location = new Point(0, 446), Size = new Size(300, 26) });
+            padBitNow = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(342, 446), Size = new Size(300, 26), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
+            p.Controls.Add(padBitNow);
+            padBitBtns = new Button[5];
+            for (int i = 0; i < 5; i++)
+            {
+                int code = i;
+                var b = Ui.MakeButton(i == 0 ? "12 bit (full)" : (12 - i) + " bit", new Rectangle(i * 130, 476, 122, 42), false);
+                b.Click += delegate { SetPadBits(code); };
+                padBitBtns[i] = b;
+                p.Controls.Add(b);
+            }
+            p.Controls.Add(new Label
+            {
+                Text = "How finely stick movement is reported. 12 bit is the smoothest; lower steps it more coarsely. Saved for all profiles.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 524), Size = new Size(650, 40)
+            });
             SetPadSettingsEnabled(false);
         }
 
@@ -8261,9 +8685,14 @@ namespace MouseSettingsApp
         {
             foreach (var b in padRateBtns) b.Enabled = on;
             padRumbleLevel.Enabled = padRumbleSave.Enabled = on;
+            if (padBitBtns != null) foreach (var b in padBitBtns) b.Enabled = on && padBits >= 0;
             if (padDzStart != null)
             {
-                for (int i = 0; i < 4; i++) padDzStart[i].Enabled = padDzEnd[i].Enabled = on && padDzRead != null && padDzRead.Has[i];
+                for (int i = 0; i < 4; i++)
+                {
+                    padDzStart[i].Enabled = padDzEnd[i].Enabled = on && padDzRead != null && padDzRead.Has[i];
+                    padDzMin[i].Enabled = padDzMax[i].Enabled = on && padDzEdit != null && padDzEdit.Has[i] && padDzEdit.Start[i] >= 0;
+                }
                 padDzSave.Enabled = on && padDzEdit != null && !padDzEdit.SameAs(padDzRead);
             }
         }
@@ -8278,6 +8707,48 @@ namespace MouseSettingsApp
                 padRateBtns[i].FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
             }
             padRateNow.Text = padGear < 0 ? "" : "Now: " + GameSirPad.GearToHz(padGear) + " Hz";
+            UpdatePadBitButtons();
+        }
+
+        void UpdatePadBitButtons()
+        {
+            if (padBitBtns == null) return;
+            for (int i = 0; i < padBitBtns.Length; i++)
+            {
+                bool on = i == padBits;
+                padBitBtns[i].BackColor = on ? Ui.Accent : Ui.ButtonBg;
+                padBitBtns[i].ForeColor = on ? Color.White : Ui.ButtonText;
+                padBitBtns[i].FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+            }
+            padBitNow.Text = padBits < 0 ? "" : "Now: " + (12 - padBits) + " bit";
+        }
+
+        void SetPadBits(int code)
+        {
+            if (padBusy || code == padBits) return;
+            padBusy = true;
+            SetPadSettingsEnabled(false);
+            padSetInfo.Text = "Saving to your controller...";
+            bool ok = false;
+            RunInBackground(() =>
+            {
+                try
+                {
+                    using (var k = GameSirPad.Open())
+                    {
+                        if (k == null) return;
+                        ok = true;
+                        for (int p = 1; p <= GameSirPad.ShiftProfile; p++)
+                            ok &= k.WriteProfile(p, PadBitOffset, new[] { (byte)code });
+                    }
+                }
+                catch { ok = false; }
+            }, () =>
+            {
+                padBusy = false;
+                SetStatus(ok ? "Stick bit depth set to " + (12 - code) + " bit." : "The controller didn't take the change. Close GameSir Connect and Stick Labs, then try again.");
+                LoadPadSettings();
+            });
         }
 
         void LoadPadSettings()
@@ -8288,7 +8759,7 @@ namespace MouseSettingsApp
             padSetInfo.Text = "Reading your controller...";
             bool found = false;
             string fw = null;
-            int cur = -1, gear = -1, motor = -1;
+            int cur = -1, gear = -1, motor = -1, bits = -1;
             GsDeadzones dz = null;
             RunInBackground(() =>
             {
@@ -8302,7 +8773,7 @@ namespace MouseSettingsApp
                         cur = k.CurrentProfile();
                         int prof = cur >= 1 && cur <= 4 ? cur : 1;
                         var d = k.ReadProfile(prof, 0, 58);
-                        if (d != null && d.Length > GameSirPad.RateOffset) { gear = d[GameSirPad.RateOffset]; motor = d[32]; }
+                        if (d != null && d.Length > GameSirPad.RateOffset) { gear = d[GameSirPad.RateOffset]; motor = d[32]; if (d.Length > PadBitOffset) bits = d[PadBitOffset]; }
                         try { dz = GsDeadzones.Read(k, prof); } catch { dz = null; }
                     }
                 }
@@ -8310,12 +8781,14 @@ namespace MouseSettingsApp
             }, () =>
             {
                 padBusy = false;
-                if (!found) { padSetInfo.Text = "No supported GameSir found. Plug it in with the cable or its dongle."; padGear = -1; UpdatePadRateButtons(); return; }
+                if (!found) { padSetInfo.Text = padDzInfo.Text = "No supported GameSir found. Plug it in with the cable or its dongle."; padGear = -1; padBits = -1; UpdatePadRateButtons(); return; }
                 if (gear < 0) { padSetInfo.Text = "The controller didn't answer. Close GameSir Connect, then click \"Read from controller\"."; return; }
                 padGear = gear;
+                padBits = bits >= 0 && bits <= 4 ? bits : -1;
                 padRumbleLevel.Value = Math.Max(0, Math.Min(4, (int)Math.Round(motor / 25.0)));
                 ShowPadDeadzones(dz);
                 padSetInfo.Text = (devs != null && devs.Controller != null ? devs.Controller : "GameSir") + "  ·  firmware " + (fw ?? "?") + "  ·  using profile " + (cur == GameSirPad.ShiftProfile ? "Shift" : cur.ToString());
+                padDzInfo.Text = padSetInfo.Text;
                 UpdatePadRateButtons();
                 SetPadSettingsEnabled(true);
             });
@@ -8666,17 +9139,26 @@ namespace MouseSettingsApp
             p.Controls.Add(padReadout);
             p.Controls.Add(new Label
             {
-                Text = "Stick drift: let go of both sticks and click Check stick drift. Over 10% at rest means that stick is drifting.",
+                Text = "Spin each stick around the edge to test its range. For drift, let go of both sticks and click Check stick drift.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 424), Size = new Size(650, 22)
             });
             var joy = Ui.MakeButton("Windows controller settings...", new Rectangle(0, 462, 290, 42), false);
             joy.Click += delegate { try { Process.Start("joy.cpl"); } catch { } };
             p.Controls.Add(joy);
-            driftBtn = Ui.MakeButton("Check stick drift", new Rectangle(302, 462, 220, 42), true);
+            driftBtn = Ui.MakeButton("Check stick drift", new Rectangle(302, 462, 200, 42), true);
+            var clearRange = Ui.MakeButton("Reset range", new Rectangle(514, 462, 128, 42), false);
+            clearRange.Click += delegate { padView.ClearRange(); UpdateHealthTiles(); SetStatus("Range test cleared. Spin each stick slowly around the edge."); };
+            p.Controls.Add(clearRange);
             driftBtn.Click += delegate { StartDriftCheck(); };
             p.Controls.Add(driftBtn);
-            driftResult = new Label { Font = Ui.Small, ForeColor = Ui.Text, Location = new Point(0, 512), Size = new Size(650, 66), UseMnemonic = false };
+            driftResult = new Label { Font = Ui.Small, ForeColor = Ui.Text, Location = new Point(0, 512), Size = new Size(650, 66), UseMnemonic = false, Visible = false };
             p.Controls.Add(driftResult);
+            healthTiles = new StatTiles
+            {
+                Bounds = new Rectangle(0, 514, 642, 62),
+                Labels = new[] { "Drift (L / R)", "Noise", "Deadzone", "Roundness off", "Reach", "Last check" }
+            };
+            p.Controls.Add(healthTiles);
             padTimer = new System.Windows.Forms.Timer { Interval = 30 };
             padTimer.Tick += delegate { PollPad(); };
         }
@@ -8687,11 +9169,47 @@ namespace MouseSettingsApp
         bool driftOn;
         DateTime driftUntil;
         double driftL, driftR;
+        StatTiles healthTiles;
+        double[] noiseLo = new double[4], noiseHi = new double[4];   // LX, LY, RX, RY during the rest check
+        double lastNoiseL = -1, lastNoiseR = -1, lastDriftL = -1, lastDriftR = -1;
+        int healthTick;
+
+        static string Pct(double v) { return v < 0 ? "—" : (v * 100 < 10 ? (v * 100).ToString("0.0") : Math.Round(v * 100).ToString()) + "%"; }
+
+        // Stick health tiles, like a lab report: drift, noise, a deadzone to hide it, and the range test.
+        void UpdateHealthTiles()
+        {
+            if (healthTiles == null) return;
+            double cl, el, cr, er;
+            padView.RangeResult(0, out cl, out el);
+            padView.RangeResult(1, out cr, out er);
+            var v = new string[6];
+            var c = new Color[6];
+            v[0] = lastDriftL < 0 ? "—" : Pct(lastDriftL) + " / " + Pct(lastDriftR);
+            if (lastDriftL >= 0) c[0] = Math.Max(lastDriftL, lastDriftR) >= 0.10 ? Ui.Danger : Math.Max(lastDriftL, lastDriftR) >= 0.06 ? Color.FromArgb(234, 179, 8) : Ui.Green;
+            v[1] = lastNoiseL < 0 ? "—" : Pct(lastNoiseL) + " / " + Pct(lastNoiseR);
+            if (lastDriftL >= 0)
+            {
+                double need = Math.Max(lastDriftL + lastNoiseL / 2, lastDriftR + lastNoiseR / 2);
+                v[2] = Math.Max(2, (int)Math.Ceiling(need * 100) + 2) + "%";
+            }
+            v[3] = (cl >= 0.98 ? Pct(el) : "—") + " / " + (cr >= 0.98 ? Pct(er) : "—");
+            double rl = padView.AvgReach(0), rr = padView.AvgReach(1);
+            v[4] = (rl > 0 ? Pct(Math.Min(1.5, rl)) : "—") + " / " + (rr > 0 ? Pct(Math.Min(1.5, rr)) : "—");
+            var hist = Store.DriftHistory(devs != null ? devs.Controller : null);
+            var prev = hist.Skip(lastDriftL >= 0 ? 1 : 0).FirstOrDefault();
+            v[5] = prev == null ? "None yet" : prev.Item1.ToString("MMM d") + "  " + Pct(Math.Max(prev.Item2, prev.Item3));
+            bool same = healthTiles.Values.Length == 6 && healthTiles.Values.SequenceEqual(v);
+            healthTiles.Values = v; healthTiles.ValueColors = c;
+            if (!same) healthTiles.Invalidate();
+        }
 
         void StartDriftCheck()
         {
             driftOn = true;
             driftL = driftR = 0;
+            for (int i = 0; i < 4; i++) { noiseLo[i] = 2; noiseHi[i] = -2; }
+            SetStatus("Let go of both sticks and don't touch the controller... checking for 3 seconds.");
             driftUntil = DateTime.Now.AddSeconds(3);
             driftBtn.Enabled = false;
             driftResult.ForeColor = Ui.Text;
@@ -8711,9 +9229,15 @@ namespace MouseSettingsApp
         {
             driftOn = false;
             driftBtn.Enabled = true;
-            if (error != null) { driftResult.ForeColor = Ui.Danger; driftResult.Text = error; return; }
+            if (error != null) { driftResult.ForeColor = Ui.Danger; driftResult.Text = error; SetStatus(error); return; }
             driftResult.ForeColor = driftL >= 0.10 || driftR >= 0.10 ? Ui.Danger : Ui.Green;
             driftResult.Text = DriftVerdict("Left stick", driftL) + "\n" + DriftVerdict("Right stick", driftR);
+            lastDriftL = driftL; lastDriftR = driftR;
+            lastNoiseL = Math.Max(0, Math.Max(noiseHi[0] - noiseLo[0], noiseHi[1] - noiseLo[1]));
+            lastNoiseR = Math.Max(0, Math.Max(noiseHi[2] - noiseLo[2], noiseHi[3] - noiseLo[3]));
+            Store.AddDrift(devs != null ? devs.Controller : null, driftL, driftR);
+            UpdateHealthTiles();
+            SetStatus(DriftVerdict("Left stick", driftL) + "  " + DriftVerdict("Right stick", driftR));
         }
 
         void BuildVibrationPage(Panel p)
@@ -8873,7 +9397,7 @@ namespace MouseSettingsApp
             if (nin)
             {
                 padInfo.Text = swLive.Name + " connected" + (swLive.Usb ? " by USB" : "") +
-                               (swLive.Battery >= 0 ? "  Â·  battery " + swLive.Battery + "%" + (swLive.Charging ? " (charging)" : "") : "");
+                               (swLive.Battery >= 0 ? "  ·  battery " + swLive.Battery + "%" + (swLive.Charging ? " (charging)" : "") : "");
                 batteryInfo.Text = padInfo.Text;
             }
             else if (sony)
@@ -8907,7 +9431,7 @@ namespace MouseSettingsApp
             var pressed = new List<string>();
             string[] names = psLabels
                 ? new[] { "Up", "Down", "Left", "Right", "Options", "Create", "L3", "R3", "L1", "R1", "", "", "Cross", "Circle", "Square", "Triangle" }
-                : nin ? new[] { "Up", "Down", "Left", "Right", "+", "âˆ’", "LS", "RS", "L", "R", "", "", "B", "A", "Y", "X" }
+                : nin ? new[] { "Up", "Down", "Left", "Right", "+", "−", "LS", "RS", "L", "R", "", "", "B", "A", "Y", "X" }
                 : new[] { "Up", "Down", "Left", "Right", "Menu", "View", "LS", "RS", "LB", "RB", "", "", "A", "B", "X", "Y" };
             for (int i = 0; i < 16; i++) if ((p.Buttons & (1 << i)) != 0 && names[i].Length > 0) pressed.Add(names[i]);
             if (extra > 0)
@@ -8919,8 +9443,11 @@ namespace MouseSettingsApp
             if (driftOn)
             {
                 driftL = Math.Max(driftL, ld); driftR = Math.Max(driftR, rd);
+                double[] ax = { p.LX / 32767.0, p.LY / 32767.0, p.RX / 32767.0, p.RY / 32767.0 };
+                for (int i = 0; i < 4; i++) { noiseLo[i] = Math.Min(noiseLo[i], ax[i]); noiseHi[i] = Math.Max(noiseHi[i], ax[i]); }
                 if (DateTime.Now >= driftUntil) FinishDriftCheck(null);
             }
+            if (pages[PageCt].Visible && ++healthTick % 10 == 0) UpdateHealthTiles();
             padReadout.Text = "Left stick  " + Stick(p.LX, p.LY) + "   ·   Right stick  " + Stick(p.RX, p.RY) + "\n" +
                 "Triggers  " + (psLabels ? "L2 " : nin ? "ZL " : "LT ") + (p.LT * 100 / 255) + (psLabels ? "%  R2 " : nin ? "%  ZR " : "%  RT ") + (p.RT * 100 / 255) + "%   ·   Pressed: " + (pressed.Count > 0 ? string.Join(" ", pressed.ToArray()) : "nothing") +
                 (pressed.Count == 0 && p.LT == 0 && p.RT == 0 ? "   ·   Rest: " + ld.ToString("0.00") + " / " + rd.ToString("0.00") : "");
@@ -9742,7 +10269,7 @@ namespace MouseSettingsApp
                 // Once the mouse has said which rates it has, show only those (no 8K button on a 1K mouse).
                 bool show = logi == null || logi.Rates.Count == 0 || logi.Rates.Contains(hz);
                 b.Visible = show;
-                if (show) { b.Left = x; x += 93; }
+                if (show) { PlaceX(b, x); x += 93; }
                 bool ok = logi != null && logi.Rates.Contains(hz) && !rateBusy;
                 bool on = hz == current;
                 b.Enabled = ok;
@@ -9951,7 +10478,7 @@ namespace MouseSettingsApp
                 ? "Keep holding... move exactly " + dist + ", then let go."
                 : "Polling rate: move your mouse fast in circles over this box.\n\n" +
                   "DPI: put a ruler next to your mouse. Hold the left button here,\nmove the mouse exactly " + dist + " in a straight line, then let go.";
-            TextRenderer.DrawText(e.Graphics, text, measuring ? Ui.Bold : Ui.Base, r, measuring ? Ui.Accent : Ui.BodyText,
+            Ui.DrawText(e.Graphics, text, Ui.Zf(measuring ? Ui.Bold : Ui.Base), r, measuring ? Ui.Accent : Ui.BodyText,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
         }
 
@@ -10511,7 +11038,7 @@ namespace MouseSettingsApp
             publishGo.Visible = canSend;
             publishCancel.Visible = closeText != null;
             if (closeText != null) publishCancel.Text = closeText;
-            publishCancel.Left = canSend ? 238 : 16;
+            PlaceX(publishCancel, canSend ? 238 : 16);
             publishPanel.Visible = true;
             publishPanel.BringToFront();
         }
@@ -10909,7 +11436,7 @@ namespace MouseSettingsApp
             if (index == PageBtns) RefreshButtonsPage();
             CloseConfirmBox();
             if (index != PageCal) CancelCalibration(false); else UpdateCalChips();
-            if (index == PageCs) LoadPadSettings();
+            if (index == PageCs || index == PageSticks) LoadPadSettings();
             if (index == PagePt) RefreshOverclock();
             if (index == PagePs) { PsConnect(); RefreshPsPage(); psLastRateAt = DateTime.MinValue; psRate.Text = "Polling rate: measuring..."; psRateTimer.Start(); }
             if (index == PageKt) { if (travelKb == null) StartTravelTest(); } else if (travelKb != null) StopTravelTest();
@@ -11089,10 +11616,67 @@ namespace MouseSettingsApp
 
         Panel whatsNewBox;
 
-        // ---------------- resizing: the sidebar stretches, everything else stays together in the middle
-        readonly Dictionary<Control, Rectangle> layoutBase = new Dictionary<Control, Rectangle>();
+        // ---------------- resizing: a bigger window makes everything bigger (the sidebar runs the full height)
+        readonly Dictionary<Control, Rectangle> layoutBase = new Dictionary<Control, Rectangle>();   // top-level, normal size
+        readonly Dictionary<Control, Rectangle> zoomBase = new Dictionary<Control, Rectangle>();     // inside the pages, normal size
+        readonly Dictionary<Control, Font> zoomFont = new Dictionary<Control, Font>();
+        readonly HashSet<Control> zoomHooked = new HashSet<Control>();
         Size baseClient = Size.Empty;
-        bool sizeRestored;
+        bool sizeRestored, zoomApplying, resizing;
+
+        static bool OwnLayout(Control c) { return c is NumberBox; }   // lays out its own parts from its size
+
+        // Remembers a control's normal-size bounds and its font, then shows it at the current zoom.
+        void ZoomTree(Control c, bool topLevel)
+        {
+            if (!zoomHooked.Contains(c))
+            {
+                zoomHooked.Add(c);
+                c.ControlAdded += (s, e) => { if (!zoomApplying) { zoomApplying = true; try { ZoomTree(e.Control, false); } finally { zoomApplying = false; } } };
+                c.FontChanged += (s, e) =>
+                {
+                    if (zoomApplying || Ui.IsZoomed(c.Font)) return;
+                    zoomFont[c] = c.Font;                      // the code set a new normal-size font
+                    if (Ui.Zoom != 1f) { zoomApplying = true; try { c.Font = Ui.Zf(c.Font); } finally { zoomApplying = false; } }
+                };
+            }
+            Font bf;
+            if (!zoomFont.TryGetValue(c, out bf))
+            {
+                // A font that's already zoomed here came from the parent: leave it inherited.
+                if (!Ui.IsZoomed(c.Font)) { bf = c.Font; zoomFont[c] = bf; }
+            }
+            if (bf != null && c.Font != Ui.Zf(bf)) c.Font = Ui.Zf(bf);
+            if (!topLevel && c.Dock == DockStyle.None && !(c.Parent != null && OwnLayout(c.Parent)))
+            {
+                Rectangle r;
+                if (!zoomBase.TryGetValue(c, out r)) { r = c.Bounds; zoomBase[c] = r; }
+                var z = Ui.Zr(r);
+                bool auto = c.AutoSize;
+                if (auto) { if (c.Location != z.Location) c.Location = z.Location; }
+                else if (c.Bounds != z) c.Bounds = z;
+            }
+            foreach (Control k in c.Controls) ZoomTree(k, false);
+        }
+
+        // For code that moves a control after it's built: give its normal-size place.
+        void Place(Control c, Rectangle r)
+        {
+            zoomBase[c] = r;
+            c.Bounds = Ui.Zr(r);
+        }
+        void PlaceX(Control c, int x) { Rectangle r; if (!zoomBase.TryGetValue(c, out r)) r = c.Bounds; r.X = x; Place(c, r); }
+        void PlaceX(Control c, int x, int y) { Rectangle r; if (!zoomBase.TryGetValue(c, out r)) r = c.Bounds; r.X = x; r.Y = y; Place(c, r); }
+
+        float ZoomFor(Size client)
+        {
+            if (baseClient.IsEmpty) return 1f;
+            float z = Math.Min(client.Width / (float)baseClient.Width, client.Height / (float)baseClient.Height);
+            // Grow a bit slower than the window, and at most 60%, so a big window gets room around the page instead of huge text.
+            z = 1f + Math.Max(0f, z - 1f) * 0.7f;
+            z = (float)Math.Floor(Math.Min(1.6f, z) * 20) / 20f;   // steps of 5%
+            return z;
+        }
 
         protected override void OnLoad(EventArgs e)
         {
@@ -11100,6 +11684,9 @@ namespace MouseSettingsApp
             baseClient = ClientSize;                 // the normal size (after Windows scaling)
             MinimumSize = Size;
             foreach (Control c in Controls) layoutBase[c] = c.Bounds;
+            zoomApplying = true;
+            try { foreach (Control c in Controls) ZoomTree(c, true); } finally { zoomApplying = false; }
+            ControlAdded += (s, ev) => { if (!zoomApplying && Ui.Zoom != 1f) ApplyLayout(); };
             try
             {
                 int w = Store.WinWidth, h = Store.WinHeight;
@@ -11124,9 +11711,13 @@ namespace MouseSettingsApp
             try { if (Store.WinMax != (WindowState == FormWindowState.Maximized)) Store.WinMax = WindowState == FormWindowState.Maximized; } catch { }
         }
 
+        protected override void OnResizeBegin(EventArgs e) { base.OnResizeBegin(e); resizing = true; }
+
         protected override void OnResizeEnd(EventArgs e)
         {
             base.OnResizeEnd(e);
+            resizing = false;
+            ApplyLayout();
             if (WindowState != FormWindowState.Normal) return;
             try { Store.WinWidth = Width; Store.WinHeight = Height; } catch { }
         }
@@ -11134,16 +11725,28 @@ namespace MouseSettingsApp
         void ApplyLayout()
         {
             if (baseClient.IsEmpty || WindowState == FormWindowState.Minimized) return;
-            int dx = Math.Max(0, ClientSize.Width - baseClient.Width) / 2, dh = Math.Max(0, ClientSize.Height - baseClient.Height);
+            // While the edge is being dragged only move things; the new zoom comes when the drag ends.
+            float z = resizing ? Ui.Zoom : ZoomFor(ClientSize);
+            bool rezoom = z != Ui.Zoom;
+            Ui.Zoom = z;
+            int dx = Math.Max(0, (int)(ClientSize.Width - baseClient.Width * z)) / 2, dy = Math.Max(0, (int)(ClientSize.Height - baseClient.Height * z)) / 4;   // a little above the middle
             SuspendLayout();
-            foreach (Control c in Controls)
+            zoomApplying = true;
+            try
             {
-                Rectangle r;
-                if (!layoutBase.TryGetValue(c, out r)) { r = c.Bounds; layoutBase[c] = r; }   // added later, placed for the normal size
-                if (c == navPanel) c.Height = r.Height + dh;
-                else c.Location = new Point(r.X + dx, r.Y + dh / 2);
+                foreach (Control c in Controls)
+                {
+                    Rectangle r;
+                    if (!layoutBase.TryGetValue(c, out r)) { r = c.Bounds; layoutBase[c] = r; }   // added later, placed for the normal size
+                    if (!zoomHooked.Contains(c) || rezoom) ZoomTree(c, true);
+                    var zr = Ui.Zr(r);
+                    if (c == navPanel) c.Bounds = new Rectangle(zr.X, zr.Y, zr.Width, ClientSize.Height - zr.Y);
+                    else c.Bounds = new Rectangle(zr.X + dx, zr.Y + dy, zr.Width, zr.Height);
+                }
             }
+            finally { zoomApplying = false; }
             ResumeLayout();
+            if (rezoom) Invalidate(true);
         }
 
         // A bar at the top of the window (no pop-up) when an update has been downloaded.
@@ -11671,10 +12274,10 @@ namespace MouseSettingsApp
             using (var b = new SolidBrush(sel ? Ui.AccentLight : Ui.Input)) e.Graphics.FillRectangle(b, e.Bounds);
             if (sel) using (var b = new SolidBrush(Ui.Accent)) e.Graphics.FillRectangle(b, e.Bounds.X, e.Bounds.Y + 6, 4, e.Bounds.Height - 12);
             using (var pen = new Pen(Ui.Gray)) e.Graphics.DrawLine(pen, e.Bounds.Left + 10, e.Bounds.Bottom - 1, e.Bounds.Right - 10, e.Bounds.Bottom - 1);
-            TextRenderer.DrawText(e.Graphics, p.Name, Ui.Bold, new Point(e.Bounds.X + 10, e.Bounds.Y + 6), Ui.Text);
+            Ui.DrawText(e.Graphics, p.Name, Ui.Zf(Ui.Bold), new Point(e.Bounds.X + 10, e.Bounds.Y + 6), Ui.Text);
             if (e.Index < 9 && hotkeysOn)
-                TextRenderer.DrawText(e.Graphics, "Ctrl+Alt+" + (e.Index + 1), Ui.Small, new Rectangle(e.Bounds.X, e.Bounds.Y + 8, e.Bounds.Width - 10, Ui.Small.Height + 4), Ui.Muted, TextFormatFlags.Right);
-            TextRenderer.DrawText(e.Graphics, p.State.Summary(), Ui.Small, new Point(e.Bounds.X + 10, e.Bounds.Y + 8 + Ui.Bold.Height), Ui.Muted);
+                Ui.DrawText(e.Graphics, "Ctrl+Alt+" + (e.Index + 1), Ui.Zf(Ui.Small), new Rectangle(e.Bounds.X, e.Bounds.Y + 8, e.Bounds.Width - 10, Ui.Small.Height + 4), Ui.Muted, TextFormatFlags.Right);
+            Ui.DrawText(e.Graphics, p.State.Summary(), Ui.Zf(Ui.Small), new Point(e.Bounds.X + 10, e.Bounds.Y + 8 + Ui.Bold.Height), Ui.Muted);
         }
 
         void UseSelectedProfile()
@@ -11800,8 +12403,8 @@ namespace MouseSettingsApp
             // Installed: "Check for updates" takes the install button's place. Not installed: Install, and the check goes to the bottom.
             installBtn.Visible = !inst;
             installBtn.Text = "Install on this PC";
-            if (inst) { appUpdateBtn.Bounds = new Rectangle(0, 100, 240, 46); versionLabel.Location = new Point(212, 552); }
-            else { appUpdateBtn.Bounds = new Rectangle(212, 544, 200, 34); versionLabel.Location = new Point(424, 552); }
+            if (inst) { Place(appUpdateBtn, new Rectangle(0, 100, 240, 46)); PlaceX(versionLabel, 212, 552); }
+            else { Place(appUpdateBtn, new Rectangle(212, 544, 200, 34)); PlaceX(versionLabel, 424, 552); }
             uninstallBtn.Enabled = inst;
             chkStartup.Enabled = inst;
             chkStartup.Checked = Store.StartWithWindows;
@@ -11931,9 +12534,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.0";
+        public const string Version = "1.8.1";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Keychron and Lemokey keyboards: change the polling rate (up to 8000 Hz) on the Keyboard page.\n\nNintendo Switch Pro Controller and Joy-Cons: live button test, rumble, battery, and player and Home lights.\n\nNew gaming look: deeper blacks, tabs with a glowing underline, a sidebar with an accent bar, sliders filled with your app color, and your controller's battery in the sidebar.";
+        public const string WhatsNew = "Make the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab with start, full-at, lowest and highest output for both sticks and triggers, and a graph of what the game gets. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
