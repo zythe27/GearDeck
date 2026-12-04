@@ -6590,7 +6590,7 @@ namespace MouseSettingsApp
         void StartUpdateTimer()
         {
             updateTimer = new System.Windows.Forms.Timer { Interval = 15000 };
-            updateTimer.Tick += delegate { updateTimer.Interval = 6 * 3600 * 1000; if (Store.AutoUpdate) CheckUpdates(false); };
+            updateTimer.Tick += delegate { updateTimer.Interval = 3600 * 1000; if (Store.AutoUpdate) CheckUpdates(false); };
             updateTimer.Start();
         }
 
@@ -7309,9 +7309,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.5";
+        public const string Version = "1.5.1";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "GearDeck's files are now called GearDeck instead of MouseSettings.\n\nNew Key test tab under Keyboard: check every key on any keyboard, see how many keys work together, and catch keys that double-type.\n\nGearDeck now warns you next to the clock when your controller's battery gets low.\n\nAfter each update, this message tells you what changed.";
+        public const string WhatsNew = "Updates arrive faster: GearDeck now checks every hour, and \"Check for updates\" finds a new version the moment it is published.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -7341,6 +7341,37 @@ namespace MouseSettingsApp
         static string Url(string feed, string file, string query)
         {
             return feed.StartsWith("http", StringComparison.OrdinalIgnoreCase) ? feed + file + "?" + query : feed + file;
+        }
+
+        // GitHub's raw file address is cached for up to 5 minutes; its API isn't, so a new version shows up right away.
+        static string ApiUrl(string feed, string file)
+        {
+            var m = Regex.Match(feed, @"^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/$", RegexOptions.IgnoreCase);
+            if (!m.Success) return null;
+            return "https://api.github.com/repos/" + m.Groups[1].Value + "/" + m.Groups[2].Value + "/contents/" + Uri.EscapeDataString(file) + "?ref=" + Uri.EscapeDataString(m.Groups[3].Value);
+        }
+
+        public static bool LastUsedApi;
+
+        static byte[] Download(string feed, string file, string query)
+        {
+            string api = ApiUrl(feed, file);
+            if (api != null)
+            {
+                try
+                {
+                    using (var w = Client())
+                    {
+                        w.Headers[System.Net.HttpRequestHeader.Accept] = "application/vnd.github.raw";
+                        var data = w.DownloadData(api);
+                        LastUsedApi = true;
+                        return data;
+                    }
+                }
+                catch { }   // over GitHub's hourly limit or offline: use the raw address instead
+            }
+            LastUsedApi = false;
+            using (var w = Client()) return w.DownloadData(Url(feed, file, query));
         }
 
         static bool Newer(string a, string b)
@@ -7378,7 +7409,7 @@ namespace MouseSettingsApp
             try
             {
                 string text;
-                using (var w = Client()) text = w.DownloadString(Url(feed, "update.txt", "t=" + DateTime.UtcNow.Ticks));
+                text = Encoding.UTF8.GetString(Download(feed, "update.txt", "t=" + DateTime.UtcNow.Ticks)).TrimStart((char)0xFEFF);
                 var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var line in text.Split('\n'))
                 {
@@ -7393,12 +7424,11 @@ namespace MouseSettingsApp
                 if (!install) return r;
 
                 var got = new Dictionary<string, byte[]>();
-                using (var w = Client())
-                    foreach (var f in Files)
+                foreach (var f in Files)
                     {
                         string want;
                         if (!map.TryGetValue(f, out want)) { r.Error = "The update file doesn't list " + f + "."; return r; }
-                        var data = w.DownloadData(Url(feed, f, "v=" + Uri.EscapeDataString(ver)));
+                        var data = Download(feed, f, "v=" + Uri.EscapeDataString(ver));
                         if (Sha256(data) != want.ToLowerInvariant()) { r.Error = f + " didn't download correctly (checksum mismatch). Nothing was changed."; return r; }
                         got[f] = data;
                     }
