@@ -230,6 +230,181 @@ namespace MouseSettingsApp
         }
     }
 
+    // ------------------------------------------------------------------ Key tester (any keyboard)
+    class KeyTester : Control
+    {
+        class K { public int Id; public string Label; public float X, Y, W; }
+        static readonly List<K> KeyMap = BuildLayout();
+        readonly HashSet<int> down = new HashSet<int>();
+        readonly HashSet<int> tested = new HashSet<int>();
+        readonly Dictionary<int, long> lastUp = new Dictionary<int, long>();
+        readonly Stopwatch sw = Stopwatch.StartNew();
+        public int MaxTogether, Chatter, Presses;
+        public string LastEvent = "";
+        public event EventHandler Updated;
+
+        static readonly Font Tiny = new Font("Segoe UI", 7F);
+
+        public KeyTester()
+        {
+            SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Ui.Surface;
+            Cursor = Cursors.Hand;
+        }
+
+        public int Total { get { return KeyMap.Count; } }
+        public int Tested { get { return KeyMap.Count(k => tested.Contains(k.Id)); } }
+
+        static List<K> BuildLayout()
+        {
+            var l = new List<K>();
+            Action<int, string, float, float, float> add = (id, label, x, y, w) => l.Add(new K { Id = id, Label = label, X = x, Y = y, W = w });
+            add(0x1B, "Esc", 0, 0, 1);
+            for (int i = 0; i < 12; i++) add(0x70 + i, "F" + (i + 1), 2 + i + (i / 4) * 0.5f, 0, 1);
+            add(0x2C, "PrtSc", 15.25f, 0, 1); add(0x91, "ScrLk", 16.25f, 0, 1); add(0x13, "Pause", 17.25f, 0, 1);
+            int[] r1 = { 0xC0, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xBD, 0xBB };
+            string[] n1 = { "`", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=" };
+            for (int i = 0; i < r1.Length; i++) add(r1[i], n1[i], i, 1.5f, 1);
+            add(0x08, "Backspace", 13, 1.5f, 2);
+            add(0x2D, "Ins", 15.25f, 1.5f, 1); add(0x24, "Home", 16.25f, 1.5f, 1); add(0x21, "PgUp", 17.25f, 1.5f, 1);
+            add(0x09, "Tab", 0, 2.5f, 1.5f);
+            string q = "QWERTYUIOP";
+            for (int i = 0; i < q.Length; i++) add(q[i], q[i].ToString(), 1.5f + i, 2.5f, 1);
+            add(0xDB, "[", 11.5f, 2.5f, 1); add(0xDD, "]", 12.5f, 2.5f, 1); add(0xDC, "\\", 13.5f, 2.5f, 1.5f);
+            add(0x2E, "Del", 15.25f, 2.5f, 1); add(0x23, "End", 16.25f, 2.5f, 1); add(0x22, "PgDn", 17.25f, 2.5f, 1);
+            add(0x14, "Caps", 0, 3.5f, 1.75f);
+            string a = "ASDFGHJKL";
+            for (int i = 0; i < a.Length; i++) add(a[i], a[i].ToString(), 1.75f + i, 3.5f, 1);
+            add(0xBA, ";", 10.75f, 3.5f, 1); add(0xDE, "'", 11.75f, 3.5f, 1); add(0x0D, "Enter", 12.75f, 3.5f, 2.25f);
+            add(0xA0, "Shift", 0, 4.5f, 2.25f);
+            string z = "ZXCVBNM";
+            for (int i = 0; i < z.Length; i++) add(z[i], z[i].ToString(), 2.25f + i, 4.5f, 1);
+            add(0xBC, ",", 9.25f, 4.5f, 1); add(0xBE, ".", 10.25f, 4.5f, 1); add(0xBF, "/", 11.25f, 4.5f, 1);
+            add(0xA1, "Shift", 12.25f, 4.5f, 2.75f);
+            add(0x26, "↑", 16.25f, 4.5f, 1);
+            add(0xA2, "Ctrl", 0, 5.5f, 1.25f); add(0x5B, "Win", 1.25f, 5.5f, 1.25f); add(0xA4, "Alt", 2.5f, 5.5f, 1.25f);
+            add(0x20, "Space", 3.75f, 5.5f, 6.25f);
+            add(0xA5, "Alt", 10, 5.5f, 1.25f); add(0x5C, "Win", 11.25f, 5.5f, 1.25f); add(0x5D, "Menu", 12.5f, 5.5f, 1.25f); add(0xA3, "Ctrl", 13.75f, 5.5f, 1.25f);
+            add(0x25, "←", 15.25f, 5.5f, 1); add(0x28, "↓", 16.25f, 5.5f, 1); add(0x27, "→", 17.25f, 5.5f, 1);
+            return l;
+        }
+
+        // Turns a key message into one id per physical key (left and right Shift/Ctrl/Alt apart, numpad apart).
+        static int IdOf(Message m)
+        {
+            int vk = (int)((long)m.WParam & 0xFF);
+            long lp = (long)m.LParam;
+            int scan = (int)((lp >> 16) & 0xFF);
+            bool ext = ((lp >> 24) & 1) != 0;
+            if (vk == 0x10) return scan == 0x36 ? 0xA1 : 0xA0;
+            if (vk == 0x11) return ext ? 0xA3 : 0xA2;
+            if (vk == 0x12) return ext ? 0xA5 : 0xA4;
+            if (vk == 0x0D && ext) return 0x100D;
+            if (!ext && ((vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E)) return 0x1000 + vk;   // numpad with Num Lock off
+            return vk;
+        }
+
+        public static string NameOf(int id)
+        {
+            foreach (var k in KeyMap) if (k.Id == id) return k.Id == 0xA0 || k.Id == 0xA2 || k.Id == 0xA4 ? "Left " + k.Label : k.Id == 0xA1 || k.Id == 0xA3 || k.Id == 0xA5 ? "Right " + k.Label : k.Label;
+            if (id == 0x100D) return "Numpad Enter";
+            if (id >= 0x60 && id <= 0x69) return "Numpad " + (id - 0x60);
+            if (id > 0x1000) return "Numpad key";
+            if (id >= 0x6A && id <= 0x6F) return "Numpad " + "*+ -./"[id - 0x6A];
+            if (id == 0x90) return "Num Lock";
+            if (id >= 0x7C && id <= 0x87) return "F" + (id - 0x6F);
+            if (id >= 0xA6 && id <= 0xB7) return "Media key";
+            return "Key " + id;
+        }
+
+        public void Reset()
+        {
+            down.Clear(); tested.Clear(); lastUp.Clear();
+            MaxTogether = Chatter = Presses = 0;
+            LastEvent = "";
+            Invalidate(); Raise();
+        }
+
+        void Raise() { if (Updated != null) Updated(this, EventArgs.Empty); }
+
+        protected override bool IsInputKey(Keys keyData) { return true; }
+        protected override void OnMouseDown(MouseEventArgs e) { Focus(); base.OnMouseDown(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); Raise(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { down.Clear(); Invalidate(); Raise(); base.OnLostFocus(e); }
+
+        void Press(int id)
+        {
+            long now = sw.ElapsedMilliseconds, up;
+            Presses++;
+            tested.Add(id);
+            if (lastUp.TryGetValue(id, out up) && now - up < 30)
+            {
+                Chatter++;
+                LastEvent = NameOf(id) + " pressed again only " + (now - up) + " ms after letting go. If you pressed it once, this key may be chattering.";
+            }
+            else LastEvent = NameOf(id) + " pressed.";
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            int msg = m.Msg;
+            if (msg == 0x0100 || msg == 0x0104)          // WM_KEYDOWN, WM_SYSKEYDOWN
+            {
+                int id = IdOf(m);
+                bool repeat = (((long)m.LParam >> 30) & 1) != 0;
+                if (!repeat && !down.Contains(id))
+                {
+                    down.Add(id);
+                    Press(id);
+                    if (down.Count > MaxTogether) MaxTogether = down.Count;
+                    Invalidate(); Raise();
+                }
+                m.Result = IntPtr.Zero;
+                return;                                   // keeps Alt, F10 and Alt+F4 from acting on the window
+            }
+            if (msg == 0x0101 || msg == 0x0105)          // WM_KEYUP, WM_SYSKEYUP
+            {
+                int id = IdOf(m);
+                if (!down.Remove(id)) Press(id);          // Print Screen only sends key-up
+                lastUp[id] = sw.ElapsedMilliseconds;
+                Invalidate(); Raise();
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (msg == 0x0102 || msg == 0x0106) { m.Result = IntPtr.Zero; return; }   // WM_CHAR, WM_SYSCHAR
+            base.WndProc(ref m);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            float u = Math.Min((Width - 16) / 18.25f, (Height - 16) / 6.5f);
+            float ox = (Width - u * 18.25f) / 2, oy = (Height - u * 6.5f) / 2;
+            Color testedColor = Ui.Mix(Ui.Green, Ui.Input, 0.55);
+            foreach (var k in KeyMap)
+            {
+                var r = new RectangleF(ox + k.X * u + 2, oy + k.Y * u + 2, k.W * u - 4, u - 4);
+                bool on = down.Contains(k.Id), done = tested.Contains(k.Id);
+                Color fill = on ? Ui.Accent : done ? testedColor : Ui.Input;
+                using (var p = new System.Drawing.Drawing2D.GraphicsPath())
+                {
+                    float d = Math.Min(8, r.Height / 3);
+                    p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                    p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+                    p.CloseFigure();
+                    using (var b = new SolidBrush(fill)) g.FillPath(b, p);
+                    using (var pen = new Pen(on ? Ui.Accent : Ui.Border)) g.DrawPath(pen, p);
+                }
+                Color tc = on ? Color.White : Ui.Text;
+                var font = TextRenderer.MeasureText(k.Label, Ui.Small).Width > r.Width - 2 ? Tiny : Ui.Small;
+                TextRenderer.DrawText(g, k.Label, font, Rectangle.Round(r), tc,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+       }
+    }
+
     // ------------------------------------------------------------------ Logitech polling rate (HID++ 2.0)
     static class Hid
     {
@@ -1874,11 +2049,10 @@ namespace MouseSettingsApp
                 "Set-ItemProperty -Path 'HKLM:\\" + SvcKey + "\\Parameters' -Name PatchUSBXHCI -Value " + PatchFor(hz) + " -Type DWord\r\n" +
                 "& pnputil.exe /restart-device '" + r.InstanceId + "' | Out-Null\r\n" +
                 "exit 0\r\n";
-            string file = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "GearDeck-rate.ps1");
-            File.WriteAllText(file, script);
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
             try
             {
-                var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + file + "\"")
+                var psi = new ProcessStartInfo(Store.PowerShellExe, "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded)
                 { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
                 using (var p = Process.Start(psi))
                 {
@@ -1887,7 +2061,6 @@ namespace MouseSettingsApp
                 }
             }
             catch (System.ComponentModel.Win32Exception) { return "Cancelled. Windows needs your OK to change the polling rate."; }
-            finally { try { File.Delete(file); } catch { } }
             return null;
         }
     }
@@ -2349,10 +2522,12 @@ namespace MouseSettingsApp
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MouseSettingsApp");
         static string ProfilesFile { get { return Path.Combine(DataDir, "profiles.txt"); } }
         static string OptionsFile { get { return Path.Combine(DataDir, "options.txt"); } }
-        public static readonly string InstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Mouse Settings");
+        public static readonly string InstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "GearDeck");
         public static string InstalledLauncher { get { return Path.Combine(InstallDir, LauncherName); } }
-        public const string LauncherName = "MouseSettings.ps1";
-        public static readonly string[] AppFiles = { LauncherName, "MouseSettings.cs", "app.ico" };
+        public const string LauncherName = "GearDeck.ps1";
+        // Before version 1.5 the files were called MouseSettings.* and lived in this folder.
+        public static readonly string OldInstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Mouse Settings");
+        public static readonly string[] AppFiles = { LauncherName, "GearDeck.cs", "app.ico" };
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
         // Folder the app was started from (passed in by the launcher script).
@@ -2489,6 +2664,18 @@ namespace MouseSettingsApp
         {
             get { try { string v; return ReadOptions().TryGetValue("updateurl", out v) ? v.Trim() : null; } catch { return null; } }
         }
+        // Folder with Publish-GearDeck.ps1 (only on the owner's PC): shows the Publish button.
+        public static string PublishDir
+        {
+            get { string v; return ReadOptions().TryGetValue("publishdir", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["publishdir"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
+        // The version whose "what's new" was already shown.
+        public static string SeenVersion
+        {
+            get { string v; return ReadOptions().TryGetValue("seenversion", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["seenversion"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
         public static int PsLight { get { return GetInt("pslight"); } set { SetInt("pslight", value); } }
         public static int PsLeds { get { return GetInt("psleds"); } set { SetInt("psleds", value); } }
         public static int PsMic { get { return GetInt("psmic"); } set { SetInt("psmic", value); } }
@@ -2523,14 +2710,15 @@ namespace MouseSettingsApp
             get
             {
                 using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
-                    return k != null && k.GetValue("MouseSettings") != null;
+                    return k != null && (k.GetValue("GearDeck") != null || k.GetValue("MouseSettings") != null);
             }
             set
             {
                 using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
                 {
-                    if (value) k.SetValue("MouseSettings", "\"" + PowerShellExe + "\" " + LauncherArgs(InstalledLauncher, "tray"));
-                    else k.DeleteValue("MouseSettings", false);
+                    if (value) k.SetValue("GearDeck", "\"" + PowerShellExe + "\" " + LauncherArgs(InstalledLauncher, "tray"));
+                    else k.DeleteValue("GearDeck", false);
+                    k.DeleteValue("MouseSettings", false);
                 }
             }
         }
@@ -2554,6 +2742,22 @@ namespace MouseSettingsApp
                     File.Copy(Path.Combine(Store.AppDir, f), Path.Combine(Store.InstallDir, f), true);
             MakeShortcut(StartMenuLink);
             MakeShortcut(DesktopLink);
+            foreach (var old in OldLinks) try { File.Delete(old); } catch { }
+            try { if (Store.StartWithWindows) Store.StartWithWindows = true; } catch { }
+            try
+            {
+                if (Directory.Exists(Store.OldInstallDir) &&
+                    !string.Equals(Path.GetFullPath(Store.AppDir).TrimEnd('\\'), Path.GetFullPath(Store.OldInstallDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                    Directory.Delete(Store.OldInstallDir, true);
+            }
+            catch { }
+        }
+
+        // After the folder moved: point the shortcuts at the new place.
+        public static void RefreshShortcuts()
+        {
+            try { MakeShortcut(StartMenuLink); } catch { }
+            try { if (File.Exists(DesktopLink)) MakeShortcut(DesktopLink); } catch { }
             foreach (var old in OldLinks) try { File.Delete(old); } catch { }
         }
 
@@ -3464,7 +3668,7 @@ namespace MouseSettingsApp
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageAuto = 12, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageAuto = 12, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -3554,6 +3758,12 @@ namespace MouseSettingsApp
                 ? "Move a slider or tick a box. It changes right away and is saved for next time."
                 : "Tip: open the \"App\" page and click \"Install on this PC\" to add it to your Start menu.");
 
+            try { if (File.Exists(Path.Combine(Store.AppDir, "Publish-GearDeck.ps1"))) Store.PublishDir = Store.AppDir; } catch { }
+            CheckWhatsNew();
+            batteryTimer = new System.Windows.Forms.Timer { Interval = 60000 };
+            batteryTimer.Tick += delegate { CheckLowBattery(); };
+            batteryTimer.Start();
+
             rules = Store.LoadRules();
             foreach (var r in rules) rulesList.Items.Add(r);
             loading = true;
@@ -3629,8 +3839,8 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 7, 8, 9 }, new[] { 16, 19, 14, 17, 18, 15 }, new[] { 11 }, new[] { 12 }, new[] { 13 } };
-        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, null, "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings" };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 19, 14, 17, 18, 15 }, new[] { 11 }, new[] { 12 }, new[] { 13 } };
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, null, "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test" };
         readonly int[] groupLast = { 0, 6, 16, 11, 12, 13 };
         Panel tabBar;
         int curPage = -1;
@@ -3756,7 +3966,7 @@ namespace MouseSettingsApp
         void BuildPages()
         {
             BuildTabBar();
-            pages = new Panel[20];
+            pages = new Panel[21];
             for (int i = 0; i < pages.Length; i++)
             {
                 pages[i] = new Panel { Bounds = new Rectangle(238, 22, 662, 582), Visible = false, BackColor = Ui.Page };
@@ -3778,6 +3988,7 @@ namespace MouseSettingsApp
             BuildPollTestPage(pages[PagePt]);
             BuildCalibratePage(pages[PageCal]);
             BuildPsSettingsPage(pages[PagePs]);
+            BuildKeyTestPage(pages[PageKeys]);
             BuildMorePage(pages[10]);
             BuildProfilesPage(pages[11]);
             TravelGrid.NameOf = KeyName;
@@ -6292,6 +6503,81 @@ namespace MouseSettingsApp
             p.Controls.Add(appUpdateBtn);
             versionLabel = new Label { Text = "Version " + Updater.Version, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(424, 552), Size = new Size(226, 24), UseMnemonic = false };
             p.Controls.Add(versionLabel);
+            publishBtn = Ui.MakeButton("Publish update", new Rectangle(508, 100, 142, 46), false);
+            publishBtn.Visible = false;
+            publishBtn.Click += delegate { DoPublish(); };
+            p.Controls.Add(publishBtn);
+        }
+
+        // ---------------- publishing (only on the PC that makes GearDeck)
+        Button publishBtn;
+        bool publishing;
+
+        static string PublishScript
+        {
+            get
+            {
+                string dir = Store.PublishDir;
+                if (string.IsNullOrEmpty(dir)) return null;
+                string s = Path.Combine(dir, "Publish-GearDeck.ps1");
+                return File.Exists(s) && File.Exists(Path.Combine(dir, "GearDeck.cs")) ? s : null;
+            }
+        }
+
+        void DoPublish()
+        {
+            string script = PublishScript;
+            if (script == null || publishing) return;
+            string code = File.ReadAllText(Path.Combine(Path.GetDirectoryName(script), "GearDeck.cs"));
+            var vm = Regex.Match(code, "public const string Version = \"([0-9.]+)\";");
+            var wm = Regex.Match(code, "public const string WhatsNew = \"((?:[^\"\\\\]|\\\\.)*)\";");
+            string ver = vm.Success ? vm.Groups[1].Value : "?";
+            string notes = wm.Success ? Regex.Unescape(wm.Groups[1].Value) : "";
+            if (MessageBox.Show(this, "Send GearDeck " + ver + " to everyone who has GearDeck?\n\nWhat's new:\n" + notes,
+                    "Publish update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            publishing = true;
+            publishBtn.Enabled = false;
+            publishBtn.Text = "Publishing...";
+            SetStatus("Sending GearDeck " + ver + " to everyone. This takes about a minute...");
+            var output = new StringBuilder();
+            int exit = -1;
+            RunInBackground(() =>
+            {
+                var psi = new ProcessStartInfo(Store.PowerShellExe, "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\"")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                    WorkingDirectory = Path.GetDirectoryName(script)
+                };
+                using (var pr = Process.Start(psi))
+                {
+                    pr.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (output) output.AppendLine(e.Data); };
+                    pr.BeginErrorReadLine();
+                    string o = pr.StandardOutput.ReadToEnd();
+                    pr.WaitForExit();
+                    lock (output) output.Insert(0, o);
+                    exit = pr.ExitCode;
+                }
+            }, () =>
+            {
+                publishing = false;
+                publishBtn.Enabled = true;
+                publishBtn.Text = "Publish update";
+                string text = output.ToString();
+                if (exit == 0 && text.Contains("released"))
+                {
+                    SetStatus("GearDeck " + ver + " is out. Copies update within a few hours, or right away with \"Check for updates\".");
+                    MessageBox.Show(this, "GearDeck " + ver + " is published.\n\nEveryone's GearDeck picks it up within a few hours, or right away with App → Check for updates.\n\nDownload link:\nhttps://github.com/zythe27/GearDeck/releases/latest/download/GearDeck.zip",
+                        "Published", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                else
+                {
+                    var lines = text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
+                    string why = string.Join("\n", lines.Skip(Math.Max(0, lines.Length - 6)).ToArray());
+                    if (text.Contains("GitHub already has version")) why = "GitHub already has version " + ver + " or newer. Ask Claude to make a new version first.";
+                    SetStatus("Publishing didn't finish.");
+                    MessageBox.Show(this, "Publishing didn't finish. Nothing new was sent.\n\n" + why, "Publish update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            });
         }
 
         // ---------------- updates
@@ -6612,6 +6898,7 @@ namespace MouseSettingsApp
             }
             if (index == PageAuto) FillPrograms();
             if (index == PageTest) tester.Focus();
+            if (index == PageKeys) { keyTester.Focus(); UpdateKeyInfo(); }
         }
 
         MouseState ReadUI()
@@ -6721,6 +7008,92 @@ namespace MouseSettingsApp
         }
 
         void SetStatus(string text) { status.Text = text; }
+
+        // ---------------- key test (any keyboard)
+
+        KeyTester keyTester;
+        Label keyInfo;
+
+        void BuildKeyTestPage(Panel p)
+        {
+            AddTitle(p, "Key test");
+            p.Controls.Add(new Label
+            {
+                Text = "Works with any keyboard. Click the keyboard below, then press every key: each one turns green once it works. " +
+                       "Hold several keys together to see how many your keyboard can send at once.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 44)
+            });
+            keyTester = new KeyTester { Bounds = new Rectangle(0, 88, 662, 250) };
+            keyTester.Updated += delegate { UpdateKeyInfo(); };
+            p.Controls.Add(keyTester);
+            keyInfo = new Label { Location = new Point(0, 350), Size = new Size(662, 96), UseMnemonic = false };
+            p.Controls.Add(keyInfo);
+            var again = Ui.MakeButton("Start over", new Rectangle(0, 456, 160, 40), false);
+            again.Click += delegate { keyTester.Reset(); keyTester.Focus(); };
+            p.Controls.Add(again);
+            p.Controls.Add(new Label
+            {
+                Text = "The Windows key also opens Start: press it again to close Start, then click the keyboard above.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(176, 456), Size = new Size(486, 44)
+            });
+            UpdateKeyInfo();
+        }
+
+        void UpdateKeyInfo()
+        {
+            if (keyInfo == null) return;
+            string head = keyTester.Focused ? "" : "Click the keyboard above to start.\n";
+            keyInfo.Text = head + "Keys that work: " + keyTester.Tested + " of " + keyTester.Total +
+                "     Most keys at once: " + keyTester.MaxTogether +
+                "     Double-types caught: " + keyTester.Chatter + "\n" + keyTester.LastEvent;
+            keyInfo.ForeColor = keyTester.Chatter > 0 ? Ui.Danger : Ui.Text;
+        }
+
+        // ---------------- what's new after an update
+
+        void CheckWhatsNew()
+        {
+            string seen;
+            try { seen = Store.SeenVersion; } catch { return; }
+            if (seen == Updater.Version) return;
+            bool usedBefore = seen.Length > 0 || Store.LastPage != 0;
+            try { Store.SeenVersion = Updater.Version; } catch { }
+            if (!usedBefore || string.IsNullOrEmpty(Updater.WhatsNew)) return;
+            string title = "GearDeck updated to " + Updater.Version;
+            Shown += delegate
+            {
+                BeginInvoke((Action)(() => MessageBox.Show(this, Updater.WhatsNew, title + " - what's new", MessageBoxButtons.OK, MessageBoxIcon.Information)));
+            };
+            try { tray.ShowBalloonTip(6000, title, Updater.WhatsNew.Split('\n')[0], ToolTipIcon.Info); } catch { }
+        }
+
+        // ---------------- low controller battery warning
+
+        System.Windows.Forms.Timer batteryTimer;
+        bool lowBatteryWarned;
+
+        void CheckLowBattery()
+        {
+            int pct = -1; bool charging = false; string who = "Your controller";
+            try
+            {
+                if (psLive != null && psLive.Battery >= 0) { pct = psLive.Battery; charging = psLive.Charging; who = psLive.Name; }
+                else
+                    for (int i = 0; i < 4 && pct < 0; i++)
+                    {
+                        Pad.Battery b;
+                        if (Pad.GetBattery(i, 0, out b) != 0) continue;
+                        if (b.Type == 1) { charging = true; pct = 100; }
+                        else if (b.Type == 2 || b.Type == 3) pct = b.Level == 0 ? 5 : b.Level == 1 ? 15 : b.Level == 2 ? 50 : 100;
+                    }
+            }
+            catch { return; }
+            if (pct < 0) return;
+            if (charging || pct > 30) { lowBatteryWarned = false; return; }
+            if (pct > 20 || lowBatteryWarned) return;
+            lowBatteryWarned = true;
+            try { tray.ShowBalloonTip(5000, "Controller battery low", who + " is at about " + pct + "%. Plug it in soon.", ToolTipIcon.Warning); } catch { }
+        }
 
         // ---------------- profiles
 
@@ -6837,6 +7210,7 @@ namespace MouseSettingsApp
             chkStartup.Checked = Store.StartWithWindows;
             chkTray.Checked = Store.TrayMode;
             loading = false;
+            publishBtn.Visible = PublishScript != null;
         }
 
         void DoInstall()
@@ -6912,7 +7286,7 @@ namespace MouseSettingsApp
                 if (!trayHintShown)
                 {
                     trayHintShown = true;
-                    tray.ShowBalloonTip(3000, "GearDeck is still running", "Click the mouse icon next to the clock to open it or switch profiles.", ToolTipIcon.Info);
+                    tray.ShowBalloonTip(3000, "GearDeck is still running", "Click the GearDeck gear icon next to the clock to open it or switch profiles.", ToolTipIcon.Info);
                 }
             }
         }
@@ -6927,17 +7301,20 @@ namespace MouseSettingsApp
     // Checks an online folder for a newer GearDeck. The folder holds update.txt:
     //   version=1.5
     //   notes=What changed
-    //   MouseSettings.cs=<sha256>
-    //   MouseSettings.ps1=<sha256>
+    //   GearDeck.cs=<sha256>
+    //   GearDeck.ps1=<sha256>
+    //   (MouseSettings.cs and .ps1 are the same files, for copies older than 1.5)
     //   app.ico=<sha256>
     // plus those files. Every file must match its checksum and the new code must build before anything is
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.4.1";
-        // Where updates come from. Empty until a hosting place is set up; options.txt "updateurl" overrides it.
+        public const string Version = "1.5";
+        // Shown once after GearDeck updates to this version.
+        public const string WhatsNew = "GearDeck's files are now called GearDeck instead of MouseSettings.\n\nNew Key test tab under Keyboard: check every key on any keyboard, see how many keys work together, and catch keys that double-type.\n\nGearDeck now warns you next to the clock when your controller's battery gets low.\n\nAfter each update, this message tells you what changed.";
+        // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
-        static readonly string[] Files = { "MouseSettings.cs", "MouseSettings.ps1", "app.ico" };
+        static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
 
         public static string Feed
         {
@@ -7025,7 +7402,7 @@ namespace MouseSettingsApp
                         if (Sha256(data) != want.ToLowerInvariant()) { r.Error = f + " didn't download correctly (checksum mismatch). Nothing was changed."; return r; }
                         got[f] = data;
                     }
-                string err = BuildError(Encoding.UTF8.GetString(got["MouseSettings.cs"]));
+                string err = BuildError(Encoding.UTF8.GetString(got["GearDeck.cs"]));
                 if (err != null) { r.Error = "Version " + ver + " didn't pass the safety build (" + err + "). Nothing was changed."; return r; }
 
                 string dir = Store.AppDir;
@@ -7039,6 +7416,8 @@ namespace MouseSettingsApp
                 }
                 r.Installed = true;
             }
+            catch (UnauthorizedAccessException) { r.Error = "GearDeck can't write to its own folder (" + Store.AppDir + "). Move it to a folder you own, or use App → Install on this PC."; }
+            catch (IOException ex) { r.Error = "Couldn't save the update (" + ex.Message + "). Nothing important was changed; try again later."; }
             catch (Exception ex) { r.Error = "Couldn't reach the update place (" + ex.Message + ")."; }
             return r;
         }
@@ -7056,6 +7435,40 @@ namespace MouseSettingsApp
     // ------------------------------------------------------------------ Start-up
     public static class Program
     {
+        // Copies from before 1.5 have MouseSettings.cs / MouseSettings.ps1: give them the GearDeck names.
+        // Returns true when the installed copy was moved to its new folder and has to be started from there.
+        static bool MoveFromOldNames()
+        {
+            try
+            {
+                string dir = Store.AppDir;
+                string oldCs = Path.Combine(dir, "MouseSettings.cs"), oldPs = Path.Combine(dir, "MouseSettings.ps1");
+                if (!File.Exists(oldCs)) return false;
+                File.Copy(oldCs, Path.Combine(dir, "GearDeck.cs"), true);
+                if (File.Exists(oldPs))
+                    File.WriteAllText(Path.Combine(dir, "GearDeck.ps1"), File.ReadAllText(oldPs).Replace("'MouseSettings.cs'", "'GearDeck.cs'"), new UTF8Encoding(true));
+                string cmd = Path.Combine(dir, "Start GearDeck.cmd");
+                if (File.Exists(cmd)) File.WriteAllText(cmd, File.ReadAllText(cmd).Replace("MouseSettings.ps1", "GearDeck.ps1"), new ASCIIEncoding());
+                bool installed = string.Equals(Path.GetFullPath(dir).TrimEnd('\\'), Path.GetFullPath(Store.OldInstallDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+                if (installed)
+                {
+                    // Everything is copied and the shortcuts moved before anything old is removed,
+                    // so a failure on the way leaves the old copy working.
+                    Directory.CreateDirectory(Store.InstallDir);
+                    foreach (var f in Store.AppFiles) File.Copy(Path.Combine(dir, f), Path.Combine(Store.InstallDir, f), true);
+                    Installer.RefreshShortcuts();
+                    if (Store.StartWithWindows) Store.StartWithWindows = true;
+                    Store.AppDir = Store.InstallDir;
+                    return true;
+                }
+                foreach (var n in new[] { "MouseSettings.cs", "MouseSettings.ps1" })
+                    foreach (var ext in new[] { "", ".bak", ".new" })
+                        try { File.Delete(Path.Combine(dir, n + ext)); } catch { }
+                return false;
+            }
+            catch { return false; }
+        }
+
         const string ShowEventName = "MouseSettingsApp_Show";
 
         [STAThread]
@@ -7064,6 +7477,21 @@ namespace MouseSettingsApp
             try { Native.SetProcessDPIAware(); } catch { }
             foreach (var a in args)
                 if (a.StartsWith("--appdir=", StringComparison.OrdinalIgnoreCase)) Store.AppDir = a.Substring(9);
+            bool hiddenStart = args.Any(a => a.TrimStart('-', '/').Equals("tray", StringComparison.OrdinalIgnoreCase));
+            if (MoveFromOldNames())
+            {
+                // The installed copy moved to its new folder: start it from there and remove the old folder.
+                try
+                {
+                    Process.Start(new ProcessStartInfo(Store.PowerShellExe, Store.LauncherArgs(Store.InstalledLauncher, hiddenStart ? "tray" : null))
+                    { WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = true });
+                    var psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 6 > nul & rmdir /s /q \"" + Store.OldInstallDir + "\"");
+                    psi.CreateNoWindow = true; psi.UseShellExecute = false;
+                    Process.Start(psi);
+                    return;
+                }
+                catch { Store.AppDir = Store.OldInstallDir; }
+            }
 
             bool created;
             using (var mutex = new Mutex(true, "MouseSettingsApp_SingleInstance", out created))
@@ -7077,7 +7505,7 @@ namespace MouseSettingsApp
 
                 Application.EnableVisualStyles();
                 try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
-                bool hidden = args.Any(a => a.TrimStart('-', '/').Equals("tray", StringComparison.OrdinalIgnoreCase));
+                bool hidden = hiddenStart;
                 try
                 {
                     int cc = Store.CustomColor;
