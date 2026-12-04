@@ -1,7 +1,7 @@
-version=1.7.4
-notes=GameSir controllers: change every button (L4/R4 and the triggers too), turn buttons off, set rumble, lock d-pad diagonals and swap A/B X/Y, for each of the 4 profiles, on the Buttons tab. Stick and trigger deadzones on the controller Settings tab. The window can now be resized, and the Buttons tab shows a picture of your controller. GearDeck has its own icon on the taskbar, in your Windows accent colour (it changes when you change the colour in Windows).
-GearDeck.cs=ed88a58b9a1a77e4d1978f5184688c4e55c6f80808bbb4a95001b7ace05f7158
+version=1.7.5
+notes="Check for updates" is now at the top of the App page, where "Update installed copy" used to be.
+GearDeck.cs=92cdf193c8b20aa02590ff4b2c1a1aa56838a08f40a91ca3906052f083264710
 GearDeck.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=ed88a58b9a1a77e4d1978f5184688c4e55c6f80808bbb4a95001b7ace05f7158
+MouseSettings.cs=92cdf193c8b20aa02590ff4b2c1a1aa56838a08f40a91ca3906052f083264710
 MouseSettings.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
