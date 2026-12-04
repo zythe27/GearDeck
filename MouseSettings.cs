@@ -9702,13 +9702,14 @@ namespace MouseSettingsApp
             if (Store.IsRunningInstalled)
                 installInfo.Text = "GearDeck is installed. It is in your Start menu and on your desktop.";
             else if (inst)
-                installInfo.Text = "GearDeck is installed, but this is a different copy. Click \"Update installed copy\" to replace it with this one.";
+                installInfo.Text = "GearDeck is installed. It is in your Start menu and on your desktop. (This window is a separate copy.)";
             else
                 installInfo.Text = "GearDeck is not installed yet. Install it to get a Start menu and desktop shortcut.";
-            installBtn.Text = inst ? "Update installed copy" : "Install on this PC";
-            installBtn.Enabled = !Store.IsRunningInstalled;
-            installBtn.BackColor = installBtn.Enabled ? Ui.Accent : Ui.Gray;
-            installBtn.FlatAppearance.BorderColor = installBtn.BackColor;
+            // Installed: "Check for updates" takes the install button's place. Not installed: Install, and the check goes to the bottom.
+            installBtn.Visible = !inst;
+            installBtn.Text = "Install on this PC";
+            if (inst) { appUpdateBtn.Bounds = new Rectangle(0, 100, 240, 46); versionLabel.Location = new Point(212, 552); }
+            else { appUpdateBtn.Bounds = new Rectangle(212, 544, 200, 34); versionLabel.Location = new Point(424, 552); }
             uninstallBtn.Enabled = inst;
             chkStartup.Enabled = inst;
             chkStartup.Checked = Store.StartWithWindows;
@@ -9813,9 +9814,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.7.4";
+        public const string Version = "1.7.5";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "GameSir controllers: change every button (L4/R4 and the triggers too), turn buttons off, set rumble, lock d-pad diagonals and swap A/B X/Y, for each of the 4 profiles, on the Buttons tab. Stick and trigger deadzones on the controller Settings tab.\n\nThe window can now be resized, and the Buttons tab shows a picture of your controller. GearDeck has its own icon on the taskbar, in your Windows accent colour (it changes when you change the colour in Windows).";
+        public const string WhatsNew = "\"Check for updates\" is now at the top of the App page, where \"Update installed copy\" used to be.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
