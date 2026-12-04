@@ -134,13 +134,9 @@ namespace MouseSettingsApp
         [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
         public static extern bool SpiArr(uint action, uint param, int[] value, uint flags);
         [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
-        [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk);
-        [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
         [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
-        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeout, out IntPtr result);
 
@@ -731,7 +727,7 @@ namespace MouseSettingsApp
             }
             return other;
         }
-        public const int ProfileLength = 1935, RateOffset = 32 + 14, ShiftProfile = 5;
+        public const int RateOffset = 32 + 14, ShiftProfile = 5;
         // Gear numbers used by GameSir: 0 = 250 Hz, 1 = 500 Hz, 2 = 1000 Hz (8K models add 3-5).
         public static readonly int[] GearHz = { 250, 500, 1000, 2000, 4000, 8000 };
 
@@ -749,13 +745,14 @@ namespace MouseSettingsApp
         public int TriggerAt { get; private set; }   // LT, then RT 32 bytes later
         public int StickAt { get; private set; }     // left stick, then right stick 36 bytes later
         public bool FullLayout { get { return BackAt > 0 && TriggerAt > 0; } }
+        public bool IsG7Pro { get; private set; }
         static readonly string[] T3ceIds = { "103d", "10ff", "090d" };
 
         void SetLayout(string pid)
         {
             string name;
             if (T3ceIds.Contains(pid)) { BackAt = 176; TriggerAt = 1697; StickAt = 1761; }
-            else if (Supported.TryGetValue(pid, out name) && name.Contains("G7 Pro")) { BackAt = 176; TriggerAt = 852; StickAt = 916; }
+            else if (Supported.TryGetValue(pid, out name) && name.Contains("G7 Pro")) { BackAt = 176; TriggerAt = 852; StickAt = 916; IsG7Pro = true; }
         }
 
         public static GameSirPad Open() { return Open(false); }
@@ -895,47 +892,7 @@ namespace MouseSettingsApp
             return ok;
         }
 
-        public List<byte[]> SendAndCollect(byte[] cmd, int ms)
-        {
-            var list = new List<byte[]>();
-            Write(cmd);
-            int deadline = Environment.TickCount + ms;
-            while (true)
-            {
-                int left = deadline - Environment.TickCount;
-                if (left <= 0) break;
-                var r = ReadOne(left);
-                if (r == null) break;
-                list.Add(r);
-            }
-            return list;
-        }
-
         public void HeartBeat() { Write(new byte[] { 15, 242, 0 }); }
-
-        // Counts the controller's live state reports (id 18) for a while.
-        // Returns reports per second; gaps holds the time between reports in microseconds.
-        public double MeasureReports(int ms, List<double> gaps)
-        {
-            try { Hid.HidD_SetNumInputBuffers(fs.SafeFileHandle, 512); } catch { }
-            if (!beat) { beat = true; HeartBeat(); }
-            while (ReadOne(0) != null) { }
-            var sw = Stopwatch.StartNew();
-            long first = -1, last = -1;
-            int count = 0;
-            while (sw.ElapsedMilliseconds < ms)
-            {
-                var r = ReadOne(200);
-                if (r == null || r[0] != 18) continue;
-                long now = sw.ElapsedTicks;
-                if (first < 0) first = now;
-                else if (gaps != null) gaps.Add((now - last) * 1000000.0 / Stopwatch.Frequency);
-                last = now;
-                count++;
-            }
-            if (count < 2) return 0;
-            return (count - 1) / ((last - first) / (double)Stopwatch.Frequency);
-        }
 
         // Calibration, the same steps GameSir Connect uses. parts: 1 = left stick, 2 = right stick, 4 = LT, 8 = RT.
         public void CalibrationStart(int parts) { Write(new byte[] { 15, 254, 0, (byte)parts }); }
@@ -958,48 +915,6 @@ namespace MouseSettingsApp
         public static int GearToHz(int gear) { return gear >= 0 && gear < GearHz.Length ? GearHz[gear] : 0; }
 
         public void Dispose() { try { fs.Dispose(); } catch { } }
-    }
-
-    public static class GameSirProbe
-    {
-        public static string RateTest(int ms)
-        {
-            using (var k = GameSirPad.Open())
-            {
-                if (k == null) return "not opened";
-                var gaps = new List<double>();
-                double hz = k.MeasureReports(ms, gaps);
-                gaps.Sort();
-                string s = string.Format("{0:N0} reports/s from {1} gaps", hz, gaps.Count);
-                if (gaps.Count > 10) s += string.Format("; median {0:N0} us, p10 {1:N0}, p90 {2:N0}, max {3:N0}", gaps[gaps.Count / 2], gaps[gaps.Count / 10], gaps[gaps.Count * 9 / 10], gaps[gaps.Count - 1]);
-                s += "; cal bits " + k.CalibrationPassed(300);
-                var w = new List<double>(); int calls; double xi = Pad.MeasureChanges(0, 2000, w, out calls);
-                s += string.Format("; xinput idle {0:N0} changes/s, {1:N0} reads/s", xi, calls / 2);
-                return s;
-            }
-        }
-        public static string ReadAll()
-        {
-            var sb = new StringBuilder();
-            foreach (var path in Hid.Paths())
-            {
-                if (!path.ToLowerInvariant().Contains("vid_3537")) continue;
-                Hid.HIDP_CAPS c;
-                if (Hid.GetCaps(path, out c)) sb.AppendLine(string.Format("page={0:X4} usage={1:X4} in={2} out={3} feat={4}", c.UsagePage, c.Usage, c.InputReportByteLength, c.OutputReportByteLength, c.FeatureReportByteLength));
-            }
-            using (var k = GameSirPad.Open())
-            {
-                if (k == null) { sb.AppendLine("not opened"); return sb.ToString(); }
-                sb.AppendLine("firmware: " + k.FirmwareVersion());
-                sb.AppendLine("current profile: " + k.CurrentProfile());
-                for (int p = 1; p <= 5; p++)
-                {
-                    var d = k.ReadProfile(p, 0, 58);
-                    sb.AppendLine("profile " + p + ": " + (d == null ? "no answer" : BitConverter.ToString(d)));
-                }
-            }
-            return sb.ToString();
-        }
     }
 
     // Button and other settings in one GameSir profile, at the same places GameSir Connect keeps them:
@@ -2204,7 +2119,7 @@ namespace MouseSettingsApp
 
         // Layout slots for per-key values (GravaStar numbering)
         public const byte SlotActuation = 4, SlotMode = 8, SlotRtPress = 20, SlotRtRelease = 21;
-        public const int ModeGlobal = 0, ModeSingle = 1, ModeRapid = 2;
+        public const int ModeSingle = 1, ModeRapid = 2;   // 0 = global
 
         byte[] Packet(byte type, byte[] data)
         {
@@ -2364,41 +2279,6 @@ namespace MouseSettingsApp
         public void Dispose() { try { fs.Dispose(); } catch { } }
     }
 
-    public static class GravaProbe
-    {
-        public static string ReadAll()
-        {
-            var sb = new StringBuilder();
-            var t = new Thread(() =>
-            {
-                try
-                {
-                    using (var k = GravaKeyboard.Open())
-                    {
-                        if (k == null) { sb.AppendLine("keyboard channel not found"); return; }
-                        sb.AppendLine("rate: " + k.GetRate());
-                        int st, mn, mx;
-                        sb.AppendLine("range ok=" + k.GetTravelRange(out st, out mn, out mx) + " step=" + st + " min=" + mn + " max=" + mx);
-                        var m = k.KeyMatrix();
-                        if (m == null) sb.AppendLine("matrix: none");
-                        else for (int r = 0; r < 6; r++) { var row = new List<string>(); for (int c = 0; c < 21; c++) row.Add(m[r, c].ToString()); sb.AppendLine("row " + r + ": " + string.Join(",", row)); }
-                        foreach (int key in new[] { 4, 26, 41 })
-                            sb.AppendLine("key " + key + ": mode=" + k.GetKeyValue(key, GravaKeyboard.SlotMode) + " act=" + k.GetKeyValue(key, GravaKeyboard.SlotActuation) +
-                                " rtp=" + k.GetKeyValue(key, GravaKeyboard.SlotRtPress) + " rtr=" + k.GetKeyValue(key, GravaKeyboard.SlotRtRelease));
-                        var tr = k.Travels();
-                        if (tr == null) sb.AppendLine("travels: none");
-                        else { int max = 0; foreach (var v in tr) max = Math.Max(max, v); sb.AppendLine("travels ok, max now " + max); }
-                        var l = k.GetLighting();
-                        sb.AppendLine("light: " + (l == null ? "none" : BitConverter.ToString(l)));
-                    }
-                }
-                catch (Exception ex) { sb.AppendLine("error: " + ex); }
-            });
-            t.IsBackground = true; t.Start();
-            return t.Join(20000) ? sb.ToString() : "timed out: " + sb;
-        }
-    }
-
     class HidppException : Exception
     {
         public readonly int Code;
@@ -2479,44 +2359,6 @@ namespace MouseSettingsApp
                 if (r[2] == 0xFF && r[3] == feature && r[4] == msg[3]) throw new HidppException(r[5]);
                 if (r[2] == feature && r[3] == msg[3]) return r;
             }
-        }
-
-        // Debug helper: send a ping and return every raw report that arrives for a while.
-        public string RawPing(byte dev, int listenMs)
-        {
-            var sb = new StringBuilder();
-            var msg = new byte[outLen];
-            msg[0] = 0x11; msg[1] = dev; msg[2] = 0; msg[3] = 0x1B; msg[6] = 0x5A;
-            try
-            {
-                var w = fs.BeginWrite(msg, 0, msg.Length, null, null);
-                sb.AppendLine("  write to slot " + dev + ": " + (w.AsyncWaitHandle.WaitOne(1000) ? "sent" : "TIMEOUT"));
-                fs.EndWrite(w);
-            }
-            catch (Exception ex) { sb.AppendLine("  write error: " + ex.Message); return sb.ToString(); }
-            int deadline = Environment.TickCount + listenMs;
-            while (Environment.TickCount < deadline)
-            {
-                var r = ReadOne(deadline - Environment.TickCount);
-                if (r == null) break;
-                sb.AppendLine("  got: " + BitConverter.ToString(r));
-            }
-            return sb.ToString();
-        }
-
-        public string Info { get { return "in=" + inLen + " out=" + outLen + " path=" + Path; } }
-
-        public List<string> Listen(int ms)
-        {
-            var list = new List<string>();
-            int deadline = Environment.TickCount + ms;
-            while (Environment.TickCount < deadline)
-            {
-                var r = ReadOne(deadline - Environment.TickCount);
-                if (r == null) break;
-                list.Add(BitConverter.ToString(r, 0, 10));
-            }
-            return list;
         }
 
         public void Dispose()
@@ -2764,143 +2606,6 @@ namespace MouseSettingsApp
             }
         }
 
-        string Try(byte feat, int func, byte[] args)
-        {
-            try
-            {
-                var r = Port.Request(Dev, feat, func, args, 1000);
-                return r == null ? "(no answer)" : BitConverter.ToString(r, 0, 10);
-            }
-            catch (HidppException ex) { return "ERROR code " + ex.Code; }
-            catch (Exception ex) { return ex.Message; }
-        }
-
-        public string DiagInfo(int setTo)
-        {
-            var sb = new StringBuilder();
-            byte onboard = FeatureIndex(Port, Dev, 0x8100);
-            sb.AppendLine("report-rate feature index " + featIndex + (extended ? " (0x8061)" : " (0x8060)"));
-            sb.AppendLine("onboard-profiles feature index " + onboard);
-            if (onboard != 0) sb.AppendLine("  getOnboardMode (func2): " + Try(onboard, 2, null) + "   [1=onboard memory, 2=host/software]");
-            sb.AppendLine("func0 (capabilities): " + Try(featIndex, 0, null));
-            sb.AppendLine("func1 list(0): " + Try(featIndex, 1, new byte[] { 0 }));
-            sb.AppendLine("func2 get rate: " + Try(featIndex, 2, null));
-            if (setTo > 0)
-            {
-                byte arg = 0;
-                while ((125 << arg) != setTo && arg < 7) arg++;
-                int before = GetRate();
-                sb.AppendLine("rate before: " + before + " Hz");
-                sb.AppendLine("func3 set rate index " + arg + " (" + setTo + " Hz): " + Try(featIndex, 3, new[] { arg }));
-                Thread.Sleep(300);
-                sb.AppendLine("func2 get rate after: " + Try(featIndex, 2, null));
-                if (before > 0 && before != setTo)
-                {
-                    byte back = 0;
-                    while ((125 << back) != before && back < 7) back++;
-                    sb.AppendLine("restore to " + before + " Hz: " + Try(featIndex, 3, new[] { back }));
-                    Thread.Sleep(300);
-                    sb.AppendLine("rate at end: " + Try(featIndex, 2, null));
-                }
-            }
-            return sb.ToString();
-        }
-
-        // Read-only look at the DPI features.
-        public string DpiProbe()
-        {
-            var sb = new StringBuilder();
-            byte f2201 = FeatureIndex(Port, Dev, 0x2201);
-            byte f2202 = FeatureIndex(Port, Dev, 0x2202);
-            sb.AppendLine("0x2201 idx " + f2201 + ", 0x2202 idx " + f2202);
-            sb.AppendLine("mode: " + Try(onboardIndex, 2, null));
-            if (f2202 != 0)
-            {
-                sb.AppendLine("2202 f0 sensorCount: " + Try(f2202, 0, null));
-                sb.AppendLine("2202 f1 caps(0): " + Try(f2202, 1, new byte[] { 0 }));
-                sb.AppendLine("2202 f2 ranges(0,0,0): " + TryLong(f2202, 2, new byte[] { 0, 0, 0 }));
-                sb.AppendLine("2202 f5 getDpi(0): " + TryLong(f2202, 5, new byte[] { 0 }));
-            }
-            if (f2201 != 0)
-            {
-                sb.AppendLine("2201 f1 list(0): " + TryLong(f2201, 1, new byte[] { 0 }));
-                sb.AppendLine("2201 f2 get(0): " + TryLong(f2201, 2, new byte[] { 0 }));
-            }
-            return sb.ToString();
-        }
-
-        public string DpiSetTest(int dpi)
-        {
-            var sb = new StringBuilder();
-            byte f = FeatureIndex(Port, Dev, 0x2202);
-            for (byte page = 0; page < 4; page++)
-                sb.AppendLine("ranges page " + page + ": " + TryLong(f, 2, new byte[] { 0, 0, page }));
-            var before = TryLong(f, 5, new byte[] { 0 });
-            sb.AppendLine("dpi before: " + before);
-            sb.AppendLine("mode: " + Try(onboardIndex, 2, null));
-            sb.AppendLine("set " + dpi + ": " + TryLong(f, 6, new byte[] { 0, (byte)(dpi >> 8), (byte)dpi, (byte)(dpi >> 8), (byte)dpi, 2 }));
-            Thread.Sleep(200);
-            sb.AppendLine("dpi now: " + TryLong(f, 5, new byte[] { 0 }));
-            sb.AppendLine("set back 800: " + TryLong(f, 6, new byte[] { 0, 0x03, 0x20, 0x03, 0x20, 2 }));
-            Thread.Sleep(200);
-            sb.AppendLine("dpi at end: " + TryLong(f, 5, new byte[] { 0 }));
-            return sb.ToString();
-        }
-
-        string TryLong(byte feat, int func, byte[] args)
-        {
-            try
-            {
-                var r = Port.Request(Dev, feat, func, args, 1000);
-                return r == null ? "(no answer)" : BitConverter.ToString(r);
-            }
-            catch (HidppException ex) { return "ERROR code " + ex.Code; }
-            catch (Exception ex) { return ex.Message; }
-        }
-
-        // Test: host mode + rate change, then put everything back.
-        public string HostModeTest(int setTo)
-        {
-            var sb = new StringBuilder();
-            byte onboard = FeatureIndex(Port, Dev, 0x8100);
-            byte dpiF = FeatureIndex(Port, Dev, 0x2201);
-            sb.AppendLine("onboard idx " + onboard + ", dpi idx " + dpiF);
-            sb.AppendLine("mode: " + Try(onboard, 2, null));
-            sb.AppendLine("dpi: " + Try(dpiF, 2, new byte[] { 0 }));
-            sb.AppendLine("switch to host mode: " + Try(onboard, 1, new byte[] { 2 }));
-            Thread.Sleep(200);
-            sb.AppendLine("mode now: " + Try(onboard, 2, null));
-            sb.AppendLine("dpi now: " + Try(dpiF, 2, new byte[] { 0 }));
-            byte arg = 0; while ((125 << arg) != setTo && arg < 7) arg++;
-            sb.AppendLine("list(1): " + Try(featIndex, 1, new byte[] { 1 }));
-            sb.AppendLine("get(1) before: " + Try(featIndex, 2, new byte[] { 1 }));
-            sb.AppendLine("set " + setTo + " Hz: " + Try(featIndex, 3, new[] { arg }));
-            foreach (var ev in Port.Listen(1500)) sb.AppendLine("  event: " + ev);
-            sb.AppendLine("rate now get(): " + Try(featIndex, 2, null));
-            sb.AppendLine("rate now get(1): " + Try(featIndex, 2, new byte[] { 1 }));
-            sb.AppendLine("try set(1, idx): " + Try(featIndex, 3, new byte[] { 1, arg }));
-            foreach (var ev in Port.Listen(1000)) sb.AppendLine("  event: " + ev);
-            sb.AppendLine("rate now get(): " + Try(featIndex, 2, null));
-            // put back
-            sb.AppendLine("set 1000 Hz: " + Try(featIndex, 3, new byte[] { 3 }));
-            sb.AppendLine("back to onboard mode: " + Try(onboard, 1, new byte[] { 1 }));
-            Thread.Sleep(200);
-            sb.AppendLine("mode at end: " + Try(onboard, 2, null));
-            sb.AppendLine("rate at end: " + Try(featIndex, 2, null));
-            sb.AppendLine("dpi at end: " + Try(dpiF, 2, new byte[] { 0 }));
-            return sb.ToString();
-        }
-
-        public string RawGetRate()
-        {
-            try
-            {
-                var r = Port.Request(Dev, featIndex, extended ? 2 : 1, null, 1000);
-                return r == null ? "(no answer)" : BitConverter.ToString(r, 0, 8);
-            }
-            catch (Exception ex) { return ex.Message; }
-        }
-
         public void SetRate(int hz)
         {
             if (!Rates.Contains(hz)) throw new ArgumentException("This mouse doesn't support " + hz + " Hz.");
@@ -2918,102 +2623,6 @@ namespace MouseSettingsApp
         }
 
         public override string ToString() { return string.IsNullOrEmpty(Name) ? (IsKeyboard ? "Logitech keyboard" : "Logitech mouse") : "Logitech " + Name; }
-    }
-
-    // Read-only check used while building the app.
-    public static class HidppProbe
-    {
-        public static string RunWithTimeout(int ms)
-        {
-            string result = null;
-            var t = new Thread(() => { try { result = Run(); } catch (Exception ex) { result = "Error: " + ex; } });
-            t.IsBackground = true;
-            t.Start();
-            return t.Join(ms) ? result : "Timed out after " + ms + " ms";
-        }
-
-        public static string Raw()
-        {
-            var log = new StringBuilder();
-            var ports = HidppPort.OpenAll();
-            foreach (var p in ports)
-            {
-                log.AppendLine(p.Info);
-                foreach (byte dev in new byte[] { 0xFF, 1, 2 }) log.Append(p.RawPing(dev, 600));
-                p.Dispose();
-            }
-            foreach (var path in Hid.Paths().Where(x => x.IndexOf("vid_046d", StringComparison.OrdinalIgnoreCase) >= 0))
-            {
-                Hid.HIDP_CAPS c;
-                if (Hid.GetCaps(path, out c)) log.AppendLine(string.Format("collection page={0:X4} usage={1:X4} in={2} out={3}", c.UsagePage, c.Usage, c.InputReportByteLength, c.OutputReportByteLength));
-            }
-            return log.ToString();
-        }
-
-        // setTo = 0: read only. Otherwise also sends one "set rate" and reports what happens.
-        public static string Diag(int setTo)
-        {
-            var log = new StringBuilder();
-            var ports = HidppPort.OpenAll();
-            try
-            {
-                LogiMouse m = null;
-                var until = Environment.TickCount + 75000;
-                while (m == null && Environment.TickCount < until)
-                {
-                    m = LogiMouse.FindAll(ports, null, true).FirstOrDefault();
-                    if (m == null) Thread.Sleep(1500);
-                }
-                if (m == null) { log.AppendLine("No mouse answered (asleep?)"); return log.ToString(); }
-                if (setTo == -1) log.Append(m.DpiProbe());
-                else if (setTo <= -2) log.Append(m.DpiSetTest(-setTo));
-                else log.Append(m.DiagInfo(setTo));
-            }
-            catch (Exception ex) { log.AppendLine("Error: " + ex.Message); }
-            finally { foreach (var p in ports) p.Dispose(); }
-            return log.ToString();
-        }
-
-        public static string DiagWithTimeout(int setTo, int ms)
-        {
-            string result = null;
-            var t = new Thread(() => { try { result = Diag(setTo); } catch (Exception ex) { result = "Error: " + ex; } });
-            t.IsBackground = true;
-            t.Start();
-            return t.Join(ms) ? result : "Timed out";
-        }
-
-        public static string RawWithTimeout(int ms)
-        {
-            string result = null;
-            var t = new Thread(() => { try { result = Raw(); } catch (Exception ex) { result = "Error: " + ex; } });
-            t.IsBackground = true;
-            t.Start();
-            return t.Join(ms) ? result : "Timed out";
-        }
-
-        public static string Run()
-        {
-            var log = new StringBuilder();
-            var ports = HidppPort.OpenAll();
-            log.AppendLine("Logitech HID++ connections found: " + ports.Count);
-            try
-            {
-                foreach (var m in LogiMouse.FindAll(ports, log))
-                {
-                    log.AppendLine("=> " + m + ": supports " + string.Join(", ", m.Rates) + " Hz; current " + m.GetRate() + " Hz");
-                    log.AppendLine("   raw current-rate reply: " + m.RawGetRate());
-                }
-            }
-            finally { foreach (var p in ports) p.Dispose(); }
-            return log.ToString();
-        }
-    }
-
-    class AutoRule
-    {
-        public string Exe, ProfileName;
-        public override string ToString() { return "When " + Exe + " is in front   →   use \"" + ProfileName + "\""; }
     }
 
     // ------------------------------------------------------------------ Connected mice
@@ -3970,36 +3579,6 @@ namespace MouseSettingsApp
         }
     }
 
-    public static class PsProbe
-    {
-        public static string Overclock()
-        {
-            var r = PsOverclock.Read();
-            return "driver=" + r.DriverInstalled + " dev=" + r.InstanceId + " drvkey=" + r.DriverKey + " filter=" + r.FilterOn + " interval=" + r.Interval + " patch=" + r.Patch + " setHz=" + r.SetHz;
-        }
-        public static string SetRate(int hz) { return PsOverclock.Apply(hz) ?? "ok"; }
-        public static string Info()
-        {
-            using (var p = PsPad.Open())
-            {
-                if (p == null) return "none";
-                p.StartReading();
-                Thread.Sleep(400);
-                var s = p.State;
-                return p.Name + " usb=" + p.Usb + " " + p.FirmwareInfo() + " packets=" + s.Packet + " LX=" + s.Pad.LX + " LY=" + s.Pad.LY + " battery=" + p.Battery + " charging=" + p.Charging;
-            }
-        }
-        public static string Light(int r, int g, int b)
-        {
-            using (var p = PsPad.Open())
-            {
-                if (p == null) return "none";
-                p.Light = Color.FromArgb(r, g, b); p.LightSet = true;
-                return "sent=" + p.Send();
-            }
-        }
-    }
-
     // ------------------------------------------------------------------ App logo
     // A white gear on the accent colour; also used to write app.ico.
     public static class Logo
@@ -4274,23 +3853,6 @@ namespace MouseSettingsApp
         }
     }
 
-    public static class DeviceProbe
-    {
-        public static string Describe() { return Devices.Detect().ToString(); }
-        public static string HidGamepadRate()
-        {
-            foreach (var path in Hid.Paths())
-            {
-                Hid.HIDP_CAPS c;
-                if (!Hid.GetCaps(path, out c) || c.UsagePage != 1 || (c.Usage != 4 && c.Usage != 5)) continue;
-                var w = new List<double>();
-                double hz = HidRate.Measure(path, 2000, w);
-                return path.Substring(0, Math.Min(60, path.Length)) + " -> " + hz.ToString("N0") + " reports/s, windows " + w.Count + ", best " + (w.Count > 0 ? w.Max() : 0);
-            }
-            return "no HID gamepad";
-        }
-    }
-
     // ------------------------------------------------------------------ Settings model
     class MouseState
     {
@@ -4446,86 +4008,14 @@ namespace MouseSettingsApp
                 KeyDelay, KeyRate, B(StickyHotkey), B(FilterHotkey), B(ToggleHotkey));
         }
 
-        public static MouseState FromLine(string line)
-        {
-            var s = new MouseState();
-            foreach (var part in line.Split(';'))
-            {
-                var kv = part.Split(new[] { '=' }, 2);
-                if (kv.Length != 2) continue;
-                int n;
-                if (!int.TryParse(kv[1].Trim(), out n)) continue;
-                bool b = n != 0;
-                switch (kv[0].Trim().ToLowerInvariant())
-                {
-                    case "speed": s.Speed = n; break;
-                    case "dbl": s.DoubleClick = n; break;
-                    case "wheel": s.Wheel = n; break;
-                    case "hwheel": s.WheelChars = n; break;
-                    case "precision": s.Precision = b; break;
-                    case "trails": s.Trails = b; break;
-                    case "swap": s.Swap = b; break;
-                    case "vanish": s.Vanish = b; break;
-                    case "sonar": s.Sonar = b; break;
-                    case "snap": s.SnapToDefault = b; break;
-                    case "clicklock": s.ClickLock = b; break;
-                    case "hover": s.HoverTime = n; break;
-                    case "dblarea": s.DblClickArea = n; break;
-                    case "drag": s.DragDist = n; break;
-                    case "focus": s.FocusFollows = b; break;
-                    case "shadow": s.Shadow = b; break;
-                    case "scrollinactive": s.ScrollInactive = b; break;
-                    case "kdelay": s.KeyDelay = n; break;
-                    case "krate": s.KeyRate = n; break;
-                    case "sticky": s.StickyHotkey = b; break;
-                    case "filterk": s.FilterHotkey = b; break;
-                    case "togglek": s.ToggleHotkey = b; break;
-                }
-            }
-            return s.Normalized();
-        }
-
         public bool SameAs(MouseState o) { return o != null && ToLine() == o.ToLine(); }
 
-        public string Summary()
-        {
-            const string dot = "  ·  ";
-            var t = "Speed " + Speed + dot + "Double-click " + DoubleClick + " ms" + dot + "Scroll " + Wheel;
-            var extra = new List<string>();
-            if (!Precision) extra.Add("no acceleration");
-            if (Swap) extra.Add("left-handed");
-            if (Trails) extra.Add("trails");
-            if (ClickLock) extra.Add("ClickLock");
-            if (extra.Count > 0) t += dot + string.Join(", ", extra);
-            return t;
-        }
-
-        public static MouseState Preset(string name)
-        {
-            var s = new MouseState(); // Windows defaults
-            switch (name)
-            {
-                case "Gaming": s.Precision = false; break;
-                case "Slow & steady": s.Speed = 6; s.DoubleClick = 700; break;
-                case "Fast": s.Speed = 15; s.Wheel = 5; break;
-                case "Left-handed": s.Swap = true; break;
-            }
-            return s;
-        }
-    }
-
-    class Profile
-    {
-        public string Name;
-        public MouseState State;
-        public override string ToString() { return Name; }
     }
 
     // ------------------------------------------------------------------ Saving to disk
     static class Store
     {
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MouseSettingsApp");
-        static string ProfilesFile { get { return Path.Combine(DataDir, "profiles.txt"); } }
         static string OptionsFile { get { return Path.Combine(DataDir, "options.txt"); } }
         public static readonly string InstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "GearDeck");
         public static string InstalledLauncher { get { return Path.Combine(InstallDir, LauncherName); } }
@@ -4553,57 +4043,6 @@ namespace MouseSettingsApp
             {
                 return string.Equals(Path.GetFullPath(AppDir).TrimEnd('\\'), Path.GetFullPath(InstallDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
             }
-        }
-
-        public static List<Profile> LoadProfiles()
-        {
-            var list = new List<Profile>();
-            try
-            {
-                if (File.Exists(ProfilesFile))
-                {
-                    foreach (var line in File.ReadAllLines(ProfilesFile))
-                    {
-                        int tab = line.IndexOf('\t');
-                        if (tab <= 0) continue;
-                        list.Add(new Profile { Name = line.Substring(0, tab), State = MouseState.FromLine(line.Substring(tab + 1)) });
-                    }
-                }
-                else ImportOldSlots(list);
-            }
-            catch { }
-            return list;
-        }
-
-        // Bring over profiles saved by the earlier PowerShell version of this app.
-        static void ImportOldSlots(List<Profile> list)
-        {
-            var old = Path.Combine(DataDir, "profiles.json");
-            if (!File.Exists(old)) return;
-            var text = File.ReadAllText(old);
-            foreach (Match m in Regex.Matches(text, @"\{[^{}]*\}"))
-            {
-                var o = m.Value;
-                var s = new MouseState();
-                s.Speed = JInt(o, "Speed", s.Speed);
-                s.DoubleClick = JInt(o, "DoubleClick", s.DoubleClick);
-                s.Wheel = JInt(o, "Wheel", s.Wheel);
-                s.Precision = JBool(o, "Precision", s.Precision);
-                s.Trails = JBool(o, "Trails", s.Trails);
-                s.Swap = JBool(o, "Swap", s.Swap);
-                list.Add(new Profile { Name = "Profile " + (list.Count + 1), State = s.Normalized() });
-            }
-            if (list.Count > 0) SaveProfiles(list);
-        }
-        static int JInt(string o, string key, int def)
-        {
-            var m = Regex.Match(o, "\"" + key + "\"\\s*:\\s*(-?\\d+)");
-            return m.Success ? int.Parse(m.Groups[1].Value) : def;
-        }
-        static bool JBool(string o, string key, bool def)
-        {
-            var m = Regex.Match(o, "\"" + key + "\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
-            return m.Success ? m.Groups[1].Value.ToLowerInvariant() == "true" : def;
         }
 
         // Stick drift checks, newest last: "controller<TAB>date<TAB>left<TAB>right" (fractions 0..1).
@@ -4642,12 +4081,6 @@ namespace MouseSettingsApp
             return list;
         }
 
-        public static void SaveProfiles(List<Profile> list)
-        {
-            Directory.CreateDirectory(DataDir);
-            File.WriteAllLines(ProfilesFile, list.Select(p => p.Name.Replace("\t", " ") + "\t" + p.State.ToLine()).ToArray());
-        }
-
         static Dictionary<string, string> ReadOptions()
         {
             var d = new Dictionary<string, string>();
@@ -4678,19 +4111,6 @@ namespace MouseSettingsApp
 
         public static bool TrayMode { get { return GetFlag("tray"); } set { SetFlag("tray", value); } }
         public static bool AskedInstall { get { return GetFlag("askedinstall"); } set { SetFlag("askedinstall", value); } }
-        public static bool AutoSwitch { get { return GetFlag("auto"); } set { SetFlag("auto", value); } }
-        // Ctrl+Alt is AltGr on many non-US keyboards (Ctrl+Alt+2 types @ in German), so the hotkeys start on only for US-style layouts.
-        public static bool Hotkeys
-        {
-            get
-            {
-                string v;
-                if (ReadOptions().TryGetValue("hotkeys", out v)) return v == "1";
-                try { string c = InputLanguage.CurrentInputLanguage.Culture.Name; return c == "en-US" || c == "en-CA" || c == "en-AU"; } catch { return false; }
-            }
-            set { SetFlag("hotkeys", value); }
-        }
-
         // One text file with every GearDeck setting, to keep or to move to another PC.
         const string BackupHeader = "GearDeck settings backup";
         static readonly string[] PcOnly = { "publishdir=", "seenversion=" };
@@ -4790,30 +4210,6 @@ namespace MouseSettingsApp
         public static int SwLeds { get { return GetInt("swleds"); } set { SetInt("swleds", value); } }
         public static int SwHome { get { return GetInt("swhome"); } set { SetInt("swhome", value); } }
         public static int PsTrigger { get { return GetInt("pstrig"); } set { SetInt("pstrig", value); } }
-
-        static string RulesFile { get { return Path.Combine(DataDir, "autoswitch.txt"); } }
-
-        public static List<AutoRule> LoadRules()
-        {
-            var list = new List<AutoRule>();
-            try
-            {
-                if (File.Exists(RulesFile))
-                    foreach (var line in File.ReadAllLines(RulesFile))
-                    {
-                        var parts = line.Split('\t');
-                        if (parts.Length == 2) list.Add(new AutoRule { Exe = parts[0], ProfileName = parts[1] });
-                    }
-            }
-            catch { }
-            return list;
-        }
-
-        public static void SaveRules(List<AutoRule> rules)
-        {
-            Directory.CreateDirectory(DataDir);
-            File.WriteAllLines(RulesFile, rules.Select(r => r.Exe + "\t" + r.ProfileName.Replace("\t", " ")).ToArray());
-        }
 
         // A GearDeck shortcut in the Startup folder, so Task Manager and Settings > Startup show GearDeck with its own
         // name and icon (a Run entry showed up as "Windows PowerShell"). Older versions used the Run entry: it's removed.
@@ -5008,7 +4404,6 @@ namespace MouseSettingsApp
         public static Color Accent = Color.FromArgb(37, 99, 235);
         public static Color AccentLight = Color.FromArgb(219, 234, 254);
         public static Color Muted = Color.FromArgb(95, 99, 110);
-        public static readonly Color NavBg = Color.FromArgb(241, 243, 247);
         public static readonly Color Green = Color.FromArgb(22, 163, 74);
         public static Color Gray = Color.FromArgb(229, 231, 235);
         public static Color Border = Color.FromArgb(200, 205, 215);
@@ -7290,6 +6685,7 @@ namespace MouseSettingsApp
             {
                 while (i < body.Length && !Uri.IsHexDigit(body[i])) i++;
                 if (i + 1 >= body.Length) break;
+                if (!Uri.IsHexDigit(body[i + 1])) { i++; continue; }   // a sloppy one-digit code: skip it
                 int code = Convert.ToInt32(body.Substring(i, 2), 16);
                 i += 2;
                 List<int> vals = null;
@@ -7902,7 +7298,6 @@ namespace MouseSettingsApp
     class MainForm : Form
     {
         MouseState baseline;          // what Windows has saved right now
-        List<Profile> profiles;
         bool startHidden, loading, exiting, testOn, trayHintShown;
         public bool LaunchInstalledAfterExit, DeleteInstallAfterExit;
 
@@ -7914,7 +7309,7 @@ namespace MouseSettingsApp
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageAuto = 12, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -7941,16 +7336,7 @@ namespace MouseSettingsApp
         ButtonTester tester;
         Label testerInfo;
 
-        // Auto switch page
-        static readonly string[] PresetNames = { "Windows default", "Gaming", "Slow & steady", "Fast", "Left-handed" };
-        List<AutoRule> rules;
-        AutoRule activeRule;
-        CheckBox chkAuto;
-        ListBox rulesList;
-        ComboBox programBox, ruleProfileBox;
-        Label autoStatus;
-        System.Windows.Forms.Timer autoTimer;
-        readonly int ownPid = Process.GetCurrentProcess().Id;
+
         Label mouseLabel, pollValue, dpiValue, effectiveLabel, calcResult;
         Button softwareBtn, useSpeedBtn;
         Panel testPad;
@@ -7968,12 +7354,10 @@ namespace MouseSettingsApp
         IntPtr rawBuffer = Marshal.AllocHGlobal(256);
         Label testBox, status, installInfo;
         Button keepBtn, undoBtn, defaultsBtn, installBtn, uninstallBtn;
-        Button useBtn, saveNewBtn, updateBtn, renameBtn, deleteBtn;
-        ListBox profileList;
-        Label noProfiles;
 
         public MainForm(bool hidden)
         {
+            current = this;
             startHidden = hidden;
             SuspendLayout();
             AutoScaleDimensions = new SizeF(96F, 96F);
@@ -7995,10 +7379,9 @@ namespace MouseSettingsApp
             BuildTray();
             ResumeLayout(false);
 
-            profiles = Store.LoadProfiles();
             baseline = MouseState.ReadFromWindows().Normalized();
             ShowState(baseline);
-            RefreshProfiles();
+            RebuildTrayMenu();
             RefreshAppPage();
             ApplyDevices(Devices.Detect(), false);
             StartUpdateTimer();
@@ -8011,24 +7394,12 @@ namespace MouseSettingsApp
                 : "Tip: open the \"App\" page and click \"Install on this PC\" to add it to your Start menu.");
 
             try { if (File.Exists(Path.Combine(Store.AppDir, "Publish-GearDeck.ps1"))) Store.PublishDir = Store.AppDir; } catch { }
-            HandleCreated += delegate { RegisterProfileHotkeys(); };
-            RegisterProfileHotkeys();
             CheckWhatsNew();
             Shown += delegate { BeginInvoke((Action)OfferInstall); };
             batteryTimer = new System.Windows.Forms.Timer { Interval = 15000 };
             batteryTimer.Tick += delegate { CheckLowBattery(); };
             batteryTimer.Start();
 
-            rules = Store.LoadRules();
-            foreach (var r in rules) rulesList.Items.Add(r);
-            loading = true;
-            chkAuto.Checked = Store.AutoSwitch;
-            loading = false;
-            FillPrograms();
-            UpdateAutoStatus();
-            autoTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-            autoTimer.Tick += delegate { CheckAutoSwitch(); };
-            autoTimer.Start();
             FixInputs(this);
             UpdateModeButtons();
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnWindowsThemeChanged;
@@ -8040,7 +7411,6 @@ namespace MouseSettingsApp
             FormClosing += OnFormClosing;
             FormClosed += delegate
             {
-                autoTimer.Stop();
                 StopPad();
                 CancelCalibration(false);
                 PsDisconnect();
@@ -8048,7 +7418,6 @@ namespace MouseSettingsApp
                 if (monHooked) Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaysChanged;
                 if (monRevert != null) { try { Displays.Restore(monRevert); } catch { } monRevert = null; }
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnWindowsThemeChanged;
-                EndAutoSwitch();
                 if (logiPorts != null) foreach (var port in logiPorts) port.Dispose();
                 tray.Visible = false;
                 tray.Dispose();
@@ -8083,8 +7452,8 @@ namespace MouseSettingsApp
             nav.Controls.Add(logo);
             navTitle = new Label { Text = "GearDeck", Font = new Font("Segoe UI", 13F, FontStyle.Bold), ForeColor = Ui.SidebarTitle, Location = new Point(54, 22), Size = new Size(150, 30), BackColor = Ui.Sidebar };
             nav.Controls.Add(navTitle);
-            string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "Profiles", "Auto switch", "App" };
-            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE77B", "\uE8AB", "\uE713" };
+            string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "App" };
+            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE713" };
             navButtons = new NavButton[names.Length];
             for (int i = 0; i < names.Length; i++)
             {
@@ -8098,9 +7467,9 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 11 }, new[] { 12 }, new[] { 13 } };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 13 } };   // pages 11 and 12 were Profiles and Auto switch
         static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, null, "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu" };
-        readonly int[] groupLast = { 0, 6, 16, 23, 11, 12, 13 };
+        readonly int[] groupLast = { 0, 6, 16, 23, 13 };
         static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, null, "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1" };
         Panel tabBar;
         int curPage = -1;
@@ -8111,6 +7480,7 @@ namespace MouseSettingsApp
         // Tabs that only make sense for some devices.
         bool PageAvailable(int page)
         {
+            if (!Groups.Any(g => g.Contains(page))) return false;   // not in the sidebar (like the old Auto switch page)
             if (devs == null) return true;
             if (page == PageKr || page == PageKt || page == PageKl) return devs.KeyboardGrava;
             if (page == PageCs || page == PageSticks) return devs.PadTarantula && !devs.PadSony;
@@ -8277,9 +7647,7 @@ namespace MouseSettingsApp
             BuildKeyTestPage(pages[PageKeys]);
             BuildButtonsPage(pages[PageBtns]);
             BuildMorePage(pages[10]);
-            BuildProfilesPage(pages[11]);
             TravelGrid.NameOf = KeyName;
-            BuildAutoPage(pages[PageAuto]);
             BuildAppPage(pages[PageApp]);
             BuildMonitorPage(pages[PageMon]);
             BuildMonitorTestPage(pages[PageMonTest]);
@@ -9321,6 +8689,16 @@ namespace MouseSettingsApp
         Button[] padBitBtns;
         Label padBitNow;
         int padBits = -1;
+        // Jitter/Smooth (G7 Pro 8K only; GameSir calls it Stick Filtering), on the Sticks tab: -10 Jitter (adds tiny shakes
+        // that set off aim assist in some games) to +10 Smooth, 0 = off. Left and right stick at 32+17 and 32+18 of the
+        // profile, stored 1..21 for -10..+10 (0 = never set, same as off), the way GameSir Connect keeps it.
+        const int PadJitterOffset = 49;
+        int[] padJit = new int[2], padJitRead = new int[2];
+        int padJitProf = 1;
+        bool padJitOk;
+        Label padJitVal;
+        Button padJitMinus, padJitPlus, padJitReset;
+        Control[] padJitCtrls;
 
         // Sticks tab (GameSir): one stick or trigger at a time. Input range (deadzone and where 100% is reached)
         // on the left with a graph, output range on the right, each with a slider, a number box and quick picks.
@@ -9377,14 +8755,14 @@ namespace MouseSettingsApp
                 "Output starts here once you leave the deadzone. Match your game's deadzone to skip it.",
                 "The most the game ever gets from this stick."
             };
-            Rectangle[] cards = { new Rectangle(0, 290, 320, 142), new Rectangle(0, 440, 320, 142), new Rectangle(340, 134, 322, 142), new Rectangle(340, 284, 322, 142) };
+            Rectangle[] cards = { new Rectangle(0, 290, 320, 142), new Rectangle(0, 440, 320, 142), new Rectangle(340, 134, 322, 142), new Rectangle(340, 284, 322, 124) };
             for (int c = 0; c < 4; c++)
             {
                 int col = c;
                 var card = new CardPanel { Bounds = cards[c], Title = titles[c] };
                 dzCards[c] = card;
                 p.Controls.Add(card);
-                int descH = 42;
+                int descH = c == 3 ? 20 : 42;
                 card.Controls.Add(new Label { Text = descs[c], Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 32), Size = new Size(card.Width - 28, descH), UseMnemonic = false });
                 int y = 32 + descH + 2;
                 var bar = new FlatSlider { Bounds = new Rectangle(10, y, card.Width - 150, 30), Minimum = DzLow[c], Maximum = DzHigh[c], SmallChange = 5, LargeChange = 50, TickFrequency = (DzHigh[c] - DzLow[c]) / 5 };
@@ -9416,16 +8794,42 @@ namespace MouseSettingsApp
             dzUseDrift.Click += delegate { UseDriftCheck(); };
             dzCards[0].Controls.Add(dzUseDrift);
 
-            padDzSave = Ui.MakeButton("Save to controller", new Rectangle(340, 436, 322, 42), true);
+            padDzSave = Ui.MakeButton("Save to controller", new Rectangle(340, 414, 322, 38), true);
             padDzSave.Click += delegate { SavePadDeadzones(); };
             p.Controls.Add(padDzSave);
-            var reread = Ui.MakeButton("Read from controller", new Rectangle(340, 486, 322, 38), false);
+
+            // Jitter/Smooth for the picked stick (G7 Pro 8K only). Saved with "Save to controller".
+            var jitTitle = new Label { Text = "Jitter/Smooth", Font = Ui.Bold, Location = new Point(340, 464), Size = new Size(110, 26) };
+            padJitMinus = Ui.MakeButton("−", new Rectangle(456, 458, 40, 34), false);
+            padJitVal = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(498, 464), Size = new Size(52, 26), TextAlign = ContentAlignment.TopCenter, UseMnemonic = false };
+            padJitPlus = Ui.MakeButton("+", new Rectangle(552, 458, 40, 34), false);
+            padJitReset = Ui.MakeButton("Reset", new Rectangle(600, 458, 62, 34), false);
+            padJitMinus.Click += delegate { PadJitStep(-1); };
+            padJitPlus.Click += delegate { PadJitStep(1); };
+            padJitReset.Click += delegate { PadJitStep(0); };
+            padJitCtrls = new Control[] { jitTitle, padJitMinus, padJitVal, padJitPlus, padJitReset };
+            foreach (var c in padJitCtrls) { c.Visible = false; p.Controls.Add(c); }
+
+            var reread = Ui.MakeButton("Read from controller", new Rectangle(340, 498, 322, 32), false);
             reread.Click += delegate { LoadPadSettings(); };
             p.Controls.Add(reread);
-            padDzNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(340, 532), Size = new Size(322, 48), UseMnemonic = false,
+            padDzNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(340, 534), Size = new Size(322, 48), UseMnemonic = false,
                                     Text = "Saved in the profile in use. Default = the controller's own deadzone." };
             p.Controls.Add(padDzNote);
         }
+        static string JitText(int v) { return v > 0 ? "+" + v : v.ToString(); }
+        static byte JitToByte(int v) { return (byte)(Math.Max(-10, Math.Min(10, v)) + 11); }
+        static int JitFromByte(int b) { return b <= 0 ? 0 : b - 11; }
+        bool PadJitChanged() { return padJitOk && (padJit[0] != padJitRead[0] || padJit[1] != padJitRead[1]); }
+
+        // step -1 or +1; 0 resets to off.
+        void PadJitStep(int step)
+        {
+            if (!padJitOk || padBusy || stickSel > 1) return;
+            padJit[stickSel] = step == 0 ? 0 : Math.Max(-10, Math.Min(10, padJit[stickSel] + step));
+            ShowStick();
+        }
+
         static string DzText(int v) { return v < 0 ? "Default" : (v % 10 == 0 ? (v / 10).ToString() : (v / 10.0).ToString("0.0")) + "%"; }
 
         void ShowPadDeadzones(GsDeadzones d)
@@ -9485,7 +8889,16 @@ namespace MouseSettingsApp
             padDzGraph.Highlight = i;
             padDzGraph.Data = d;
             padDzGraph.Invalidate();
-            padDzSave.Enabled = !padBusy && d != null && !d.SameAs(padDzRead);
+            bool jitShow = padJitOk && i < 2;
+            foreach (var c in padJitCtrls) c.Visible = jitShow;
+            if (jitShow)
+            {
+                padJitVal.Text = JitText(padJit[i]) + (padJit[i] != padJitRead[i] ? "*" : "");
+                padJitMinus.Enabled = !padBusy && padJit[i] > -10;
+                padJitPlus.Enabled = !padBusy && padJit[i] < 10;
+                padJitReset.Enabled = !padBusy && padJit[i] != 0;
+            }
+            padDzSave.Enabled = !padBusy && ((d != null && !d.SameAs(padDzRead)) || PadJitChanged());
         }
 
         // col 0 center deadzone (-1 = default), 1 full input at, 2 lowest output, 3 highest output; v in tenths of a percent.
@@ -9527,21 +8940,37 @@ namespace MouseSettingsApp
 
         void SavePadDeadzones()
         {
-            if (padBusy || padDzEdit == null) return;
-            var edit = padDzEdit.Clone();
+            if (padBusy) return;
+            bool dzCh = padDzEdit != null && !padDzEdit.SameAs(padDzRead), jCh = PadJitChanged();
+            if (!dzCh && !jCh) return;
+            var edit = dzCh ? padDzEdit.Clone() : null;
             var before = padDzRead;
+            int jl = padJit[0], jr = padJit[1], jp = padJitProf;
             padBusy = true;
             SetPadSettingsEnabled(false);
             padSetInfo.Text = "Saving to your controller...";
             string err = null;
             RunInBackground(() =>
             {
-                try { using (var k = GameSirPad.Open()) err = k == null ? "The controller isn't plugged in." : edit.Write(k, before); }
+                try
+                {
+                    using (var k = GameSirPad.Open())
+                    {
+                        if (k == null) err = "The controller isn't plugged in.";
+                        else
+                        {
+                            if (edit != null) err = edit.Write(k, before);
+                            if (err == null && jCh && (!k.IsG7Pro || !k.WriteProfile(jp, PadJitterOffset, new[] { JitToByte(jl), JitToByte(jr) })))
+                                err = "the controller didn't take the jitter/smooth change.";
+                        }
+                    }
+                }
                 catch (Exception ex) { err = ex.Message; }
             }, () =>
             {
                 padBusy = false;
-                SetStatus(err == null ? "Deadzones saved to profile " + edit.Profile + "." : "Deadzones not saved: " + err);
+                string what = dzCh && jCh ? "Deadzones and jitter/smooth" : dzCh ? "Deadzones" : "Jitter/smooth (left " + JitText(jl) + ", right " + JitText(jr) + ")";
+                SetStatus(err == null ? what + " saved to profile " + jp + "." : what + " not saved: " + err);
                 LoadPadSettings();
             });
         }
@@ -9679,7 +9108,7 @@ namespace MouseSettingsApp
             padSetInfo.Text = "Reading your controller...";
             bool found = false;
             string fw = null;
-            int cur = -1, gear = -1, motor = -1, bits = -1;
+            int cur = -1, gear = -1, motor = -1, bits = -1, jl = -1, jr = -1, jp = 1;
             GsDeadzones dz = null;
             RunInBackground(() =>
             {
@@ -9694,6 +9123,8 @@ namespace MouseSettingsApp
                         int prof = cur >= 1 && cur <= 4 ? cur : 1;
                         var d = k.ReadProfile(prof, 0, 58);
                         if (d != null && d.Length > GameSirPad.RateOffset) { gear = d[GameSirPad.RateOffset]; motor = d[32]; if (d.Length > PadBitOffset) bits = d[PadBitOffset]; }
+                        jp = prof;
+                        if (k.IsG7Pro && d != null && d.Length > PadJitterOffset + 1) { jl = d[PadJitterOffset]; jr = d[PadJitterOffset + 1]; }
                         try { dz = GsDeadzones.Read(k, prof); } catch { dz = null; }
                     }
                 }
@@ -9701,6 +9132,11 @@ namespace MouseSettingsApp
             }, () =>
             {
                 padBusy = false;
+                padJitOk = jl >= 0 && jl <= 21 && jr >= 0 && jr <= 21;
+                padJitProf = jp;
+                padJitRead[0] = padJit[0] = JitFromByte(jl);
+                padJitRead[1] = padJit[1] = JitFromByte(jr);
+                if (dzBars[0] != null) ShowStick();
                 if (!found) { padSetInfo.Text = padDzInfo.Text = "No supported GameSir found. Plug it in with the cable or its dongle."; padGear = -1; padBits = -1; UpdatePadRateButtons(); return; }
                 if (gear < 0) { padSetInfo.Text = "The controller didn't answer. Close GameSir Connect, then click \"Read from controller\"."; return; }
                 padGear = gear;
@@ -10804,6 +10240,8 @@ namespace MouseSettingsApp
             var start = fs.ToDictionary(x => x.Code, x => x.Cur);
             ThreadPool.QueueUserWorkItem(delegate
             {
+              try
+              {
                 var sw = Stopwatch.StartNew();
                 // the monitor's own idea of "now" first, so values that read differently from the list don't count
                 var baseVals = Ddc.ReadValues(bounds, fs);
@@ -10827,6 +10265,12 @@ namespace MouseSettingsApp
                     }
                 }
                 try { BeginInvoke((Action)(() => { if (gen == osdLearnGen) StopOsdLearn("Nothing changed in 2 minutes. Press Name settings to try again."); })); } catch { }
+              }
+              catch
+              {
+                  // the monitor stopped answering (turned off or unplugged)
+                  try { BeginInvoke((Action)(() => { if (gen == osdLearnGen) StopOsdLearn("The monitor stopped answering. Press Name settings to try again."); })); } catch { }
+              }
             });
         }
 
@@ -12051,166 +11495,6 @@ namespace MouseSettingsApp
             p.Controls.Add(reset);
         }
 
-        // ---------------- Auto switch page
-
-        void BuildAutoPage(Panel p)
-        {
-            AddTitle(p, "Auto switch");
-            p.Controls.Add(new Label
-            {
-                Text = "Use a different profile automatically while a program (like a game) is in front, then switch back when you leave it. GearDeck has to be running: turn on \"Keep running in the tray\" on the App page.",
-                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 36), Size = new Size(650, 44)
-            });
-            chkAuto = MakeToggle(p, "Turn on auto switch", "Nothing is saved for good: your normal settings come back when you leave the program.", 84);
-            chkAuto.CheckedChanged += delegate
-            {
-                if (loading) return;
-                try { Store.AutoSwitch = chkAuto.Checked; } catch { }
-                if (!chkAuto.Checked) EndAutoSwitch();
-                UpdateAutoStatus();
-            };
-
-            rulesList = new ListBox { Bounds = new Rectangle(0, 144, 642, 150), IntegralHeight = false };
-            rulesList.SelectedIndexChanged += delegate { UpdateAutoStatus(); };
-            p.Controls.Add(Ui.Framed(rulesList));
-
-            p.Controls.Add(new Label { Text = "When this program is in front:", Location = new Point(0, 310), Size = new Size(250, 28) });
-            programBox = new FlatCombo { Location = new Point(252, 304), Width = 240, MaxDropDownItems = 15 };
-            var refresh = Ui.MakeButton("Refresh list", new Rectangle(502, 302, 140, 38), false);
-            refresh.Click += delegate { FillPrograms(); };
-            p.Controls.Add(programBox);
-            p.Controls.Add(refresh);
-
-            p.Controls.Add(new Label { Text = "use this profile:", Location = new Point(0, 356), Size = new Size(250, 28) });
-            ruleProfileBox = new FlatCombo { Location = new Point(252, 350), Width = 240, MaxDropDownItems = 15 };
-            p.Controls.Add(ruleProfileBox);
-
-            var add = Ui.MakeButton("Add rule", new Rectangle(0, 400, 200, 44), true);
-            var remove = Ui.MakeButton("Remove selected", new Rectangle(212, 400, 200, 44), false);
-            add.Click += delegate
-            {
-                var exe = programBox.SelectedItem as string;
-                var prof = ruleProfileBox.SelectedItem as string;
-                if (exe == null || prof == null) { SetStatus("Pick a program and a profile first."); return; }
-                rules.RemoveAll(r => string.Equals(r.Exe, exe, StringComparison.OrdinalIgnoreCase));
-                rules.Add(new AutoRule { Exe = exe, ProfileName = prof });
-                SaveRules();
-                if (!chkAuto.Checked) chkAuto.Checked = true;
-                SetStatus("Rule added: " + exe + " uses \"" + prof + "\".");
-            };
-            remove.Click += delegate
-            {
-                var sel = rulesList.SelectedItem as AutoRule;
-                if (sel == null) return;
-                rules.Remove(sel);
-                if (activeRule == sel) EndAutoSwitch();
-                SaveRules();
-            };
-            p.Controls.Add(add);
-            p.Controls.Add(remove);
-
-            autoStatus = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 456), Size = new Size(650, 44) };
-            p.Controls.Add(autoStatus);
-        }
-
-        void FillPrograms()
-        {
-            var keep = programBox.SelectedItem as string;
-            var names = new List<string>();
-            foreach (var proc in Process.GetProcesses())
-            {
-                try
-                {
-                    if (proc.Id != ownPid && proc.MainWindowHandle != IntPtr.Zero && !string.IsNullOrEmpty(proc.MainWindowTitle))
-                        names.Add(proc.ProcessName + ".exe");
-                }
-                catch { }
-                finally { proc.Dispose(); }
-            }
-            if (rules != null) foreach (var r in rules) names.Add(r.Exe);   // rules load after the first page is shown
-            programBox.BeginUpdate();
-            programBox.Items.Clear();
-            foreach (var n in names.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
-                programBox.Items.Add(n);
-            programBox.EndUpdate();
-            if (keep != null && programBox.Items.Contains(keep)) programBox.SelectedItem = keep;
-            else if (programBox.Items.Count > 0) programBox.SelectedIndex = 0;
-        }
-
-        void FillRuleProfiles()
-        {
-            if (ruleProfileBox == null) return;
-            var keep = ruleProfileBox.SelectedItem as string;
-            ruleProfileBox.BeginUpdate();
-            ruleProfileBox.Items.Clear();
-            foreach (var pr in profiles) ruleProfileBox.Items.Add(pr.Name);
-            foreach (var n in PresetNames) if (!ruleProfileBox.Items.Contains(n)) ruleProfileBox.Items.Add(n);
-            ruleProfileBox.EndUpdate();
-            if (keep != null && ruleProfileBox.Items.Contains(keep)) ruleProfileBox.SelectedItem = keep;
-            else if (ruleProfileBox.Items.Count > 0) ruleProfileBox.SelectedIndex = 0;
-        }
-
-        void SaveRules()
-        {
-            try { Store.SaveRules(rules); } catch { }
-            var sel = rulesList.SelectedItem;
-            rulesList.BeginUpdate();
-            rulesList.Items.Clear();
-            foreach (var r in rules) rulesList.Items.Add(r);
-            if (sel != null && rules.Contains((AutoRule)sel)) rulesList.SelectedItem = sel;
-            rulesList.EndUpdate();
-            UpdateAutoStatus();
-        }
-
-        MouseState FindProfileState(string name)
-        {
-            var pr = profiles.FirstOrDefault(x => x.Name == name);
-            if (pr != null) return pr.State.Clone();
-            if (PresetNames.Contains(name)) return MouseState.Preset(name);
-            return null;
-        }
-
-        void CheckAutoSwitch()
-        {
-            if (!chkAuto.Checked || rules.Count == 0) { EndAutoSwitch(); return; }
-            uint pid;
-            Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
-            if (pid == 0) return;
-            if (pid == ownPid) { EndAutoSwitch(); return; }
-            string exe;
-            try { using (var proc = Process.GetProcessById((int)pid)) exe = proc.ProcessName + ".exe"; }
-            catch { return; }
-            var rule = rules.FirstOrDefault(r => string.Equals(r.Exe, exe, StringComparison.OrdinalIgnoreCase));
-            if (rule == activeRule) return;
-            if (rule == null) { EndAutoSwitch(); return; }
-            var st = FindProfileState(rule.ProfileName);
-            if (st == null) return;
-            st.ApplyToWindows(false);
-            activeRule = rule;
-            tray.Text = "GearDeck - using " + Trim(rule.ProfileName, 40);
-            UpdateAutoStatus();
-        }
-
-        static string Trim(string s, int max) { return s.Length <= max ? s : s.Substring(0, max); }
-
-        void EndAutoSwitch()
-        {
-            if (activeRule == null) return;
-            activeRule = null;
-            ReadUI().ApplyToWindows(false);
-            tray.Text = "GearDeck";
-            UpdateAutoStatus();
-        }
-
-        void UpdateAutoStatus()
-        {
-            if (autoStatus == null) return;
-            if (!chkAuto.Checked) autoStatus.Text = "Auto switch is off.";
-            else if (rules.Count == 0) autoStatus.Text = "Add a rule: pick a program and a profile, then click \"Add rule\".";
-            else if (activeRule != null) autoStatus.Text = "Right now: using \"" + activeRule.ProfileName + "\" for " + activeRule.Exe + ".";
-            else autoStatus.Text = "Right now: your normal settings. Auto switch is watching " + rules.Count + (rules.Count == 1 ? " program." : " programs.");
-        }
-
         // ---------------- DPI & polling rate page
 
         void BuildDpiPage(Panel p)
@@ -12686,11 +11970,7 @@ namespace MouseSettingsApp
             if (m.Msg == 0x00FF) OnRawInput(m.LParam); // WM_INPUT
             if (m.Msg == 0x0219 && pages != null) CheckDevicesSoon();   // WM_DEVICECHANGE: something was plugged in or out
             if (m.Msg == 0x001A || m.Msg == 0x0320) ThemeIconSoon();    // WM_SETTINGCHANGE, WM_DWMCOLORIZATIONCOLORCHANGED
-            if (m.Msg == 0x0312 && profiles != null)                    // WM_HOTKEY
-            {
-                int i = (int)m.WParam - HotkeyBase;
-                if (i >= 0 && i < 9) OnProfileHotkey(i);
-            }
+
             base.WndProc(ref m);
         }
 
@@ -12945,95 +12225,6 @@ namespace MouseSettingsApp
             p.Controls.Add(Ui.Framed(box));
         }
 
-        void BuildProfilesPage(Panel p)
-        {
-            AddTitle(p, "Profiles");
-            p.Controls.Add(new Label { Text = "Quick presets", Font = Ui.Bold, Location = new Point(0, 46), Size = new Size(300, 26) });
-            string[] presets = { "Windows default", "Gaming", "Slow & steady", "Fast", "Left-handed" };
-            for (int i = 0; i < presets.Length; i++)
-            {
-                string name = presets[i];
-                var b = Ui.MakeButton(name, new Rectangle(i * 129, 76, 123, 42), false);
-                b.Font = new Font("Segoe UI", 9.5F);
-                b.Click += delegate { Preview(MouseState.Preset(name), name); };
-                p.Controls.Add(b);
-            }
-
-            p.Controls.Add(new Label { Text = "My profiles", Font = Ui.Bold, Location = new Point(0, 136), Size = new Size(300, 26) });
-            profileList = new ListBox
-            {
-                Bounds = new Rectangle(0, 166, 430, 244), DrawMode = DrawMode.OwnerDrawFixed,
-                ItemHeight = Ui.Bold.Height + Ui.Small.Height + 16, IntegralHeight = false, Cursor = Cursors.Hand
-            };
-            profileList.DrawItem += DrawProfile;
-            profileList.SelectedIndexChanged += delegate { UpdateProfileButtons(); };
-            profileList.DoubleClick += delegate { UseSelectedProfile(); };
-            noProfiles = new Label
-            {
-                Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Font = Ui.Small, ForeColor = Ui.Muted, BackColor = profileList.BackColor,
-                Text = "No profiles yet.\n\nSet everything up the way you like it,\nthen click \"Save current as new\"."
-            };
-            profileList.Controls.Add(noProfiles);
-            // Follow the list's colors when light/dark mode or the theme changes.
-            profileList.BackColorChanged += delegate { noProfiles.BackColor = profileList.BackColor; noProfiles.ForeColor = Ui.Muted; };
-            p.Controls.Add(Ui.Framed(profileList));
-
-            useBtn = Ui.MakeButton("Use selected", new Rectangle(446, 166, 196, 44), true);
-            saveNewBtn = Ui.MakeButton("Save current as new", new Rectangle(446, 216, 196, 44), false);
-            updateBtn = Ui.MakeButton("Update selected", new Rectangle(446, 266, 196, 44), false);
-            renameBtn = Ui.MakeButton("Rename...", new Rectangle(446, 316, 196, 44), false);
-            deleteBtn = Ui.MakeButton("Delete", new Rectangle(446, 366, 196, 44), false);
-            deleteBtn.ForeColor = Ui.Danger;
-            p.Controls.AddRange(new Control[] { useBtn, saveNewBtn, updateBtn, renameBtn, deleteBtn });
-            p.Controls.Add(new Label { Text = "Double-click a profile to use it. Profiles are also in the tray icon menu, next to the clock.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 414), Size = new Size(650, 22) });
-            chkHotkeys = MakeToggle(p, "Switch profiles with Ctrl+Alt+1 to 9", "Works anywhere, even in games: Ctrl+Alt+1 is your first profile, Ctrl+Alt+2 the second, and so on.", 440);
-            chkHotkeys.Checked = Store.Hotkeys;
-            chkHotkeys.CheckedChanged += delegate
-            {
-                if (loading) return;
-                try { Store.Hotkeys = chkHotkeys.Checked; } catch { }
-                RegisterProfileHotkeys();
-                profileList.Invalidate();
-            };
-            var backup = Ui.MakeButton("Back up all settings...", new Rectangle(0, 504, 220, 40), false);
-            var restore = Ui.MakeButton("Restore from backup...", new Rectangle(232, 504, 220, 40), false);
-            backup.Click += delegate { BackupSettings(); };
-            restore.Click += delegate { RestoreSettings(); };
-            p.Controls.Add(backup); p.Controls.Add(restore);
-
-            useBtn.Click += delegate { UseSelectedProfile(); };
-            saveNewBtn.Click += delegate { SaveNewProfile(); };
-            updateBtn.Click += delegate
-            {
-                var sel = profileList.SelectedItem as Profile;
-                if (sel == null) return;
-                sel.State = ReadUI();
-                SaveProfiles();
-                SetStatus("Updated \"" + sel.Name + "\" with the settings on screen.");
-            };
-            renameBtn.Click += delegate
-            {
-                var sel = profileList.SelectedItem as Profile;
-                if (sel == null) return;
-                var name = AskName(sel.Name);
-                if (string.IsNullOrEmpty(name)) return;
-                foreach (var r in rules.Where(r => r.ProfileName == sel.Name)) r.ProfileName = name;
-                sel.Name = name;
-                SaveProfiles();
-                SaveRules();
-                SetStatus("Renamed to \"" + name + "\".");
-            };
-            deleteBtn.Click += delegate
-            {
-                var sel = profileList.SelectedItem as Profile;
-                if (sel == null) return;
-                if (MessageBox.Show(this, "Delete the profile \"" + sel.Name + "\"?", "GearDeck", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-                profiles.Remove(sel);
-                SaveProfiles();
-                SetStatus("Deleted \"" + sel.Name + "\".");
-            };
-        }
-
         void BuildAppPage(Panel p)
         {
             AddTitle(p, "App");
@@ -13044,7 +12235,7 @@ namespace MouseSettingsApp
             installBtn.Click += delegate { DoInstall(); };
             uninstallBtn.Click += delegate { DoUninstall(); };
 
-            chkStartup = MakeToggle(p, "Start with Windows", "Runs quietly in the tray next to the clock, so you can switch profiles fast. (Install first.)", 172);
+            chkStartup = MakeToggle(p, "Start with Windows", "Runs quietly in the tray next to the clock, so it's ready when you need it. (Install first.)", 172);
             chkTray = MakeToggle(p, "Keep running in the tray when I close the window", "Closing the window hides it next to the clock instead of quitting.", 228);
             chkStartup.CheckedChanged += delegate
             {
@@ -13094,13 +12285,18 @@ namespace MouseSettingsApp
             }
             ShowPickedColor(true);
 
-            var quit = Ui.MakeButton("Quit GearDeck", new Rectangle(0, 544, 200, 34), false);
+            var quit = Ui.MakeButton("Quit GearDeck", new Rectangle(0, 544, 130, 34), false);
             quit.Click += delegate { QuitApp(); };
             p.Controls.Add(quit);
-            appUpdateBtn = Ui.MakeButton("Check for updates", new Rectangle(212, 544, 200, 34), false);
+            var backup = Ui.MakeButton("Back up settings...", new Rectangle(140, 544, 145, 34), false);
+            var restore = Ui.MakeButton("Restore backup...", new Rectangle(295, 544, 135, 34), false);
+            backup.Click += delegate { BackupSettings(); };
+            restore.Click += delegate { RestoreSettings(); };
+            p.Controls.Add(backup); p.Controls.Add(restore);
+            appUpdateBtn = Ui.MakeButton("Check for updates", new Rectangle(442, 544, 208, 34), false);
             appUpdateBtn.Click += delegate { if (updateReady) { RestartAfterExit = true; QuitApp(); } else CheckUpdates(true); };
             p.Controls.Add(appUpdateBtn);
-            versionLabel = new Label { Text = "Version " + Updater.Version + (Updater.TestSource() != null ? "  (test copy)" : ""), Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(424, 552), Size = new Size(226, 24), UseMnemonic = false };
+            versionLabel = new Label { Text = "Version " + Updater.Version + (Updater.TestSource() != null ? "  (test copy)" : ""), Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(442, 552), Size = new Size(208, 24), UseMnemonic = false };
             p.Controls.Add(versionLabel);
             publishBtn = Ui.MakeButton("Publish update", new Rectangle(508, 100, 142, 46), false);
             publishBtn.Visible = false;
@@ -13549,13 +12745,6 @@ namespace MouseSettingsApp
             var open = m.Items.Add("Open GearDeck", null, (s, e) => ShowFromTray());
             open.Font = Ui.Bold;
             m.Items.Add(new ToolStripSeparator());
-            if (profiles.Count == 0) m.Items.Add("(No saved profiles yet)").Enabled = false;
-            foreach (var p in profiles)
-            {
-                var prof = p;
-                m.Items.Add("Use: " + p.Name, null, (s, e) => UseProfileFromTray(prof));
-            }
-            m.Items.Add(new ToolStripSeparator());
             m.Items.Add("Quit", null, (s, e) => QuitApp());
         }
 
@@ -13575,7 +12764,7 @@ namespace MouseSettingsApp
             for (int i = 0; i < navButtons.Length; i++) navButtons[i].Selected = i == grpIdx;
             UpdateTabBar(index);
             // Undo / Windows defaults only where they do something: the pages with Windows mouse and keyboard settings.
-            bool winPage = index <= 2 || index == 10 || index == 11 || index == PageKb;
+            bool winPage = index <= 2 || index == 10 || index == PageKb;
             if (undoBtn != null) undoBtn.Visible = defaultsBtn.Visible = winPage;
             if (index == PageApp) RefreshAppPage();
             if (index == PageKb) { RefreshKeyboardInfo(); RefreshKeyboardRate(); }
@@ -13595,7 +12784,6 @@ namespace MouseSettingsApp
                 UpdateDpiInfo();
                 StartLogiSearch();
             }
-            if (index == PageAuto) FillPrograms();
             if (index == PageMon || index == PageMonTest || index == PageMonOsd) RefreshMonitorPage();
             if (index == PageTest) tester.Focus();
             if (index == PageKeys) { keyTester.Focus(); UpdateKeyInfo(); }
@@ -13708,6 +12896,13 @@ namespace MouseSettingsApp
         }
 
         void SetStatus(string text) { status.Text = text; }
+
+        static MainForm current;
+        public static void ReportError(Exception ex)
+        {
+            Program.LogError(ex);
+            try { if (current != null && !current.IsDisposed) current.SetStatus("Something went wrong there, but GearDeck kept running. Try again; if it keeps happening, errors.txt has the details."); } catch { }
+        }
 
         // ---------------- key test (any keyboard)
 
@@ -13957,8 +13152,6 @@ namespace MouseSettingsApp
         int btnSlot = 2;                       // Circle profile ("Profile 1" on a new Edge)
         EdgeProfiles.Profile btnProfile;
         bool btnBusy, btnIsEdge;
-        // Order shown on screen: left side, then right side (numbers are the Edge's button table index).
-        static readonly int[] BtnOrder = { 0, 1, 2, 3, 11, 12, 13, 14, 4, 5, 6, 7, 8, 9, 10, 15 };
 
         // GameSir: the same settings GameSir Connect changes, saved in the controller's profiles
         Panel gsPanel;
@@ -14385,93 +13578,7 @@ namespace MouseSettingsApp
             try { tray.ShowBalloonTip(5000, "Controller battery low", who + " is at about " + pct + "%. Plug it in soon.", ToolTipIcon.Warning); } catch { }
         }
 
-        // ---------------- profiles
-
-        void RefreshProfiles()
-        {
-            var sel = profileList.SelectedItem;
-            profileList.BeginUpdate();
-            profileList.Items.Clear();
-            foreach (var p in profiles) profileList.Items.Add(p);
-            if (sel != null && profiles.Contains((Profile)sel)) profileList.SelectedItem = sel;
-            profileList.EndUpdate();
-            if (noProfiles != null) { noProfiles.ForeColor = Ui.Muted; noProfiles.Visible = profiles.Count == 0; }
-            UpdateProfileButtons();
-            RebuildTrayMenu();
-            FillRuleProfiles();
-        }
-
-        void SaveProfiles()
-        {
-            try { Store.SaveProfiles(profiles); }
-            catch (Exception ex) { MessageBox.Show(this, "Could not save profiles: " + ex.Message, "GearDeck"); }
-            RefreshProfiles();
-        }
-
-        void UpdateProfileButtons()
-        {
-            bool has = profileList.SelectedItem != null;
-            useBtn.Enabled = updateBtn.Enabled = renameBtn.Enabled = deleteBtn.Enabled = has;
-            useBtn.BackColor = has ? Ui.Accent : Ui.Gray;
-            useBtn.FlatAppearance.BorderColor = has ? Ui.Accent : Ui.Gray;
-        }
-
-        void DrawProfile(object sender, DrawItemEventArgs e)
-        {
-            if (e.Index < 0) return;
-            var p = (Profile)profileList.Items[e.Index];
-            bool sel = (e.State & DrawItemState.Selected) != 0;
-            using (var b = new SolidBrush(sel ? Ui.AccentLight : Ui.Input)) e.Graphics.FillRectangle(b, e.Bounds);
-            if (sel) using (var b = new SolidBrush(Ui.Accent)) e.Graphics.FillRectangle(b, e.Bounds.X, e.Bounds.Y + 6, 4, e.Bounds.Height - 12);
-            using (var pen = new Pen(Ui.Gray)) e.Graphics.DrawLine(pen, e.Bounds.Left + 10, e.Bounds.Bottom - 1, e.Bounds.Right - 10, e.Bounds.Bottom - 1);
-            Ui.DrawText(e.Graphics, p.Name, Ui.Zf(Ui.Bold), new Point(e.Bounds.X + 10, e.Bounds.Y + 6), Ui.Text);
-            if (e.Index < 9 && hotkeysOn)
-                Ui.DrawText(e.Graphics, "Ctrl+Alt+" + (e.Index + 1), Ui.Zf(Ui.Small), new Rectangle(e.Bounds.X, e.Bounds.Y + 8, e.Bounds.Width - 10, Ui.Small.Height + 4), Ui.Muted, TextFormatFlags.Right);
-            Ui.DrawText(e.Graphics, p.State.Summary(), Ui.Zf(Ui.Small), new Point(e.Bounds.X + 10, e.Bounds.Y + 8 + Ui.Bold.Height), Ui.Muted);
-        }
-
-        void UseSelectedProfile()
-        {
-            var sel = profileList.SelectedItem as Profile;
-            if (sel != null) Preview(sel.State, sel.Name);
-        }
-
-        void SaveNewProfile()
-        {
-            int n = 1;
-            while (profiles.Any(x => x.Name == "Profile " + n)) n++;
-            var p = new Profile { Name = "Profile " + n, State = ReadUI() };
-            profiles.Add(p);
-            SaveProfiles();
-            profileList.SelectedItem = p;
-            SetStatus("Saved as \"" + p.Name + "\". Click Rename to give it your own name.");
-        }
-
-        // ---------------- profile hotkeys and settings backup
-
-        CheckBox chkHotkeys;
-        bool hotkeysOn;
-        const int HotkeyBase = 0x4744;
-
-        void RegisterProfileHotkeys()
-        {
-            if (!IsHandleCreated) return;
-            for (int i = 0; i < 9; i++) Native.UnregisterHotKey(Handle, HotkeyBase + i);
-            hotkeysOn = false;
-            bool on;
-            try { on = Store.Hotkeys; } catch { on = false; }
-            if (!on) return;
-            int ok = 0;
-            for (int i = 0; i < 9; i++)
-                if (Native.RegisterHotKey(Handle, HotkeyBase + i, 0x0001 | 0x0002 | 0x4000, (uint)('1' + i))) ok++;   // Alt + Ctrl, no auto-repeat
-            hotkeysOn = ok > 0;
-        }
-
-        void OnProfileHotkey(int index)
-        {
-            if (index < profiles.Count) { UseProfileFromTray(profiles[index]); return; }
-            try { tray.ShowBalloonTip(2000, "GearDeck", "There's no profile " + (index + 1) + " yet. Save one on the Profiles page.", ToolTipIcon.Info); } catch { }
-        }
+        // ---------------- settings backup (App page)
 
         void BackupSettings()
         {
@@ -14502,42 +13609,6 @@ namespace MouseSettingsApp
             }
         }
 
-        void UseProfileFromTray(Profile p)
-        {
-            var s = p.State.Clone();
-            s.ApplyToWindows(true);
-            ShowState(s);
-            baseline = ReadUI();
-            UpdateButtons();
-            SetStatus("Now using \"" + p.Name + "\".");
-            tray.ShowBalloonTip(2000, "GearDeck", "Now using \"" + p.Name + "\"", ToolTipIcon.Info);
-        }
-
-        string AskName(string current)
-        {
-            using (var f = new Form())
-            {
-                f.AutoScaleDimensions = new SizeF(96F, 96F);
-                f.AutoScaleMode = AutoScaleMode.Dpi;
-                f.Text = "Rename profile";
-                f.Font = Ui.Base;
-                f.FormBorderStyle = FormBorderStyle.FixedDialog;
-                f.StartPosition = FormStartPosition.CenterParent;
-                f.MinimizeBox = false;
-                f.MaximizeBox = false;
-                f.ShowInTaskbar = false;
-                f.ClientSize = new Size(420, 150);
-                var tb = new TextBox { Text = current, Location = new Point(16, 46), Width = 388 };
-                var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Bounds = new Rectangle(204, 94, 96, 42) };
-                var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Bounds = new Rectangle(308, 94, 96, 42) };
-                f.Controls.Add(new Label { Text = "New name:", Location = new Point(16, 16), AutoSize = true });
-                f.Controls.AddRange(new Control[] { tb, ok, cancel });
-                f.AcceptButton = ok;
-                f.CancelButton = cancel;
-                return f.ShowDialog(this) == DialogResult.OK ? tb.Text.Trim() : null;
-            }
-        }
-
         // ---------------- app page
 
         void RefreshAppPage()
@@ -14553,8 +13624,8 @@ namespace MouseSettingsApp
             // Installed: "Check for updates" takes the install button's place. Not installed: Install, and the check goes to the bottom.
             installBtn.Visible = !inst;
             installBtn.Text = "Install on this PC";
-            if (inst) { Place(appUpdateBtn, new Rectangle(0, 100, 240, 46)); PlaceX(versionLabel, 212, 552); }
-            else { Place(appUpdateBtn, new Rectangle(212, 544, 200, 34)); PlaceX(versionLabel, 424, 552); }
+            if (inst) { Place(appUpdateBtn, new Rectangle(0, 100, 240, 46)); PlaceX(versionLabel, 442, 552); }
+            else { Place(appUpdateBtn, new Rectangle(442, 544, 208, 34)); PlaceX(versionLabel, 442, 520); }
             uninstallBtn.Enabled = inst;
             chkStartup.Enabled = inst;
             chkStartup.Checked = Store.StartWithWindows;
@@ -14661,7 +13732,7 @@ namespace MouseSettingsApp
                 if (!trayHintShown)
                 {
                     trayHintShown = true;
-                    tray.ShowBalloonTip(3000, "GearDeck is still running", "Click the GearDeck gear icon next to the clock to open it or switch profiles.", ToolTipIcon.Info);
+                    tray.ShowBalloonTip(3000, "GearDeck is still running", "Click the GearDeck gear icon next to the clock to open it.", ToolTipIcon.Info);
                 }
             }
         }
@@ -14684,9 +13755,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.4";
+        public const string Version = "1.8.5";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Monitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "GameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -14896,15 +13967,6 @@ namespace MouseSettingsApp
         }
     }
 
-    public static class UpdateProbe
-    {
-        public static string Check(bool install)
-        {
-            var r = Updater.Check(install);
-            return "new=" + r.NewVersion + " installed=" + r.Installed + " error=" + r.Error + " notes=" + r.Notes;
-        }
-    }
-
     // ------------------------------------------------------------------ Start-up
     public static class Program
     {
@@ -14944,6 +14006,20 @@ namespace MouseSettingsApp
 
         const string ShowEventName = "MouseSettingsApp_Show";
 
+        // Anything that slips through is written to errors.txt (newest last, kept small) instead of crashing.
+        public static void LogError(Exception ex)
+        {
+            if (ex == null) return;
+            try
+            {
+                string file = Path.Combine(Store.DataDir, "errors.txt");
+                Directory.CreateDirectory(Store.DataDir);
+                if (File.Exists(file) && new FileInfo(file).Length > 200000) File.Delete(file);
+                File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  GearDeck " + Updater.Version + "\r\n" + ex + "\r\n\r\n");
+            }
+            catch { }
+        }
+
         [STAThread]
         public static void Main(string[] args)
         {
@@ -14979,6 +14055,9 @@ namespace MouseSettingsApp
 
                 Application.EnableVisualStyles();
                 try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += (o, e) => MainForm.ReportError(e.Exception);
+                AppDomain.CurrentDomain.UnhandledException += (o, e) => LogError(e.ExceptionObject as Exception);
                 ThemeIcon.Ensure();
                 try { if (Installer.IsInstalled && Store.StartWithWindows && !File.Exists(Store.StartupLink)) Store.StartWithWindows = true; } catch { }
                 try { if (Installer.IsInstalled) Installer.TagShortcuts(); } catch { }
