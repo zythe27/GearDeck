@@ -1,7 +1,7 @@
-version=1.6.2
-notes=Polling rate and DPI buttons now only show what your mouse or keyboard actually supports, so a 1000 Hz device no longer shows 8K. Other keyboards: GearDeck recognises Wooting, Razer, Corsair, SteelSeries, Logitech, ASUS ROG and Keychron, and its button opens that maker's official app.
-GearDeck.cs=48d53f2ea50951b4ca62192206eca15247dc4c55800f88ca45458711cbcd74bc
+version=1.7
+notes=Razer and Logitech keyboards: GearDeck can now read and change their polling rate itself, with no other app needed. Only the rates your keyboard supports are shown. Controller test: button names now match your controller. PlayStation pads show Cross, Circle, Square, Triangle, L1/R1, L2/R2, Create and Options, and the DualSense Edge also shows its back buttons and Fn buttons when you press them.
+GearDeck.cs=825414cea5d42c3e5bb16855fdefe6b7e1ede2d7db87f8310dfd942657c6e53f
 GearDeck.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=48d53f2ea50951b4ca62192206eca15247dc4c55800f88ca45458711cbcd74bc
+MouseSettings.cs=825414cea5d42c3e5bb16855fdefe6b7e1ede2d7db87f8310dfd942657c6e53f
 MouseSettings.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
