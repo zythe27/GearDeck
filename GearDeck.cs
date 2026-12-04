@@ -7216,6 +7216,48 @@ namespace MouseSettingsApp
         }
 
         // key: which monitor (its name), so the list can be remembered. fresh: ask the monitor even if it's remembered.
+        // Standard settings a monitor may answer without listing them. Maker-only codes aren't asked for:
+        // an unknown one can be anything (on one ASUS it's the power mode), so it isn't safe to test.
+        static readonly byte[] ProbeCodes = { 0x10, 0x12, 0x87, 0x8A, 0x90, 0x6C, 0x6E, 0x70, 0x62, 0x8D, 0xDC };
+
+        // Whether an unlisted setting really changes when sent (tested once per monitor, then remembered).
+        static string TestedFile { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MouseSettingsApp", "monitor_tested.txt"); } }
+        static Dictionary<string, bool> ReadTested()
+        {
+            var d = new Dictionary<string, bool>();
+            try
+            {
+                if (File.Exists(TestedFile))
+                    foreach (var line in File.ReadAllLines(TestedFile))
+                    {
+                        var p = line.Split('\t');
+                        if (p.Length == 3) d[p[0] + "\t" + p[1]] = p[2] == "1";
+                    }
+            }
+            catch { }
+            return d;
+        }
+        static void SaveTested(Dictionary<string, bool> d)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(TestedFile));
+                File.WriteAllLines(TestedFile, d.Select(kv => kv.Key + "\t" + (kv.Value ? "1" : "0")).ToArray());
+            }
+            catch { }
+        }
+        // Sends a nearby value, checks the monitor took it, then puts the old value back.
+        static bool TryWrite(Rectangle bounds, Feature f)
+        {
+            int orig = f.Cur, v;
+            bool list = f.Values != null;
+            if (f.Code == 0x8D) v = orig == 1 ? 2 : 1;
+            else if (list) { var others = f.Values.Where(x => x != orig).ToList(); if (others.Count == 0) return false; v = others.OrderBy(x => Math.Abs(x - orig)).First(); }
+            else v = orig > 0 ? orig - 1 : orig + 1;
+            bool took = SetAndCheck(bounds, f.Code, v, list) == v;
+            for (int i = 0; i < 3; i++) { if (SetAndCheck(bounds, f.Code, orig, list) == orig) break; Thread.Sleep(300); }
+            return took;
+        }
         public static List<Feature> ReadMenu(Rectangle bounds, string key, bool fresh, out string model)
         {
             string caps = fresh || string.IsNullOrEmpty(key) ? null : CachedCaps(key);
@@ -7262,6 +7304,13 @@ namespace MouseSettingsApp
                 codes.Add(new KeyValuePair<int, List<int>>(code, vals));
             }
 
+            // Many monitors answer settings they leave out of their list (an MSI hides its picture mode, black
+            // levels and resets): ask for the common ones too, and keep only the ones that answer.
+            var listed = new HashSet<int>(codes.Select(kv => kv.Key));
+            var probed = new HashSet<byte>();
+            foreach (byte c in ProbeCodes)
+                if (!listed.Contains(c)) { codes.Add(new KeyValuePair<int, List<int>>(c, null)); probed.Add(c); }
+
             var userNames = UserNames(key);
             var seen = new HashSet<int>();
             foreach (var kv in codes)
@@ -7294,7 +7343,7 @@ namespace MouseSettingsApp
             {
                 foreach (var f in list)
                 {
-                    if (f.Action) continue;
+                    if (f.Action && !probed.Contains(f.Code)) continue;
                     uint cur, max;
                     for (int tries = 0; tries < 3; tries++)
                     {
@@ -7304,6 +7353,48 @@ namespace MouseSettingsApp
                 }
                 return true;
             }, false);
+            // a monitor can report a choice it didn't list (an MSI reads 6 after being sent 4): show it rather than a blank box
+            foreach (var f in list)
+                if (f.Values != null && f.Cur >= 0 && !f.Values.Contains(f.Cur)) { f.Values = f.Values.Concat(new[] { f.Cur }).OrderBy(v => v).ToList(); }
+            // a setting found by asking: drop it if the monitor didn't answer; give an unlisted picture mode its choices
+            list = list.Where(f => !probed.Contains(f.Code) || f.Cur >= 0).ToList();
+            foreach (var f in list)
+            {
+                if (!probed.Contains(f.Code) || f.Action) continue;
+                if (f.Code == 0xDC && f.Max >= 1 && f.Max <= 40)
+                {
+                    f.Values = Enumerable.Range(0, f.Max + 1).ToList();
+                    f.Labels = f.Values.ToDictionary(v => v, v => "Mode " + (v + 1));
+                }
+                else if (f.Code == 0x8D) { f.Values = new List<int> { 1, 2 }; f.Cur &= 0xFF; }
+            }
+            // keep an unlisted setting only if the monitor really changes it (an MSI answers its picture mode but ignores changes)
+            if (probed.Count > 0 && !string.IsNullOrEmpty(key))
+            lock (Bus)   // one test at a time: two reads testing the same monitor would undo each other
+            {
+                var tested = ReadTested();
+                bool changed = false;
+                foreach (var f in list.Where(x => probed.Contains(x.Code) && !x.Action && x.Cur >= 0).ToList())
+                {
+                    string tk = key + "\t" + f.Code.ToString("X2");
+                    bool ok;
+                    // a setting can be locked by the picture mode (an MSI in FPS mode), so Read again tests a failed one again
+                    if (!tested.TryGetValue(tk, out ok) || (fresh && !ok)) { ok = TryWrite(bounds, f); tested[tk] = ok; changed = true; }
+                    if (!ok) list.Remove(f);
+                }
+                if (changed)
+                {
+                    SaveTested(tested);
+                    // the tests put every value back; read them again so the menu shows what the monitor has now
+                    try
+                    {
+                        var rv = ReadValues(bounds, list.Where(x => !x.Action).ToList());
+                        foreach (var f in list) { int v; if (!f.Action && rv.TryGetValue(f.Code, out v)) f.Cur = f.Values != null ? v & 0xFF : v; }
+                    }
+                    catch { }
+                }
+            }
+            else list = list.Where(f => !probed.Contains(f.Code)).ToList();
             // keep: actions, lists with choices, and values the monitor answered with a usable range
             // (a monitor-only value with a big range is usually a counter or packed data, not a setting)
             list = list.Where(f => f.Action || (f.Values != null && f.Values.Count > 0 && f.Cur >= 0)
@@ -9853,7 +9944,7 @@ namespace MouseSettingsApp
             for (int i = 0; i < 4; i++)
             {
                 int idx = i;
-                var b = Ui.MakeButton("Display " + (i + 1), new Rectangle(100 + i * 128, y, 120, 34), false);
+                var b = Ui.MakeButton("Display " + (i + 1), new Rectangle(100 + i * 114, y, 108, 34), false);
                 b.Font = Ui.Small;
                 b.Click += delegate { monTarget = idx; ShowMonitorInfo(); MonPickChanged(); };
                 b.Visible = false;
@@ -9861,6 +9952,57 @@ namespace MouseSettingsApp
                 monScreenBtns.Add(b);
                 p.Controls.Add(b);
             }
+            var ident = Ui.MakeButton("Identify", new Rectangle(556, y, 106, 34), false);
+            ident.Font = Ui.Small;
+            ident.Click += delegate { IdentifyMonitors(); };
+            p.Controls.Add(ident);
+        }
+
+        // Identify: a big number and the monitor's name on each screen for a few seconds (click one to pick it)
+        readonly List<Form> identForms = new List<Form>();
+        System.Windows.Forms.Timer identTimer;
+        void IdentifyMonitors()
+        {
+            CloseIdentify();
+            ShowMonitorInfo();
+            var picked = MonPicked();
+            for (int i = 0; i < monList.Count; i++)
+            {
+                var m = monList[i];
+                if (m == null || m.Screen == null) continue;
+                int idx = i;
+                bool sel = m == picked;
+                var wa = m.Screen.WorkingArea;
+                float s = Math.Max(1f, wa.Height / 800f);   // the same share of every screen, big or small
+                int w = (int)(380 * s), ht = (int)(240 * s);
+                var fm = new Form
+                {
+                    FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, TopMost = true, StartPosition = FormStartPosition.Manual,
+                    BackColor = sel ? Ui.Accent : Color.FromArgb(24, 24, 27), Size = new Size(w, ht), Cursor = Cursors.Hand
+                };
+                fm.Location = new Point(wa.X + (wa.Width - w) / 2, wa.Y + (wa.Height - ht) / 2);
+                var num = new Label { Text = (i + 1).ToString(), Font = new Font(Ui.Bold.FontFamily, 96f * s, FontStyle.Bold, GraphicsUnit.Pixel), ForeColor = Color.White, TextAlign = ContentAlignment.MiddleCenter, Bounds = new Rectangle(0, (int)(8 * s), w, (int)(150 * s)), UseMnemonic = false };
+                string name = !string.IsNullOrEmpty(m.Monitor) ? m.Monitor : "Display " + (i + 1);
+                var info = new Label { Text = name + "\n" + m.Width + " × " + m.Height + (m.Hz > 0 ? "  ·  " + m.Hz + " Hz" : "") + (sel ? "  ·  picked" : ""), Font = new Font(Ui.Base.FontFamily, 17f * s, GraphicsUnit.Pixel), ForeColor = Color.FromArgb(230, 255, 255, 255), TextAlign = ContentAlignment.TopCenter, Bounds = new Rectangle(0, (int)(160 * s), w, (int)(76 * s)), UseMnemonic = false };
+                EventHandler pick = delegate { monTarget = idx; CloseIdentify(); ShowMonitorInfo(); MonPickChanged(); };
+                fm.Click += pick; num.Click += pick; info.Click += pick;
+                fm.Controls.Add(num); fm.Controls.Add(info);
+                identForms.Add(fm);
+                fm.Show(this);
+            }
+            if (identTimer == null)
+            {
+                identTimer = new System.Windows.Forms.Timer { Interval = 4000 };
+                identTimer.Tick += delegate { CloseIdentify(); };
+            }
+            identTimer.Stop(); identTimer.Start();
+            SetStatus("Each screen shows its number for a few seconds. Click one to pick it.");
+        }
+        void CloseIdentify()
+        {
+            if (identTimer != null) identTimer.Stop();
+            foreach (var fm in identForms) { try { fm.Close(); fm.Dispose(); } catch { } }
+            identForms.Clear();
         }
 
         void BuildMonitorPage(Panel p)
@@ -10779,7 +10921,8 @@ namespace MouseSettingsApp
             var bri = get(0x10);
             if (bri != null && bri.Values == null) targets.Add(new KeyValuePair<byte, int>(0x10, (bri.Max * 30 + 50) / 100));
             // the color temperature goes back first, so a custom white's own gains apply again
-            undo = BestCodes.Select(c => get(c)).Where(f => f != null && (f.Values == null || f.Code == 0x14))
+            // with a 6500 K preset the gains aren't touched, and sending them back would switch some monitors to User mode
+            undo = BestCodes.Where(c => !(d65 && (c == 0x16 || c == 0x18 || c == 0x1A))).Select(c => get(c)).Where(f => f != null && (f.Values == null || f.Code == 0x14))
                 .Select(f => new KeyValuePair<byte, int>(f.Code, f.Cur)).OrderBy(u => u.Key == 0x14 ? 0 : 1).ToList();
             return targets;
         }
@@ -10916,12 +11059,21 @@ namespace MouseSettingsApp
                     string nm = ft != null ? ft.Name : "The setting";
                     bool list = ft != null && ft.Values != null;
                     if (ft != null && ft.Action) { try { ok &= Ddc.Set(bounds, kv.Key, kv.Value); } catch { ok = false; } continue; }
-                    int got;
+                    int got, before = -1;
+                    if (ft != null)
+                        try { int b; var bv = Ddc.ReadValues(bounds, new[] { ft }); if (bv.TryGetValue(ft.Code, out b)) before = list ? b & 0xFF : b; } catch { }
                     try { got = Ddc.SetAndCheck(bounds, kv.Key, kv.Value, list); } catch { got = -2; }
 
                     string want = list ? ft.ValueName(kv.Value) : kv.Value.ToString();
                     if (got == -2) { ok = false; msg = "The monitor didn't answer when changing " + nm + ". Is DDC/CI on in its menu?"; }
                     else if (got == -1 || got == kv.Value) msg = nm + " set to " + want + " on the monitor.";
+                    else if (before >= 0 && got != before)
+                    {
+                        // it changed, just not to the exact value: the monitor moves in steps or picked its nearest preset
+                        msg = nm + " set to " + (list ? ft.ValueName(got) : got.ToString()) + " (the monitor's nearest " + (list ? "choice" : "step") + ").";
+                        if (ft != null) ft.Cur = got;
+                        reread = true;
+                    }
                     else
                     {
                         ok = false;
@@ -14532,9 +14684,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.3";
+        public const string Version = "1.8.4";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Monitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "Monitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
