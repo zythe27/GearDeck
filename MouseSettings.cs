@@ -6934,7 +6934,7 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.4";
+        public const string Version = "1.4.1";
         // Where updates come from. Empty until a hosting place is set up; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "MouseSettings.cs", "MouseSettings.ps1", "app.ico" };
