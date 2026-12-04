@@ -7119,10 +7119,13 @@ namespace MouseSettingsApp
             public int Cur = -1, Max = -1;
             public bool Maker;                  // a maker-specific setting (no standard name)
             public bool Risky;                  // asks first (input switch)
+            public Dictionary<int, string> Labels;   // names for its values, from a saved name like "Overclock|0=On|1=Off"
             public string ValueName(int v)
             {
                 string n;
+                if (Labels != null && Labels.TryGetValue(v, out n)) return n;
                 if (KnownValues.ContainsKey(Code) && KnownValues[Code].TryGetValue(v, out n)) return n;
+                if (Maker && Values != null && Values.Count == 2 && Values.Contains(0) && Values.Contains(1)) return v == 0 ? "Off" : "On";
                 return Maker ? v.ToString() : "Option " + v;
             }
         }
@@ -7135,10 +7138,10 @@ namespace MouseSettingsApp
             { 0x59, "Red saturation" }, { 0x5A, "Yellow saturation" }, { 0x5B, "Green saturation" }, { 0x5C, "Cyan saturation" }, { 0x5D, "Blue saturation" }, { 0x5E, "Magenta saturation" },
             { 0x9B, "Red hue" }, { 0x9C, "Yellow hue" }, { 0x9D, "Green hue" }, { 0x9E, "Cyan hue" }, { 0x9F, "Blue hue" }, { 0xA0, "Magenta hue" },
             { 0x62, "Volume" }, { 0x8D, "Sound" }, { 0x60, "Input" }, { 0x86, "Scaling" }, { 0xCC, "Menu language" },
-            { 0x08, "Reset colors" }, { 0x04, "Factory reset" },
+            { 0x08, "Reset colors" }, { 0x05, "Reset brightness & contrast" }, { 0x04, "Factory reset" },
         };
         // Codes never shown: read-only information, power, and commands that aren't settings.
-        static readonly byte[] Hidden = { 0x01, 0x02, 0x03, 0x05, 0x06, 0x0A, 0x0B, 0x0C, 0x0E, 0x1E, 0x1F, 0x3E, 0x52, 0xAA, 0xAC, 0xAE, 0xB2, 0xB6, 0xC0, 0xC6, 0xC8, 0xC9, 0xCA, 0xD6, 0xDF, 0xFD, 0xFE, 0xFF };
+        static readonly byte[] Hidden = { 0x01, 0x02, 0x03, 0x06, 0x0A, 0x0B, 0x0C, 0x0E, 0x1E, 0x1F, 0x3E, 0x52, 0xAA, 0xAC, 0xAE, 0xB2, 0xB6, 0xC0, 0xC6, 0xC8, 0xC9, 0xCA, 0xD6, 0xDF, 0xFD, 0xFE, 0xFF };
         static readonly Dictionary<byte, Dictionary<int, string>> KnownValues = new Dictionary<byte, Dictionary<int, string>>
         {
             { 0x14, new Dictionary<int, string> { { 1, "sRGB" }, { 2, "Native" }, { 3, "4000 K" }, { 4, "5000 K" }, { 5, "6500 K" }, { 6, "7500 K" }, { 7, "8200 K" }, { 8, "9300 K" }, { 9, "10000 K" }, { 10, "11500 K" }, { 11, "User 1" }, { 12, "User 2" }, { 13, "User 3" } } },
@@ -7259,6 +7262,7 @@ namespace MouseSettingsApp
                 codes.Add(new KeyValuePair<int, List<int>>(code, vals));
             }
 
+            var userNames = UserNames(key);
             var seen = new HashSet<int>();
             foreach (var kv in codes)
             {
@@ -7266,11 +7270,23 @@ namespace MouseSettingsApp
                 if (Hidden.Contains(c) || !seen.Add(c)) continue;
                 string name;
                 bool known = KnownNames.TryGetValue(c, out name);
-                bool maker = !known && c >= 0xE0;
+                bool maker = !known && c >= 0xD0;
                 if (!known && !maker) continue;
                 string mn;
-                if (maker) name = makerNames.TryGetValue(c, out mn) && mn.Length > 0 ? mn : "Monitor-only " + c.ToString("X2");
-                var f = new Feature { Code = c, Name = name, Values = kv.Value, Maker = maker, Action = c == 0x04 || c == 0x08, Risky = c == 0x60 };
+                if (maker) name = userNames.TryGetValue(c, out mn) ? mn : makerNames.TryGetValue(c, out mn) && mn.Length > 0 ? mn : "Monitor-only " + c.ToString("X2");
+                Dictionary<int, string> labels = null;
+                if (maker && name.Contains("|"))
+                {
+                    var parts = name.Split('|');
+                    name = parts[0].Trim();
+                    labels = new Dictionary<int, string>();
+                    foreach (var p in parts.Skip(1))
+                    {
+                        int eq = p.IndexOf('='), lv;
+                        if (eq > 0 && int.TryParse(p.Substring(0, eq).Trim(), out lv)) labels[lv] = p.Substring(eq + 1).Trim();
+                    }
+                }
+                var f = new Feature { Code = c, Name = name, Values = kv.Value, Maker = maker, Action = c == 0x04 || c == 0x05 || c == 0x08, Risky = c == 0x60, Labels = labels };
                 list.Add(f);
             }
             // current values
@@ -7289,8 +7305,61 @@ namespace MouseSettingsApp
                 return true;
             }, false);
             // keep: actions, lists with choices, and values the monitor answered with a usable range
-            list = list.Where(f => f.Action || (f.Values != null && f.Values.Count > 0 && f.Cur >= 0) || (!f.Maker && f.Values == null && f.Cur >= 0 && f.Max > 0 && f.Max <= 10000)).ToList();   // maker values without choices are usually counters
+            // (a monitor-only value with a big range is usually a counter or packed data, not a setting)
+            list = list.Where(f => f.Action || (f.Values != null && f.Values.Count > 0 && f.Cur >= 0)
+                || (f.Values == null && f.Cur >= 0 && f.Max > 0 && f.Max <= (f.Maker ? 100 : 10000) && f.Cur <= f.Max)).ToList();
             return list.OrderBy(f => f.Action ? 1000 : Array.IndexOf(Order, f.Code) >= 0 ? Array.IndexOf(Order, f.Code) : 500 + f.Code).ToList();
+        }
+
+        // Names the user gave a monitor's own settings ("Name settings"), per monitor.
+        static string NamesFile { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MouseSettingsApp", "monitor_names.txt"); } }
+
+        public static Dictionary<byte, string> UserNames(string key)
+        {
+            var d = new Dictionary<byte, string>();
+            try
+            {
+                if (!string.IsNullOrEmpty(key) && File.Exists(NamesFile))
+                    foreach (var line in File.ReadAllLines(NamesFile))
+                    {
+                        var p = line.Split('\t');
+                        byte c;
+                        if (p.Length == 3 && p[0] == key && byte.TryParse(p[1], System.Globalization.NumberStyles.HexNumber, null, out c) && p[2].Trim().Length > 0) d[c] = p[2].Trim();
+                    }
+            }
+            catch { }
+            return d;
+        }
+
+        public static void SaveName(string key, byte code, string name)
+        {
+            try
+            {
+                string pre = key + "\t" + code.ToString("X2") + "\t";
+                var lines = File.Exists(NamesFile) ? File.ReadAllLines(NamesFile).Where(l => !l.StartsWith(pre)).ToList() : new List<string>();
+                if (!string.IsNullOrWhiteSpace(name)) lines.Add(pre + name.Trim().Replace("\t", " "));
+                File.WriteAllLines(NamesFile, lines.ToArray());
+            }
+            catch { }
+        }
+
+        // The current value of each setting (missing if it didn't answer).
+        public static Dictionary<byte, int> ReadValues(Rectangle bounds, IList<Feature> fs)
+        {
+            return With(bounds, h =>
+            {
+                var d = new Dictionary<byte, int>();
+                foreach (var f in fs)
+                {
+                    uint cur, max;
+                    for (int tries = 0; tries < 2; tries++)
+                    {
+                        if (tries > 0) Thread.Sleep(50);
+                        if (GetVCPFeatureAndVCPFeatureReply(h, f.Code, IntPtr.Zero, out cur, out max)) { d[f.Code] = (int)(f.Values != null ? cur & 0xFF : cur); break; }
+                    }
+                }
+                return d;
+            }, new Dictionary<byte, int>());
         }
 
         // What's inside the parentheses that start at s[open].
@@ -9954,10 +10023,46 @@ namespace MouseSettingsApp
             return t < monList.Count ? monList[t] : null;
         }
 
+        static string MaxHzFile { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MouseSettingsApp", "monitor_maxhz.txt"); } }
+        Dictionary<string, int> monBestHz;
+
+        // The fastest refresh rate a monitor has ever offered. When it offers less now, an overclock setting in its
+        // own menu was most likely turned off.
+        int BestHzSeen(Displays.Info m)
+        {
+            if (monBestHz == null)
+            {
+                monBestHz = new Dictionary<string, int>();
+                try { if (File.Exists(MaxHzFile)) foreach (var l in File.ReadAllLines(MaxHzFile)) { var p = l.Split('\t'); int hz; if (p.Length == 2 && int.TryParse(p[1], out hz)) monBestHz[p[0]] = hz; } } catch { }
+            }
+            string key = (m.Monitor ?? m.Device) + " " + m.NativeW + "x" + m.NativeH;
+            int seen;
+            monBestHz.TryGetValue(key, out seen);
+            if (m.MaxHz > seen)
+            {
+                monBestHz[key] = m.MaxHz;
+                try { File.WriteAllLines(MaxHzFile, monBestHz.Select(kv => kv.Key + "\t" + kv.Value).ToArray()); } catch { }
+                return m.MaxHz;
+            }
+            return seen;
+        }
+
+        string OverclockHint()
+        {
+            foreach (var m in monList)
+            {
+                int best = BestHzSeen(m);
+                if (best > m.MaxHz + 1)
+                    return "Display " + m.Number + " did " + best + " Hz before but Windows only offers " + m.MaxHz + " Hz now: turn its overclock setting back on in the monitor's own menu (often under Gaming), then press Best settings again.";
+            }
+            return null;
+        }
+
         void ShowMonitorInfo()
         {
             if (monInfo == null) return;
             try { monList = Displays.All(); } catch { monList = new List<Displays.Info>(); }
+            foreach (var x in monList) BestHzSeen(x);
             int hereIdx = MonHere();
             if (monTarget >= monList.Count) monTarget = -1;
             int target = monTarget >= 0 ? monTarget : hereIdx;
@@ -9998,7 +10103,9 @@ namespace MouseSettingsApp
                     b.Enabled = !busy;
                     StyleSel(b, rates[i] == m.Hz);
                 }
-                monWarn.Text = m.MaxHz > m.Hz + 1 ? "Runs at " + m.Hz + " Hz but can do " + m.MaxHz + " Hz" : "";
+                int seenHz = BestHzSeen(m);
+                monWarn.Text = m.MaxHz > m.Hz + 1 ? "Runs at " + m.Hz + " Hz but can do " + m.MaxHz + " Hz"
+                    : seenHz > m.MaxHz + 1 ? "Did " + seenHz + " Hz before: turn on overclock in the monitor's menu" : "";
 
                 for (int i = 0; i < 4; i++) { monOriBtns[i].Enabled = !busy; StyleSel(monOriBtns[i], m.Orientation == i); }
 
@@ -10081,10 +10188,11 @@ namespace MouseSettingsApp
         }
 
         // Best settings: every display at its sharpest resolution and the fastest refresh rate it has there (one change, one Keep).
-        void UseBestDisplaySettings()
+        void UseBestDisplaySettings() { UseBestDisplaySettings(null); }
+        // What Best settings would change on the displays: { device, width, height, Hz, display number }.
+        List<object[]> BestDisplayPlan()
         {
-            ShowMonitorInfo();
-            var plan = new List<object[]>();   // { device, width, height, Hz, display number }
+            var plan = new List<object[]>();
             foreach (var m in monList)
             {
                 var res = m.Resolutions;
@@ -10095,9 +10203,23 @@ namespace MouseSettingsApp
                 if (s.Width == m.NativeW && s.Height == m.NativeH && hz == m.Hz) continue;
                 plan.Add(new object[] { m.Device, s.Width, s.Height, hz, m.Number });
             }
+            return plan;
+        }
+
+        static string PlanText(List<object[]> plan)
+        {
+            return string.Join(", ", plan.Select(p => "display " + p[4] + " → " + p[1] + " × " + p[2] + " at " + p[3] + " Hz").ToArray());
+        }
+
+        void UseBestDisplaySettings(string before)
+        {
+            ShowMonitorInfo();
+            string hint = OverclockHint();
+            var plan = BestDisplayPlan();
             if (plan.Count == 0)
             {
-                SetStatus("Already at the best settings: " + string.Join(", ", monList.Select(m => "display " + m.Number + " " + m.Short.Replace("  ·  ", " at "))) + ".");
+                if (hint != null) { SetStatus(hint); if (monWarn != null) monWarn.Text = hint.Substring(0, hint.IndexOf(':')); return; }
+                SetStatus((before ?? "") + "Displays already at their best: " + string.Join(", ", monList.Select(m => m.Short.Replace("  ·  ", " at "))) + ".");
                 return;
             }
             string what = string.Join(", ", plan.Select(p => "display " + p[4] + " at " + p[1] + " × " + p[2] + ", " + p[3] + " Hz"));
@@ -10232,7 +10354,14 @@ namespace MouseSettingsApp
         // ---- Monitor menu: every setting the monitor says DDC/CI can change (its own on-screen menu)
         Label osdInfo, osdNote;
         CardPanel osdCard;
-        Button osdMore, osdBest;
+        Button osdMore, osdBest, osdLearnBtn, osdGuide;
+        string osdGuideUrl;
+        Panel osdAsk;
+        Label osdAskText;
+        TextBox osdAskBox;
+        bool osdLearning;
+        int osdLearnGen;
+        Ddc.Feature osdAskFeature;
         List<KeyValuePair<byte, int>> osdUndo;   // what Best settings changed, to put back
         System.Windows.Forms.Timer monSaveTimer;
         Rectangle monSaveBounds;
@@ -10245,19 +10374,126 @@ namespace MouseSettingsApp
         bool osdBusy;
         const int OsdPerPage = 24;
 
-        void BuildMonitorOsdPage(Panel p)
+        // TFTCentral's best-settings guides (tftcentral.co.uk/best-settings-guides-index): "Brand MODEL|page"
+        static readonly string[] BestGuides = {
+            "Alienware AW3226Q|alienware-aw3226q-2",
+            "Alienware AW3926QW|alienware-aw3926qw-2",
+            "ASRock PGO32UFS|asrock-phantom-gaming-pgo32ufs-2",
+            "ASRock PG27FFX2A|asrock-phantom-gaming-pg27ffx2a-2",
+            "Asus XG27AQNGV|asus-rog-strix-pulsar-xg27aqngv-2",
+            "Asus XG27AQDMG|asus-rog-strix-xg27aqdmg-gen-2-2",
+            "Asus XG27AQWMG|asus-rog-strix-xg27aqwmg-2",
+            "Asus XG32UCWMG|asus-rog-strix-xg32ucwmg-best-settings-guide",
+            "Asus XG32UQWMS|asus-rog-strix-xg32uqwms-2",
+            "Asus PG259QWS|asus-rog-swift-pg259qws-ace-2",
+            "Asus PG27AQDM|guide-asus-rog-swift-oled-pg27aqdm-best-settings",
+            "Asus PG27AQDP|guide-best-settings-for-the-asus-rog-swift-pg27aqdp",
+            "Asus PG27AQN|guide-asus-rog-swift-pg27aqn-best-settings",
+            "Asus PG27AQWP|asus-rog-swift-pg27aqwp-w-2",
+            "Asus PG27UCDM|asus-rog-swift-pg27ucdm-best-settings-guide",
+            "Asus PG32UCDM3|asus-rog-swift-pg32ucdm3-2",
+            "Asus PG32UCDM|guide-best-settings-for-the-asus-rog-swift-pg32ucdm",
+            "Asus PG32UCDP|guide-best-settings-for-the-asus-rog-swift-pg32ucdp",
+            "Asus PG32UCWM|asus-rog-swift-pg32ucwm-2",
+            "Asus PG34WCDN|asus-rog-swift-pg34wcdn-2",
+            "Asus PG42UQ|guide-asus-rog-swift-pg42uq-best-settings-for-desktop-gaming-and-hdr",
+            "BenQ MA320U|benq-ma320u-ma320up",
+            "Dell AW3225QF|guide-best-settings-for-the-dell-alienware-aw3225qf",
+            "Dell AW3426DW|dell-alienware-aw3426dw-2",
+            "Dell U5226KW|dell-ultrasharp-u5226kw-2",
+            "Gigabyte FO27Q28G|gigabyte-aorus-elite-fo27q28g-2",
+            "Gigabyte FO32U2P|guide-best-settings-for-the-gigabyte-aorus-fo32u2p",
+            "Gigabyte GO27Q24G|gigabyte-go27q24g-2",
+            "Gigabyte MO27Q28G|gigabyte-mo27q28g-2",
+            "iiyama GB3290QSU|iiyama-gold-phoenix-gb3290qsu-2",
+            "KOORUI S2741LM|koorui-s2741lm-2",
+            "KTC M27P6|ktc-m27p6-2",
+            "LG 32U990A|lg-ultrafine-32u990a-2",
+            "LG 27GM950B|lg-ultragear-evo-27gm950b-2",
+            "LG 39GX950B|lg-39gx950b",
+            "LG 25G590B|lg-ultragear-25g590b-2",
+            "LG 27GR95QE|guide-lg-27gr95qe-best-settings",
+            "LG 32GS95UE|guide-best-settings-for-the-lg-32gs95ue",
+            "LG 45GX950A|lg-45gx950a-best-settings-guide",
+            "MSI 272QPX50|msi-mag-272qp-x50-best-settings-guide",
+            "MSI 274QPFX30MV|msi-mag-274qpf-x30mv",
+            "MSI MAG341CQP|guide-best-settings-for-the-msi-mag-341cqp",
+            "MSI MEG342C|guide-msi-meg-342c-qd-oled-best-settings",
+            "MSI 271QRX50|msi-mpg-271qr-x50-2",
+            "MSI 271QRX|guide-best-settings-for-the-msi-mpg-271qrx",
+            "MSI 272URX|msi-mpg-272urx-best-settings-guide",
+            "MSI 274URDFW|msi-mpg-274urdfw-e16m-best-settings-guide",
+            "MSI 321URX|best-settings-guide-for-the-msi-mpg-321urx",
+            "MSI 322URX24|msi-mpg-322ur-x24-2",
+            "MSI 341CQPX|guide-best-settings-for-the-msi-mpg-341cqpx",
+            "MSI 341CQRX36|msi-mpg-341cqr-x36-2",
+            "MSI 491CQP|guide-best-settings-for-the-msi-mpg-491cqp",
+            "MSI MP275QPDG|msi-pro-mp275qpdg-2",
+            "Philips 27E3U7903|philips-brilliance-27e3u7903-2",
+            "Samsung G80HS|samsung-odyssey-g80hs-2",
+            "Samsung G80SD|guide-best-settings-for-the-samsung-odyssey-g80sd",
+            "Z-EDGE UG40P|z-edge-infinyx-ug40p-2",
+        };
+        static string Alnum(string s) { return new string((s ?? "").ToUpperInvariant().Where(char.IsLetterOrDigit).ToArray()); }
+        // The expert guide for this monitor, if there is one: longest model match wins (PG32UCDM3 before PG32UCDM)
+        static string BestGuideFor(params string[] names)
+        {
+            string best = null; int bestLen = 0;
+            foreach (var g in BestGuides)
+            {
+                var parts = g.Split('|');
+                var model = Alnum(parts[0].Substring(parts[0].IndexOf(' ') + 1));
+                if (model.Length < 5 || model.Length <= bestLen) continue;
+                foreach (var n in names)
+                    if (Alnum(n).Contains(model)) { best = "https://tftcentral.co.uk/best-settings/" + parts[1]; bestLen = model.Length; break; }
+            }
+            return best;
+        }
+        void ShowOsdGuide()
+        {
+            var m = MonPicked();
+            osdGuideUrl = m == null ? null : BestGuideFor(m.Monitor, osdModel);
+            if (osdGuide != null) osdGuide.Visible = osdGuideUrl != null;
+
+        }        void BuildMonitorOsdPage(Panel p)
         {
             osdInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 30), Size = new Size(650, 22), UseMnemonic = false };
             p.Controls.Add(osdInfo);
             AddDisplayPicker(p, 56);
             osdCard = new CardPanel { Bounds = new Rectangle(0, 100, 662, 478), Title = "Monitor menu" };
             p.Controls.Add(osdCard);
-            osdNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 452), Size = new Size(634, 20), UseMnemonic = false, AutoEllipsis = true };
+            osdNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 452), Size = new Size(470, 20), UseMnemonic = false, AutoEllipsis = true };
             osdCard.Controls.Add(osdNote);
+            osdLearnBtn = Ui.MakeButton("Name settings", new Rectangle(500, 449, 148, 26), false);
+            osdLearnBtn.Font = Ui.Small;
+            osdLearnBtn.Click += delegate { if (osdLearning) StopOsdLearn("Stopped."); else StartOsdLearn(); };
+            osdCard.Controls.Add(osdLearnBtn);
+
+            // "What is it called?" after a monitor-only setting changed
+            osdAsk = new Panel { Bounds = new Rectangle(14, 352, 634, 88), BackColor = Ui.Mix(Ui.Accent, osdCard.BackColor, 0.18), Visible = false };
+            osdAskText = new Label { Font = Ui.Small, Location = new Point(12, 8), Size = new Size(610, 22), UseMnemonic = false, AutoEllipsis = true };
+            osdAskBox = new TextBox { Font = Ui.Base, Location = new Point(12, 44), Size = new Size(300, 30), BackColor = Ui.Input, ForeColor = Ui.Text, BorderStyle = BorderStyle.FixedSingle };
+            osdAskBox.AutoCompleteMode = AutoCompleteMode.SuggestAppend;
+            osdAskBox.AutoCompleteSource = AutoCompleteSource.CustomSource;
+            osdAskBox.AutoCompleteCustomSource.AddRange(new[] { "Overdrive", "Trace Free", "ELMB", "ELMB Sync", "Shadow Boost", "VividPixel", "Blue Light Filter", "Adaptive-Sync", "Variable Backlight", "Dynamic Dimming", "Black Stabilizer", "Crosshair", "Timer", "FPS Counter", "Sniper", "Eye Care", "Low Blue Light", "Flicker-free", "Response Time", "Motion Blur Reduction", "Power Indicator", "Key Lock", "Menu Timeout", "Auto Input", "Aspect Ratio", "Skin Tone", "Smart View", "HDR", "Light in Black", "Low Input Lag" });
+            osdAskBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; OsdAskSave(); } };
+            var save = Ui.MakeButton("Save name", new Rectangle(324, 44, 120, 30), true);
+            save.Font = Ui.Small;
+            save.Click += delegate { OsdAskSave(); };
+            var skip = Ui.MakeButton("Skip", new Rectangle(452, 44, 80, 30), false);
+            skip.Font = Ui.Small;
+            skip.Click += delegate { osdAsk.Visible = false; StartOsdLearn(); };
+            osdAsk.Controls.Add(osdAskText); osdAsk.Controls.Add(osdAskBox); osdAsk.Controls.Add(save); osdAsk.Controls.Add(skip);
+            osdCard.Controls.Add(osdAsk);
             osdBest = Ui.MakeButton("Best settings", new Rectangle(330, 6, 126, 30), true);
             osdBest.Font = Ui.Small;
             osdBest.Click += delegate { if (osdUndo != null) OsdUndoBest(); else OsdBestSettings(); };
             osdCard.Controls.Add(osdBest);
+            osdGuide = Ui.MakeButton("Expert guide", new Rectangle(198, 6, 126, 30), false);
+            osdGuide.Font = Ui.Small;
+            osdGuide.Visible = false;
+            osdGuide.Click += delegate { if (osdGuideUrl != null) try { Process.Start(osdGuideUrl); } catch { SetStatus("Couldn't open the guide."); } };
+            osdCard.Controls.Add(osdGuide);
             var again = Ui.MakeButton("Read again", new Rectangle(462, 6, 92, 30), false);
             again.Font = Ui.Small;
             again.Click += delegate { osdFresh = true; ReadOsd(); };
@@ -10288,6 +10524,8 @@ namespace MouseSettingsApp
             var bounds = m.Screen.Bounds;
             osdInfo.Text = (m.Monitor ?? "Display " + m.Number) + "  ·  the monitor's own menu, over DDC/CI";
             osdNote.Text = "Reading the monitor's menu...";
+            if (osdLearning) StopOsdLearn(null);
+            if (osdAsk != null) osdAsk.Visible = false;
             if (!quiet)
             {
                 SetOsdUndo(null);
@@ -10308,6 +10546,7 @@ namespace MouseSettingsApp
                 if (!string.IsNullOrEmpty(model)) osdInfo.Text = model + "  ·  display " + m.Number + "  ·  the monitor's own menu, over DDC/CI";
                 osdNote.Text = osdList.Count > 0 ? "Changes the monitor itself, like its own buttons do." : "Not available: turn on DDC/CI in the monitor's own menu.";
                 ShowOsdRows();
+                ShowOsdGuide();
             });
         }
 
@@ -10379,6 +10618,7 @@ namespace MouseSettingsApp
                 });
             }
             foreach (var c in add) { osdRows.Add(c); osdCard.Controls.Add(c); }
+            if (osdAsk != null) osdAsk.BringToFront();
         }
 
         // Switching input shows the other device: the way back is the monitor's own buttons.
@@ -10395,12 +10635,102 @@ namespace MouseSettingsApp
         void OsdAction(Ddc.Feature f)
         {
             bool all = f.Code == 0x04;
+            if (f.Code == 0x05)
+            {
+                ShowConfirmBox("Put brightness and contrast back to how the monitor came?", "", "Reset", () => { OsdQueue(f.Code, 1, true); osdResetAfter = true; });
+                return;
+            }
             ShowConfirmBox(all ? "Factory reset the monitor?" : "Reset the monitor's colors?",
                 all ? "Every setting in the monitor's own menu goes back to how it came from the factory." : "The monitor's color settings go back to how they came from the factory.",
                 "Reset", () => { OsdQueue(f.Code, 1, true); osdResetAfter = true; });
         }
-        bool osdResetAfter, osdFresh;
+        bool osdResetAfter, osdFresh, osdBestBatch;
         string osdKey;
+
+        // Name settings: the user changes one setting with the monitor's own buttons; the row that changed is found
+        // by reading every value again and again, and a monitor-only one can then be given its real name.
+        void StartOsdLearn()
+        {
+            var m = MonPicked();
+            if (m == null || osdList.Count == 0) { SetStatus("Read the monitor's menu first."); return; }
+            int gen = ++osdLearnGen;
+            osdLearning = true;
+            osdLearnBtn.Text = "Stop";
+            osdNote.Text = "Now change one setting with your monitor's own buttons...";
+            var bounds = m.Screen.Bounds;
+            var fs = osdList.Where(x => !x.Action).ToList();
+            var start = fs.ToDictionary(x => x.Code, x => x.Cur);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var sw = Stopwatch.StartNew();
+                // the monitor's own idea of "now" first, so values that read differently from the list don't count
+                var baseVals = Ddc.ReadValues(bounds, fs);
+                // some monitors report live readings (not settings) that change by themselves: leave those out
+                Thread.Sleep(800);
+                var again = Ddc.ReadValues(bounds, fs);
+                var live = new HashSet<byte>(again.Where(kv => baseVals.ContainsKey(kv.Key) && baseVals[kv.Key] != kv.Value).Select(kv => kv.Key));
+                fs = fs.Where(x => !live.Contains(x.Code)).ToList();
+                while (gen == osdLearnGen && sw.Elapsed.TotalSeconds < 120)
+                {
+                    Thread.Sleep(300);
+                    var now = Ddc.ReadValues(bounds, fs);
+                    foreach (var kv in now)
+                    {
+                        int was;
+                        if (!baseVals.TryGetValue(kv.Key, out was)) { baseVals[kv.Key] = kv.Value; continue; }
+                        if (was == kv.Value) continue;
+                        byte code = kv.Key; int v = kv.Value;
+                        try { BeginInvoke((Action)(() => { if (gen == osdLearnGen) OsdLearnFound(code, was, v); })); } catch { }
+                        return;
+                    }
+                }
+                try { BeginInvoke((Action)(() => { if (gen == osdLearnGen) StopOsdLearn("Nothing changed in 2 minutes. Press Name settings to try again."); })); } catch { }
+            });
+        }
+
+        void StopOsdLearn(string why)
+        {
+            osdLearnGen++;
+            osdLearning = false;
+            if (osdLearnBtn != null) osdLearnBtn.Text = "Name settings";
+            if (why != null) osdNote.Text = why;
+        }
+
+        void OsdLearnFound(byte code, int was, int now)
+        {
+            StopOsdLearn(null);
+            var f = osdList.FirstOrDefault(x => x.Code == code);
+            if (f == null) return;
+            f.Cur = now;
+            ShowOsdRows();
+            string change = f.Values != null ? f.ValueName(was) + " → " + f.ValueName(now) : was + " → " + now;
+            if (!f.Maker)
+            {
+                osdNote.Text = "That was " + f.Name + " (" + change + "). Change another, or press Stop.";
+                StartOsdLearn();
+                return;
+            }
+            osdAskFeature = f;
+            osdAskText.Text = "Monitor-only " + code.ToString("X2") + " changed (" + change + "). What is it called in your monitor's menu?";
+            osdAskBox.Text = f.Name.StartsWith("Monitor-only") ? "" : f.Name;
+            osdAsk.Visible = true;
+            osdAsk.BringToFront();
+            osdAskBox.Focus();
+            osdNote.Text = "Type its name, then Save name.";
+        }
+
+        void OsdAskSave()
+        {
+            var f = osdAskFeature;
+            osdAsk.Visible = false;
+            if (f == null) return;
+            string name = osdAskBox.Text.Trim();
+            Ddc.SaveName(osdKey, f.Code, name);
+            f.Name = name.Length > 0 ? name : "Monitor-only " + f.Code.ToString("X2");
+            ShowOsdRows();
+            SetStatus(name.Length > 0 ? "Saved: " + f.Code.ToString("X2") + " is " + name + " on this monitor." : "Name removed.");
+            StartOsdLearn();   // ready for the next one
+        }
 
         void ScheduleMonitorSave(Rectangle bounds)
         {
@@ -10425,62 +10755,130 @@ namespace MouseSettingsApp
             if (osdBest != null) osdBest.Text = undo != null ? "Undo best" : "Best settings";
         }
 
-        // Best settings: accurate, neutral color from what this monitor offers (6500 K white, saturation, hue,
-        // color tuning and black levels in the middle), then the sharpest resolution and fastest refresh rate.
-        // Brightness, contrast and sharpness depend on the room and the maker, so they stay as they are.
-        void OsdBestSettings()
+        // Best settings, everything at once: brightness, contrast and colors back to the monitor's factory values
+        // (what its maker tuned the panel for), then 6500 K white and neutral sharpness, saturation, hue and black
+        // levels, then the sharpest resolution and fastest refresh rate. Input, language, volume, picture mode and
+        // the monitor-only settings stay as they are: there's no one best for those. Undo puts every value back.
+        static readonly byte[] BestCodes = { 0x10, 0x12, 0x87, 0x8A, 0x90, 0x6B, 0x72, 0x14, 0x16, 0x18, 0x1A, 0x6C, 0x6E, 0x70, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0 };
+        static readonly byte[] BestMiddle = { 0x87, 0x8A, 0x90, 0x6C, 0x6E, 0x70, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0 };
+
+        // The plan from the most-viewed monitor settings videos on YouTube ("7 Settings I Change on Every Monitor",
+        // optimum, 2.4M views; "The Best Settings for Your Monitor", techless, 1.6M): factory reset, contrast and
+        // sharpening left at factory, 6500 K, gamma 2.2, brightness about 30 for a normally lit room, fastest refresh.
+        static List<KeyValuePair<byte, int>> ProPlan(List<Ddc.Feature> list, out bool reset05, out bool reset08, out List<KeyValuePair<byte, int>> undo)
         {
-            if (osdList.Count == 0) { SetStatus("Read the monitor's menu first (turn on DDC/CI in its own menu)."); UseBestDisplaySettings(); return; }
-            var plan = new List<KeyValuePair<Ddc.Feature, int>>();
-            Func<byte, Ddc.Feature> get = c => osdList.FirstOrDefault(x => x.Code == c && !x.Action && x.Cur >= 0);
+            Func<byte, Ddc.Feature> get = c => list.FirstOrDefault(x => x.Code == c && !x.Action && x.Cur >= 0);
+            reset05 = list.Any(x => x.Code == 0x05); reset08 = list.Any(x => x.Code == 0x08);
             var temp = get(0x14);
             bool d65 = temp != null && temp.Values != null && temp.Values.Contains(5);
-            if (d65 && temp.Cur != 5) plan.Add(new KeyValuePair<Ddc.Feature, int>(temp, 5));
-            // with no 6500 K choice, even color gains are the neutral white
-            if (!d65)
-                foreach (byte c in new byte[] { 0x16, 0x18, 0x1A })
-                {
-                    var f = get(c);
-                    if (f != null && f.Values == null && f.Cur != f.Max) plan.Add(new KeyValuePair<Ddc.Feature, int>(f, f.Max));
-                }
-            foreach (byte c in new byte[] { 0x8A, 0x90, 0x6C, 0x6E, 0x70, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0 })
+            var targets = new List<KeyValuePair<byte, int>>();
+            if (d65) targets.Add(new KeyValuePair<byte, int>(0x14, 5));
+            else
+                foreach (byte c in new byte[] { 0x16, 0x18, 0x1A }) { var f = get(c); if (f != null && f.Values == null) targets.Add(new KeyValuePair<byte, int>(c, f.Max)); }
+            foreach (byte c in BestMiddle) { var f = get(c); if (f != null && f.Values == null && f.Max >= 2) targets.Add(new KeyValuePair<byte, int>(c, (f.Max + 1) / 2)); }
+            var bri = get(0x10);
+            if (bri != null && bri.Values == null) targets.Add(new KeyValuePair<byte, int>(0x10, (bri.Max * 30 + 50) / 100));
+            // the color temperature goes back first, so a custom white's own gains apply again
+            undo = BestCodes.Select(c => get(c)).Where(f => f != null && (f.Values == null || f.Code == 0x14))
+                .Select(f => new KeyValuePair<byte, int>(f.Code, f.Cur)).OrderBy(u => u.Key == 0x14 ? 0 : 1).ToList();
+            return targets;
+        }
+        static bool ApplyProPlan(Rectangle bounds, List<Ddc.Feature> list, out List<KeyValuePair<byte, int>> undo)
+        {
+            bool r05, r08, ok = true;
+            var targets = ProPlan(list, out r05, out r08, out undo);
+            if (r05) { ok &= Ddc.Set(bounds, 0x05, 1); Thread.Sleep(1500); }
+            if (r08) { ok &= Ddc.Set(bounds, 0x08, 1); Thread.Sleep(2500); }
+            // a monitor still busy with a reset ignores what it's sent, so check each value and send it again
+            foreach (var tv in targets)
             {
-                var f = get(c);
-                if (f == null || f.Values != null || f.Max < 2) continue;
-                int mid = (f.Max + 1) / 2;
-                if (f.Cur != mid) plan.Add(new KeyValuePair<Ddc.Feature, int>(f, mid));
-            }
-            if (plan.Count == 0) { SetStatus("The monitor's colors are already at the best settings."); UseBestDisplaySettings(); return; }
-            string what = string.Join(", ", plan.Select(p => p.Key.Name + " " + (p.Key.Values != null ? p.Key.ValueName(p.Key.Cur) + " → " + p.Key.ValueName(p.Value) : p.Key.Cur + " → " + p.Value)).ToArray());
-            ShowConfirmBox("Use the best settings?",
-                "Accurate, neutral colors: " + what + ". Brightness, contrast and sharpness stay as they are. Then the sharpest resolution and fastest refresh rate.",
-                "Use them", () =>
+                bool took = false;
+                for (int i = 0; i < 3 && !took; i++)
                 {
-                    var undo = plan.Select(p => new KeyValuePair<byte, int>(p.Key.Code, p.Key.Cur)).ToList();
-                    foreach (var p in plan) { p.Key.Cur = p.Value; osdPending[p.Key.Code] = p.Value; }
-                    SetOsdUndo(undo);
-                    ShowOsdRows();
-                    OsdQueue(plan[0].Key.Code, plan[0].Value, true);
-                    UseBestDisplaySettings();
-                });
+                    took = Ddc.SetAndCheck(bounds, tv.Key, tv.Value, tv.Key == 0x14) == tv.Value;
+                    if (!took) Thread.Sleep(600);
+                }
+                ok &= took;
+            }
+            try { Ddc.Save(bounds); } catch { }
+            return ok;
         }
 
+        List<KeyValuePair<Rectangle, List<KeyValuePair<byte, int>>>> osdUndoAll;   // every monitor's values before Best
+
+        // Best settings: the pro plan on every monitor that answers over DDC/CI, then the sharpest resolution and
+        // fastest refresh rate on every display. Undo puts every monitor back.
+        void OsdBestSettings()
+        {
+            var m = MonPicked();
+            ShowMonitorInfo();
+            var mons = monList.Where(x => x != null && x.Screen != null).ToList();
+            if (mons.Count == 0) { UseBestDisplaySettings(""); return; }
+            var disp = BestDisplayPlan();
+            string what = "Top YouTube settings on " + (mons.Count == 1 ? "your monitor" : "all " + mons.Count + " monitors") + ": brightness 30, factory contrast & colors, 6500 K, neutral sharpness & color, " + (disp.Count > 0 ? PlanText(disp) : "fastest refresh (already)") + ". Undo puts yours back.";
+            var picked = m != null && osdList.Count > 0 ? m.Screen.Bounds : Rectangle.Empty;
+            var pickedList = osdList.ToList();
+            ShowConfirmBox(what, "", "Use them", () =>
+            {
+                osdNote.Text = "Setting the best settings...";
+                osdBusy = true;
+                int done = 0, failed = 0;
+                var undoAll = new List<KeyValuePair<Rectangle, List<KeyValuePair<byte, int>>>>();
+                var jobs = mons.Select(x => new { B = x.Screen.Bounds, Key = x.Monitor ?? x.Device }).ToList();
+                RunInBackground(() =>
+                {
+                    foreach (var j in jobs)
+                    {
+                        try
+                        {
+                            List<Ddc.Feature> list;
+                            if (j.B == picked && pickedList.Count > 0) list = pickedList;
+                            else { string model; list = Ddc.ReadMenu(j.B, j.Key, false, out model); }
+                            if (list == null || list.Count == 0) { failed++; continue; }
+                            List<KeyValuePair<byte, int>> undo;
+                            if (!ApplyProPlan(j.B, list, out undo)) failed++;
+                            undoAll.Add(new KeyValuePair<Rectangle, List<KeyValuePair<byte, int>>>(j.B, undo));
+                            done++;
+                        }
+                        catch { failed++; }
+                    }
+                }, () =>
+                {
+                    osdBusy = false;
+                    osdUndoAll = undoAll.Count > 0 ? undoAll : null;
+                    SetOsdUndo(osdUndoAll != null ? new List<KeyValuePair<byte, int>>() : null);
+                    if (curPage == PageMonOsd) ReadOsd(true);
+                    UseBestDisplaySettings(done == 0 ? "No monitor answered over DDC/CI, so their own settings weren't changed. "
+                        : (done == 1 ? "Monitor" : done + " monitors") + " set to the top YouTube settings" + (failed > 0 ? " (one didn't take every setting)" : "") + ". ");
+                });
+            });
+        }
         void OsdUndoBest()
         {
-            var undo = osdUndo;
+            var all = osdUndoAll;
+            osdUndoAll = null;
             SetOsdUndo(null);
-            if (undo == null || undo.Count == 0) return;
-            foreach (var u in undo)
+            if (all == null || all.Count == 0) return;
+            osdBusy = true;
+            osdNote.Text = "Putting your settings back...";
+            RunInBackground(() =>
             {
-                var f = osdList.FirstOrDefault(x => x.Code == u.Key);
-                if (f != null) f.Cur = u.Value;
-                osdPending[u.Key] = u.Value;
-            }
-            ShowOsdRows();
-            OsdQueue(undo[0].Key, undo[0].Value, true);
-            SetStatus("Put the monitor's colors back.");
+                foreach (var mon in all)
+                {
+                    try
+                    {
+                        foreach (var u in mon.Value) { Ddc.Set(mon.Key, u.Key, u.Value); Thread.Sleep(u.Key == 0x14 ? 400 : 120); }
+                        Ddc.Save(mon.Key);
+                    }
+                    catch { }
+                }
+            }, () =>
+            {
+                osdBusy = false;
+                if (curPage == PageMonOsd) ReadOsd(true);
+                SetStatus("Put " + (all.Count == 1 ? "the monitor's" : "every monitor's") + " settings back.");
+            });
         }
-
         void OsdQueue(byte code, int value, bool now)
         {
 
@@ -10536,7 +10934,8 @@ namespace MouseSettingsApp
             }, () =>
             {
                 osdBusy = false;
-                if (msg != null) SetStatus(msg); else if (!ok) SetStatus("The monitor didn't take the change.");
+                if (osdBestBatch) { osdBestBatch = false; if (!ok) SetStatus(msg ?? "The monitor didn't take every change."); }   // Best settings says what it did itself
+                else if (msg != null) SetStatus(msg); else if (!ok) SetStatus("The monitor didn't take the change.");
                 if (!osdResetAfter) ScheduleMonitorSave(bounds);
                 if (osdPending.Count > 0) osdTimer.Start();
                 else if (reread && !osdResetAfter && curPage == PageMonOsd) ReadOsd(true);   // a mode change can change other settings too
@@ -14133,9 +14532,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.2";
+        public const string Version = "1.8.3";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "New Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "Monitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
