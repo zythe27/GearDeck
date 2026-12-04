@@ -1,0 +1,5 @@
+version=1.4
+notes=First release: auto-updates, PlayStation 8K polling, controller lights and calibration
+MouseSettings.cs=7a54b2e625155eb265946a2c09afa6c9290755764f8282be4e32dbf3c9e7b765
+MouseSettings.ps1=b8569e73b771b2f920fc7530fada813cf0175414372eb060c6dfde4b72f31e6b
+app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
