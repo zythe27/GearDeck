@@ -6,16 +6,18 @@ Change and save your mouse, keyboard and controller settings on Windows, with on
 
 **[Download GearDeck.zip](https://github.com/zythe27/GearDeck/releases/latest/download/GearDeck.zip)**
 
-1. Download the zip, right-click it, choose **Extract All**.
-2. Open the folder and double-click **Start GearDeck.cmd**.
-3. In GearDeck, open **App** and click **Install on this PC** to add it to your Start menu.
+1. Right-click **GearDeck.zip**, choose **Properties**, tick **Unblock** at the bottom, and click **OK**.
+2. Right-click the zip again and choose **Extract All**.
+3. Open the folder and double-click **Start GearDeck.cmd**. GearDeck asks if you want to install it: click **Yes**. It then opens from your Start menu and desktop, and you can delete the downloaded files.
 
-GearDeck updates itself: it checks for a new version when it starts and every few hours, and asks you to restart when one is ready.
+**Why step 1?** Windows marks downloaded files, and Smart App Control blocks downloaded files that aren't signed, like **Start GearDeck.cmd**. GearDeck is free and isn't signed. Unblocking the zip tells Windows you trust this download. If you skipped it, delete the extracted folder and start again from step 1.
+
+GearDeck updates itself: it checks for a new version when it starts and every few hours, and shows a bar with a **Restart to update** button when one is ready.
 
 ## What it does
 
-- **Mouse:** pointer speed, clicking, scrolling; DPI and polling rate on Logitech mice.
-- **Keyboard:** repeat speed; key response, travel test and lights on GravaStar keyboards.
+- **Mouse:** pointer speed, clicking, scrolling; DPI and polling rate on Logitech, Razer, SteelSeries and Corsair mice; **Find the best settings** for any mouse.
+- **Keyboard:** repeat speed; polling rate on Logitech, Razer, Corsair and GravaStar keyboards; key response, travel test and lights on GravaStar keyboards.
 - **Controllers:** live test, polling test and vibration for any controller.
   - GameSir (Tarantula CE, G7 Pro 8K, K2 8K): polling rate up to 8K, vibration strength, stick and trigger calibration.
   - PlayStation (DualSense, DualSense Edge, DualShock 4, Battle Beaver versions): light bar, player and mic lights, trigger resistance, stick calibration, and 1K to 8K polling with the hidusbf driver.
