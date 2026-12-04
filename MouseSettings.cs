@@ -6507,6 +6507,7 @@ namespace MouseSettingsApp
             publishBtn.Visible = false;
             publishBtn.Click += delegate { DoPublish(); };
             p.Controls.Add(publishBtn);
+            BuildPublishPanel(p);
         }
 
         // ---------------- publishing (only on the PC that makes GearDeck)
@@ -6524,21 +6525,103 @@ namespace MouseSettingsApp
             }
         }
 
+        static string SourceVersion()
+        {
+            try
+            {
+                string script = PublishScript;
+                if (script == null) return null;
+                var m = Regex.Match(File.ReadAllText(Path.Combine(Path.GetDirectoryName(script), "GearDeck.cs")), "public const string Version = \"([0-9.]+)\";");
+                return m.Success ? m.Groups[1].Value : null;
+            }
+            catch { return null; }
+        }
+
+        bool publishChecking;
+
+        // Shows "Publish 1.5.2" when there is a newer version to send, or "Published ✓" when everyone has it.
+        void RefreshPublishButton()
+        {
+            publishBtn.Visible = PublishScript != null;
+            if (!publishBtn.Visible || publishing || publishChecking) return;
+            string src = SourceVersion(), live = null;
+            publishChecking = true;
+            RunInBackground(() => { live = Updater.LiveVersion(); }, () =>
+            {
+                publishChecking = false;
+                if (publishing) return;
+                bool hasNew = src != null && (live == null || Updater.Newer(src, live));
+                publishBtn.Text = hasNew ? "Publish " + src : "Published ✓";
+                publishBtn.Enabled = hasNew;
+                publishBtn.BackColor = hasNew ? Ui.Accent : Ui.ButtonBg;
+                publishBtn.ForeColor = hasNew ? Color.White : Ui.Muted;
+                publishBtn.FlatAppearance.BorderColor = hasNew ? Ui.Accent : Ui.ButtonBorder;
+            });
+        }
+
+        // The publish box on the App page (no pop-ups): asks, shows progress, then the result.
+        Panel publishPanel;
+        Label publishTitle, publishBody;
+        Button publishGo, publishCancel;
+        string publishVer;
+
+        void BuildPublishPanel(Panel p)
+        {
+            publishPanel = new Panel { Bounds = new Rectangle(0, 156, 662, 206), Visible = false, BorderStyle = BorderStyle.FixedSingle };
+            publishTitle = new Label { Font = Ui.Bold, Location = new Point(16, 12), Size = new Size(626, 28), UseMnemonic = false };
+            publishBody = new Label { Font = Ui.Small, Location = new Point(16, 44), Size = new Size(626, 100), UseMnemonic = false };
+            publishGo = Ui.MakeButton("Send to everyone", new Rectangle(16, 150, 210, 40), true);
+            publishCancel = Ui.MakeButton("Cancel", new Rectangle(238, 150, 140, 40), false);
+            publishGo.Click += delegate { StartPublish(); };
+            publishCancel.Click += delegate { publishPanel.Visible = false; };
+            publishPanel.Controls.AddRange(new Control[] { publishTitle, publishBody, publishGo, publishCancel });
+            p.Controls.Add(publishPanel);
+        }
+
+        void ShowPublishBox(string title, string body, bool canSend, string closeText)
+        {
+            publishPanel.BackColor = Ui.Surface;
+            publishTitle.ForeColor = Ui.Text;
+            publishBody.ForeColor = Ui.BodyText;
+            publishTitle.Text = title;
+            publishBody.Text = body;
+            publishGo.Visible = canSend;
+            publishCancel.Visible = closeText != null;
+            if (closeText != null) publishCancel.Text = closeText;
+            publishCancel.Left = canSend ? 238 : 16;
+            publishPanel.Visible = true;
+            publishPanel.BringToFront();
+        }
+
         void DoPublish()
         {
             string script = PublishScript;
             if (script == null || publishing) return;
+            string liveNow = Updater.LiveVersion(), srcNow = SourceVersion();
+            if (srcNow != null && liveNow != null && !Updater.Newer(srcNow, liveNow))
+            {
+                ShowPublishBox("Nothing new to publish", "Everyone already has GearDeck " + liveNow + ".", false, "Close");
+                RefreshPublishButton();
+                return;
+            }
             string code = File.ReadAllText(Path.Combine(Path.GetDirectoryName(script), "GearDeck.cs"));
             var vm = Regex.Match(code, "public const string Version = \"([0-9.]+)\";");
             var wm = Regex.Match(code, "public const string WhatsNew = \"((?:[^\"\\\\]|\\\\.)*)\";");
-            string ver = vm.Success ? vm.Groups[1].Value : "?";
+            publishVer = vm.Success ? vm.Groups[1].Value : "?";
             string notes = wm.Success ? Regex.Unescape(wm.Groups[1].Value) : "";
-            if (MessageBox.Show(this, "Send GearDeck " + ver + " to everyone who has GearDeck?\n\nWhat's new:\n" + notes,
-                    "Publish update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            ShowPublishBox("Send GearDeck " + publishVer + " to everyone?",
+                (liveNow != null ? "Everyone has " + liveNow + " now.  " : "") + "What's new:\n" + notes, true, "Cancel");
+        }
+
+        void StartPublish()
+        {
+            string script = PublishScript, ver = publishVer;
+            if (script == null || publishing) return;
             publishing = true;
             publishBtn.Enabled = false;
             publishBtn.Text = "Publishing...";
-            SetStatus("Sending GearDeck " + ver + " to everyone. This takes about a minute...");
+            ShowPublishBox("Sending GearDeck " + ver + " to everyone...", "This takes about a minute. You can keep using GearDeck.", false, null);
+            SetStatus("Sending GearDeck " + ver + " to everyone...");
             var output = new StringBuilder();
             int exit = -1;
             RunInBackground(() =>
@@ -6560,26 +6643,25 @@ namespace MouseSettingsApp
             }, () =>
             {
                 publishing = false;
-                publishBtn.Enabled = true;
-                publishBtn.Text = "Publish update";
                 string text = output.ToString();
                 if (exit == 0 && text.Contains("released"))
                 {
-                    SetStatus("GearDeck " + ver + " is out. Copies update within a few hours, or right away with \"Check for updates\".");
-                    MessageBox.Show(this, "GearDeck " + ver + " is published.\n\nEveryone's GearDeck picks it up within a few hours, or right away with App → Check for updates.\n\nDownload link:\nhttps://github.com/zythe27/GearDeck/releases/latest/download/GearDeck.zip",
-                        "Published", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    SetStatus("GearDeck " + ver + " is published.");
+                    ShowPublishBox("GearDeck " + ver + " is published ✓",
+                        "Everyone's GearDeck picks it up within an hour, or right away with \"Check for updates\".\n\nDownload link: https://github.com/zythe27/GearDeck/releases/latest/download/GearDeck.zip",
+                        false, "Close");
                 }
                 else
                 {
                     var lines = text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
-                    string why = string.Join("\n", lines.Skip(Math.Max(0, lines.Length - 6)).ToArray());
-                    if (text.Contains("GitHub already has version")) why = "GitHub already has version " + ver + " or newer. Ask Claude to make a new version first.";
+                    string why = string.Join("\n", lines.Skip(Math.Max(0, lines.Length - 4)).ToArray());
+                    if (text.Contains("GitHub already has version")) why = "GitHub already has version " + ver + " or newer.";
                     SetStatus("Publishing didn't finish.");
-                    MessageBox.Show(this, "Publishing didn't finish. Nothing new was sent.\n\n" + why, "Publish update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    ShowPublishBox("Publishing didn't finish", "Nothing new was sent.\n\n" + why, false, "Close");
                 }
+                RefreshPublishButton();
             });
         }
-
         // ---------------- updates
         Button appUpdateBtn;
         Label versionLabel;
@@ -7210,7 +7292,7 @@ namespace MouseSettingsApp
             chkStartup.Checked = Store.StartWithWindows;
             chkTray.Checked = Store.TrayMode;
             loading = false;
-            publishBtn.Visible = PublishScript != null;
+            RefreshPublishButton();
         }
 
         void DoInstall()
@@ -7309,9 +7391,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.5.1";
+        public const string Version = "1.5.2";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Updates arrive faster: GearDeck now checks every hour, and \"Check for updates\" finds a new version the moment it is published.";
+        public const string WhatsNew = "Small fixes.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -7374,7 +7456,22 @@ namespace MouseSettingsApp
             using (var w = Client()) return w.DownloadData(Url(feed, file, query));
         }
 
-        static bool Newer(string a, string b)
+        // The version everyone gets right now, or null when it can't be read.
+        public static string LiveVersion()
+        {
+            try
+            {
+                string feed = Feed;
+                if (feed == null) return null;
+                string text = Encoding.UTF8.GetString(Download(feed, "update.txt", "t=" + DateTime.UtcNow.Ticks)).TrimStart((char)0xFEFF);
+                foreach (var line in text.Split('\n'))
+                    if (line.StartsWith("version=", StringComparison.OrdinalIgnoreCase)) return line.Substring(8).Trim();
+            }
+            catch { }
+            return null;
+        }
+
+        public static bool Newer(string a, string b)
         {
             Version va, vb;
             return System.Version.TryParse(a, out va) && System.Version.TryParse(b, out vb) && va > vb;
