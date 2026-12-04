@@ -756,6 +756,98 @@ namespace MouseSettingsApp
         }
     }
 
+    // Razer keyboards: polling rate with the commands documented by the open-source OpenRazer driver.
+    // Only the models OpenRazer lists for polling rate; GearDeck reads the rate first and changes nothing if that fails.
+    class RazerKeyboard : IDisposable
+    {
+        // PID -> (transaction id, USB interface the command report goes to, wait in ms)
+        static readonly Dictionary<string, int[]> Models = new Dictionary<string, int[]>
+        {
+            { "026b", new[] { 0x1F, 3, 1 } },   // Huntsman V2 Tenkeyless
+            { "026c", new[] { 0x1F, 3, 1 } },   // Huntsman V2
+            { "0287", new[] { 0x1F, 3, 1 } },   // BlackWidow V4
+            { "028d", new[] { 0x1F, 3, 1 } },   // BlackWidow V4 Pro
+            { "02a5", new[] { 0x1F, 3, 1 } },   // BlackWidow V4 75%
+            { "02d7", new[] { 0x1F, 3, 1 } },   // BlackWidow V4 TKL HyperSpeed (cable)
+            { "02d4", new[] { 0x1F, 3, 1 } },   // BlackWidow V4 Low Profile TKL HyperSpeed (cable)
+            { "02d5", new[] { 0x9F, 2, 5 } },   // BlackWidow V4 TKL HyperSpeed (wireless)
+            { "02d2", new[] { 0x9F, 2, 5 } },   // BlackWidow V4 Low Profile TKL HyperSpeed (wireless)
+        };
+        public static readonly int[] AllRates = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+        static readonly int[] Codes = { 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01 };   // same order as AllRates
+
+        [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_SetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
+        [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
+
+        Microsoft.Win32.SafeHandles.SafeFileHandle h;
+        byte tid;
+        int wait;
+
+        public static bool Present() { return Hid.Paths().Any(p => { string l = p.ToLowerInvariant(); return l.Contains("vid_1532") && Models.Keys.Any(k => l.Contains("pid_" + k)); }); }
+
+        public static RazerKeyboard Open()
+        {
+            foreach (var path in Hid.Paths())
+            {
+                string l = path.ToLowerInvariant();
+                if (!l.Contains("vid_1532")) continue;
+                var m = Regex.Match(l, "pid_([0-9a-f]{4})");
+                int[] model;
+                if (!m.Success || !Models.TryGetValue(m.Groups[1].Value, out model)) continue;
+                if (!l.Contains("&mi_0" + model[1])) continue;
+                Hid.HIDP_CAPS caps;
+                try { if (!Hid.GetCaps(path, out caps) || caps.FeatureReportByteLength < 91) continue; } catch { continue; }
+                var handle = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                if (handle.IsInvalid) { handle.Dispose(); handle = Native.CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); }
+                if (handle.IsInvalid) { handle.Dispose(); continue; }
+                var k = new RazerKeyboard { h = handle, tid = (byte)model[0], wait = model[2] };
+                if (k.GetRate() > 0) return k;     // answered the way OpenRazer says it should
+                k.Dispose();
+            }
+            return null;
+        }
+
+        // Sends one 90-byte command (plus report id 0) and returns the answer, or null.
+        byte[] Ask(byte cls, byte id, byte size, byte[] args)
+        {
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                var b = new byte[91];
+                b[2] = tid; b[6] = size; b[7] = cls; b[8] = id;
+                if (args != null) Array.Copy(args, 0, b, 9, Math.Min(args.Length, 80));
+                byte crc = 0;
+                for (int i = 3; i < 89; i++) crc ^= b[i];    // bytes 2..87 of the report
+                b[89] = crc;
+                if (!HidD_SetFeature(h, b, b.Length)) return null;
+                Thread.Sleep(wait);
+                var r = new byte[91];
+                if (!HidD_GetFeature(h, r, r.Length)) return null;
+                if (r[7] == cls && r[8] == id && (r[1] == 0x02 || r[1] == 0x01)) return r;   // successful / busy
+                Thread.Sleep(10);
+            }
+            return null;
+        }
+
+        public List<int> Rates { get { return AllRates.ToList(); } }
+
+        public int GetRate()
+        {
+            var r = Ask(0x00, 0xC0, 1, null);
+            if (r == null) return 0;
+            int i = Array.IndexOf(Codes, (int)r[10]);    // arguments[1]
+            return i < 0 ? 0 : AllRates[i];
+        }
+
+        public void SetRate(int hz)
+        {
+            int i = Array.IndexOf(AllRates, hz);
+            if (i < 0) throw new ArgumentException("This keyboard doesn't support " + hz + " Hz.");
+            if (Ask(0x00, 0x40, 2, new byte[] { 0x00, (byte)Codes[i] }) == null) throw new TimeoutException("The keyboard didn't accept the change.");
+        }
+
+        public void Dispose() { if (h != null) h.Dispose(); }
+    }
+
     // GravaStar keyboards (Mercury V75 and similar): talks the same way GravaStar's web software does.
     // Messages: [0x5C, length, 0, checksum, data...] padded to 64 bytes on the 0xFFA0 channel.
     class GravaKeyboard : IDisposable
@@ -1103,6 +1195,8 @@ namespace MouseSettingsApp
         bool extended;          // feature 0x8061 (up to 8000 Hz) instead of 0x8060
         byte onboardIndex;      // feature 0x8100 (onboard memory profiles), 0 if none
         public List<int> Rates = new List<int>();
+        public int DeviceType = -1;   // 0 keyboard, 2 numpad, 3 mouse... (-1 = unknown)
+        public bool IsKeyboard { get { return DeviceType == 0 || DeviceType == 2; } }
 
         // 0x8061 keeps a rate per connection: 0 = cable, 1 = wireless (through the receiver).
         byte ConnType { get { return (byte)(Dev == 0xFF ? 0 : 1); } }
@@ -1233,7 +1327,7 @@ namespace MouseSettingsApp
         }
 
         // Finds Logitech mice that support changing the polling rate. Slow-ish (asks each slot), so run it off the UI thread.
-        public static List<LogiMouse> FindAll(List<HidppPort> ports, StringBuilder log, bool stopAtFirst = false)
+        public static List<LogiMouse> FindAll(List<HidppPort> ports, StringBuilder log, bool stopAtFirst = false, bool keyboards = false)
         {
             var found = new List<LogiMouse>();
             foreach (var port in ports)
@@ -1247,6 +1341,14 @@ namespace MouseSettingsApp
                         if (ping == null) continue;
                         if (log != null) log.AppendLine("Device slot " + dev + ": HID++ " + ping[4] + "." + ping[5]);
                         var m = new LogiMouse { Port = port, Dev = dev, Name = ReadName(port, dev) };
+                        try
+                        {
+                            byte nf = FeatureIndex(port, dev, 0x0005);
+                            var tr = nf == 0 ? null : port.Request(dev, nf, 2, null, 400);
+                            if (tr != null) m.DeviceType = tr[4];
+                        }
+                        catch { }
+                        if (keyboards != m.IsKeyboard) continue;   // the mouse page wants mice, the keyboard page keyboards
                         m.featIndex = FeatureIndex(port, dev, 0x8061);
                         m.extended = m.featIndex != 0;
                         if (!m.extended) m.featIndex = FeatureIndex(port, dev, 0x8060);
@@ -1457,7 +1559,7 @@ namespace MouseSettingsApp
             if (r == null) throw new TimeoutException("The mouse didn't answer.");
         }
 
-        public override string ToString() { return string.IsNullOrEmpty(Name) ? "Logitech mouse" : "Logitech " + Name; }
+        public override string ToString() { return string.IsNullOrEmpty(Name) ? (IsKeyboard ? "Logitech keyboard" : "Logitech mouse") : "Logitech " + Name; }
     }
 
     // Read-only check used while building the app.
@@ -1674,6 +1776,8 @@ namespace MouseSettingsApp
         public volatile int Battery = -1;     // percent, -1 = unknown
         public volatile bool Charging;
         public DateTime LastInput;
+        // Extra DualSense buttons: 0x01 PS, 0x02 touchpad, 0x04 mic mute, Edge only: 0x10 left Fn, 0x20 right Fn, 0x40 left back, 0x80 right back
+        public volatile int Extra;
 
         // Live output state (sent together in one report).
         public Color Light = Color.FromArgb(0, 0, 64);
@@ -1798,6 +1902,7 @@ namespace MouseSettingsApp
             if ((shoulder & 0x40) != 0) btn |= Pad.LS;
             if ((shoulder & 0x80) != 0) btn |= Pad.RS;
             s.Pad.Buttons = (ushort)btn;
+            Extra = IsDualSense && o + 9 < n ? b[o + 9] : 0;
 
             int at = IsDualSense ? o + 52 : o + 29;
             if (at < n)
@@ -3531,6 +3636,9 @@ namespace MouseSettingsApp
     {
         public Pad.State State;
         public bool Connected;
+        public bool Sony;          // PlayStation controller: show its own button names
+        public bool Edge;          // DualSense Edge: also show the Fn and back buttons
+        public int Extra;          // PsPad.Extra bits
         public PadView()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -3544,28 +3652,50 @@ namespace MouseSettingsApp
             g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
             if (!Connected)
             {
-                TextRenderer.DrawText(g, "No controller found. Plug in your GameSir or turn it on.", Ui.Base, ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                TextRenderer.DrawText(g, "No controller found. Plug in your controller or turn it on.", Ui.Base, ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 return;
             }
             var p = State.Pad;
-            Trigger(g, "LT", p.LT, new Rectangle(40, 4, 140, 22));
-            Trigger(g, "RT", p.RT, new Rectangle(462, 4, 140, 22));
-            Pill(g, "LB", On(Pad.LB), new Rectangle(40, 34, 140, 26), Ui.Accent);
-            Pill(g, "RB", On(Pad.RB), new Rectangle(462, 34, 140, 26), Ui.Accent);
+            Trigger(g, Sony ? "L2" : "LT", p.LT, new Rectangle(40, 4, 140, 22));
+            Trigger(g, Sony ? "R2" : "RT", p.RT, new Rectangle(462, 4, 140, 22));
+            Pill(g, Sony ? "L1" : "LB", On(Pad.LB), new Rectangle(40, 34, 140, 26), Ui.Accent);
+            Pill(g, Sony ? "R1" : "RB", On(Pad.RB), new Rectangle(462, 34, 140, 26), Ui.Accent);
             Stick(g, 110, 160, p.LX, p.LY, On(Pad.LS), "Left stick");
             Stick(g, 532, 160, p.RX, p.RY, On(Pad.RS), "Right stick");
-            Pill(g, "View", On(Pad.Back), new Rectangle(258, 74, 56, 24), Ui.Accent);
-            Pill(g, "Menu", On(Pad.Start), new Rectangle(328, 74, 56, 24), Ui.Accent);
+            Pill(g, Sony ? "Create" : "View", On(Pad.Back), new Rectangle(252, 74, 62, 24), Ui.Accent);
+            Pill(g, Sony ? "Options" : "Menu", On(Pad.Start), new Rectangle(322, 74, 62, 24), Ui.Accent);
+            if (Sony && Extra >= 0)
+            {
+                Pill(g, "PS", (Extra & 0x01) != 0, new Rectangle(262, 100, 44, 20), Ui.Accent);
+                Pill(g, "Touchpad", (Extra & 0x02) != 0, new Rectangle(312, 100, 72, 20), Ui.Accent);
+            }
+            if (Edge)
+            {
+                Pill(g, "Back L", (Extra & 0x40) != 0, new Rectangle(212, 228, 50, 22), Ui.Accent);
+                Pill(g, "Fn L", (Extra & 0x10) != 0, new Rectangle(266, 228, 50, 22), Ui.Accent);
+                Pill(g, "Fn R", (Extra & 0x20) != 0, new Rectangle(326, 228, 50, 22), Ui.Accent);
+                Pill(g, "Back R", (Extra & 0x80) != 0, new Rectangle(380, 228, 50, 22), Ui.Accent);
+            }
             // D-pad
             Pill(g, "▲", On(Pad.Up), new Rectangle(250, 132, 26, 26), Ui.Accent);
             Pill(g, "▼", On(Pad.Down), new Rectangle(250, 184, 26, 26), Ui.Accent);
             Pill(g, "◀", On(Pad.Left), new Rectangle(224, 158, 26, 26), Ui.Accent);
             Pill(g, "▶", On(Pad.Right), new Rectangle(276, 158, 26, 26), Ui.Accent);
             // Face buttons
-            Face(g, "Y", On(Pad.Y), 380, 136, Color.FromArgb(230, 180, 20));
-            Face(g, "A", On(Pad.A), 380, 196, Color.FromArgb(60, 170, 70));
-            Face(g, "X", On(Pad.X), 350, 166, Color.FromArgb(40, 110, 230));
-            Face(g, "B", On(Pad.B), 410, 166, Color.FromArgb(220, 60, 60));
+            if (Sony)
+            {
+                Face(g, "\u25B3", On(Pad.Y), 380, 136, Color.FromArgb(40, 170, 140));
+                Face(g, "\u2715", On(Pad.A), 380, 196, Color.FromArgb(80, 130, 230));
+                Face(g, "\u25A1", On(Pad.X), 350, 166, Color.FromArgb(215, 100, 170));
+                Face(g, "\u25CB", On(Pad.B), 410, 166, Color.FromArgb(225, 70, 80));
+            }
+            else
+            {
+                Face(g, "Y", On(Pad.Y), 380, 136, Color.FromArgb(230, 180, 20));
+                Face(g, "A", On(Pad.A), 380, 196, Color.FromArgb(60, 170, 70));
+                Face(g, "X", On(Pad.X), 350, 166, Color.FromArgb(40, 110, 230));
+                Face(g, "B", On(Pad.B), 410, 166, Color.FromArgb(220, 60, 60));
+            }
         }
 
         void Trigger(Graphics g, string name, byte v, Rectangle r)
@@ -4199,7 +4329,13 @@ namespace MouseSettingsApp
 
         void UpdateKeyboardRateButtons(int current)
         {
-            foreach (var b in kbRateBtns) b.Visible = kbHasRate || kbBusy;
+            int kx = 0;
+            foreach (var b in kbRateBtns)
+            {
+                bool show = (kbHasRate || kbBusy) && (kbRates.Count == 0 || kbRates.Contains((int)b.Tag));
+                b.Visible = show;
+                if (show) { b.Left = kx; kx += 93; }
+            }
             foreach (var b in kbRateBtns)
             {
                 int hz = (int)b.Tag;
@@ -4214,13 +4350,18 @@ namespace MouseSettingsApp
             if (current > 0) kbRateNow.Text = "Now: " + (current >= 1000 ? (current / 1000) + "000" : current.ToString()) + " Hz";
         }
 
-        // Reads the keyboard's polling rate (GravaStar keyboards). Tries a few times while it restarts.
+        // Which kind of keyboard GearDeck can set: 1 GravaStar, 2 Logitech, 3 Razer (0 = none).
+        int kbKind;
+        List<int> kbRates = new List<int>();
+
+        // Reads the keyboard's polling rate. Tries a few times while it restarts.
         void RefreshKeyboardRate(int tries = 1, Action<int> done = null)
         {
             if (kbBusy && done == null) return;
             kbRateNow.Text = "Checking...";
-            int rate = 0;
+            int rate = 0, kind = 0;
             bool found = false;
+            var rates = new List<int>();
             RunInBackground(() =>
             {
                 for (int i = 0; i < tries && rate == 0; i++)
@@ -4229,16 +4370,36 @@ namespace MouseSettingsApp
                     try
                     {
                         using (var k = GravaKeyboard.Open())
-                        {
-                            if (k == null) continue;
-                            found = true;
-                            rate = k.GetRate();
-                        }
+                            if (k != null) { found = true; kind = 1; rate = k.GetRate(); rates = GravaKeyboard.Rates.ToList(); continue; }
+                    }
+                    catch { }
+                    try
+                    {
+                        if (RazerKeyboard.Present())
+                            using (var k = RazerKeyboard.Open())
+                                if (k != null) { found = true; kind = 3; rate = k.GetRate(); rates = k.Rates; continue; }
+                    }
+                    catch { }
+                    try
+                    {
+                        if (MouseDevice.Find(1).Any(d => d.Brand == "Logitech"))
+                            lock (logiLock)
+                            {
+                                var ports = HidppPort.OpenAll();
+                                try
+                                {
+                                    var k = LogiMouse.FindAll(ports, null, true, true).FirstOrDefault();
+                                    if (k != null) { found = true; kind = 2; rate = k.GetRate(); rates = k.Rates.ToList(); }
+                                }
+                                finally { foreach (var p in ports) p.Dispose(); }
+                            }
                     }
                     catch { }
                 }
             }, () =>
             {
+                kbKind = found ? kind : 0;
+                kbRates = rates;
                 kbHasRate = found && rate > 0;
                 if (!kbHasRate) kbRateNow.Text = found ? "No answer" : (kbApp != null ? "Change it in " + kbApp : "Change it in your keyboard's app");
                 UpdateKeyboardRateButtons(rate);
@@ -4262,11 +4423,30 @@ namespace MouseSettingsApp
             {
                 try
                 {
-                    using (var k = GravaKeyboard.Open())
-                    {
-                        if (k == null) error = "The keyboard's settings channel wasn't found.";
-                        else k.SetRate(hz);
-                    }
+                    if (kbKind == 3)
+                        using (var k = RazerKeyboard.Open())
+                        {
+                            if (k == null) error = "The keyboard didn't answer.";
+                            else k.SetRate(hz);
+                        }
+                    else if (kbKind == 2)
+                        lock (logiLock)
+                        {
+                            var ports = HidppPort.OpenAll();
+                            try
+                            {
+                                var k = LogiMouse.FindAll(ports, null, true, true).FirstOrDefault();
+                                if (k == null) error = "The keyboard didn't answer.";
+                                else k.SetRate(hz);
+                            }
+                            finally { foreach (var p in ports) p.Dispose(); }
+                        }
+                    else
+                        using (var k = GravaKeyboard.Open())
+                        {
+                            if (k == null) error = "The keyboard's settings channel wasn't found.";
+                            else k.SetRate(hz);
+                        }
                 }
                 catch (Exception ex) { error = ex.Message; }
                 Thread.Sleep(2500);
@@ -5094,7 +5274,7 @@ namespace MouseSettingsApp
             AddTitle(p, "Controller");
             p.Controls.Add(new Label
             {
-                Text = "Move the sticks and press buttons. PlayStation: Cross = A, Circle = B, Square = X, Triangle = Y.",
+                Text = "Move the sticks and press buttons. The button names change to match an Xbox-style or PlayStation controller.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 22)
             });
             padInfo = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(0, 62), Size = new Size(650, 26), UseMnemonic = false };
@@ -5250,7 +5430,14 @@ namespace MouseSettingsApp
                 ok = sony = true;
             }
 
+            // A PlayStation pad read directly, or one that is the only controller (for example through Steam or DS4Windows)
+            bool psLabels = sony || (ok && devs != null && devs.PadSony && !devs.PadGameSir && !devs.PadTarantula);
             padView.Connected = ok;
+            padView.Sony = psLabels;
+            // The extra buttons are only known when GearDeck reads the PlayStation pad itself
+            int extra = sony ? psLive.Extra : -1;
+            padView.Extra = extra;
+            padView.Edge = sony && psLive.Model == PsPad.Kind.Edge;
             padView.State = s;
             calView.Connected = ok;
             calView.State = s;
@@ -5293,8 +5480,15 @@ namespace MouseSettingsApp
             }
             var p = s.Pad;
             var pressed = new List<string>();
-            string[] names = { "Up", "Down", "Left", "Right", "Menu", "View", "LS", "RS", "LB", "RB", "", "", "A", "B", "X", "Y" };
+            string[] names = psLabels
+                ? new[] { "Up", "Down", "Left", "Right", "Options", "Create", "L3", "R3", "L1", "R1", "", "", "Cross", "Circle", "Square", "Triangle" }
+                : new[] { "Up", "Down", "Left", "Right", "Menu", "View", "LS", "RS", "LB", "RB", "", "", "A", "B", "X", "Y" };
             for (int i = 0; i < 16; i++) if ((p.Buttons & (1 << i)) != 0 && names[i].Length > 0) pressed.Add(names[i]);
+            if (extra > 0)
+            {
+                string[] more = { "PS", "Touchpad", "Mute", "", "Fn L", "Fn R", "Back L", "Back R" };
+                for (int i = 0; i < 8; i++) if ((extra & (1 << i)) != 0 && more[i].Length > 0) pressed.Add(more[i]);
+            }
             double ld = Math.Sqrt((double)p.LX * p.LX + (double)p.LY * p.LY) / 32767, rd = Math.Sqrt((double)p.RX * p.RX + (double)p.RY * p.RY) / 32767;
             if (driftOn)
             {
@@ -5302,7 +5496,7 @@ namespace MouseSettingsApp
                 if (DateTime.Now >= driftUntil) FinishDriftCheck(null);
             }
             padReadout.Text = "Left stick  " + Stick(p.LX, p.LY) + "   ·   Right stick  " + Stick(p.RX, p.RY) + "\n" +
-                "Triggers  LT " + (p.LT * 100 / 255) + "%  RT " + (p.RT * 100 / 255) + "%   ·   Pressed: " + (pressed.Count > 0 ? string.Join(" ", pressed.ToArray()) : "nothing") +
+                "Triggers  " + (psLabels ? "L2 " : "LT ") + (p.LT * 100 / 255) + (psLabels ? "%  R2 " : "%  RT ") + (p.RT * 100 / 255) + "%   ·   Pressed: " + (pressed.Count > 0 ? string.Join(" ", pressed.ToArray()) : "nothing") +
                 (pressed.Count == 0 && p.LT == 0 && p.RT == 0 ? "   ·   Rest: " + ld.ToString("0.00") + " / " + rd.ToString("0.00") : "");
         }
 
@@ -7615,9 +7809,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.6.2";
+        public const string Version = "1.7";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Polling rate and DPI buttons now only show what your mouse or keyboard actually supports, so a 1000 Hz device no longer shows 8K.\n\nOther keyboards: GearDeck recognises Wooting, Razer, Corsair, SteelSeries, Logitech, ASUS ROG and Keychron, and its button opens that maker's official app.";
+        public const string WhatsNew = "Razer and Logitech keyboards: GearDeck can now read and change their polling rate itself, with no other app needed. Only the rates your keyboard supports are shown.\n\nController test: button names now match your controller. PlayStation pads show Cross, Circle, Square, Triangle, L1/R1, L2/R2, Create and Options, and the DualSense Edge also shows its back buttons and Fn buttons when you press them.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
