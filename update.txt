@@ -1,7 +1,7 @@
-version=1.7
-notes=Razer and Logitech keyboards: GearDeck can now read and change their polling rate itself, with no other app needed. Only the rates your keyboard supports are shown. Controller test: button names now match your controller. PlayStation pads show Cross, Circle, Square, Triangle, L1/R1, L2/R2, Create and Options, and the DualSense Edge also shows its back buttons and Fn buttons when you press them.
-GearDeck.cs=825414cea5d42c3e5bb16855fdefe6b7e1ede2d7db87f8310dfd942657c6e53f
+version=1.7.1
+notes=GearDeck no longer sends you to other companies' apps. If your keyboard's polling rate can't be changed here, it now just says so. Logitech mice: the "Back to onboard memory" button is back on the DPI & Hz page.
+GearDeck.cs=2057951fb31f632e2ab41d4fa517fd8f707bce0c621484c0e3e5dafa5694a967
 GearDeck.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=825414cea5d42c3e5bb16855fdefe6b7e1ede2d7db87f8310dfd942657c6e53f
+MouseSettings.cs=2057951fb31f632e2ab41d4fa517fd8f707bce0c621484c0e3e5dafa5694a967
 MouseSettings.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
