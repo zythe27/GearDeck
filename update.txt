@@ -1,7 +1,7 @@
-version=1.7.5
-notes="Check for updates" is now at the top of the App page, where "Update installed copy" used to be.
-GearDeck.cs=92cdf193c8b20aa02590ff4b2c1a1aa56838a08f40a91ca3906052f083264710
+version=1.7.6
+notes=Razer mice: change DPI and polling rate (up to 8000 Hz) on the Mouse > DPI & Hz tab, wired or wireless. With more than one mouse plugged in, GearDeck now uses the one you are moving: the sidebar and the DPI & Hz tab follow it.
+GearDeck.cs=0e8aaeb182cbf1f6809f8f5532fd7606b6971a4edb57dd50c69b52c4ed2629da
 GearDeck.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=92cdf193c8b20aa02590ff4b2c1a1aa56838a08f40a91ca3906052f083264710
+MouseSettings.cs=0e8aaeb182cbf1f6809f8f5532fd7606b6971a4edb57dd50c69b52c4ed2629da
 MouseSettings.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
