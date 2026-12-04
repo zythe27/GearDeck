@@ -1,7 +1,7 @@
-version=1.5.1
-notes=Updates arrive faster: GearDeck now checks every hour, and "Check for updates" finds a new version the moment it is published.
-GearDeck.cs=df9e3535aa28cd98816b924d8497f82d839780365328523bb6089035a4c3d953
+version=1.5.2
+notes=Small fixes.
+GearDeck.cs=f707e7f2c711f10842be1363c157e00b13b54f097314456f75683a22d317333e
 GearDeck.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
 app.ico=f012c42f2f2a8a364623b4a52c1be1a5e86bc0052822c404e53667797edf041d
-MouseSettings.cs=df9e3535aa28cd98816b924d8497f82d839780365328523bb6089035a4c3d953
+MouseSettings.cs=f707e7f2c711f10842be1363c157e00b13b54f097314456f75683a22d317333e
 MouseSettings.ps1=52c218741ec1ff85ca995116d20e27fdc9c6c0d45e0bf9ec6d5120c73cb70722
