@@ -1801,6 +1801,514 @@ namespace MouseSettingsApp
         void SetRate(int hz);
     }
 
+    // GravaStar mice (Mercury M1, M2, X, X Air, X Pro), by cable or through their receiver.
+    // They keep every setting in a small memory: GearDeck reads and writes the polling rate and the DPI of the current
+    // DPI step there, the same places GravaStar's own software uses. 16-byte messages as report 8 on the 0xFF02 channel.
+    class GravaMouse : IMouseCtl, IDisposable
+    {
+        static readonly string[] Pids = { "f54b", "f575", "f548", "f577", "f576", "f549" };
+        static readonly string[] ModelNames = { "", "Mercury M1", "Mercury M2", "Mercury X Pro", "Mercury X", "Mercury X Air" };
+        static readonly int[] RateList = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+        static readonly int[] RateCodes = { 0x08, 0x04, 0x02, 0x01, 0x10, 0x20, 0x40 };
+
+        FileStream fs;
+        int inLen, outLen;
+        IAsyncResult pending;
+        byte[] pendingBuf;
+        int model, dpiMax = 26000, dpiBase = 26000;
+        List<int> rates = new List<int> { 125, 250, 500, 1000 };
+
+        public static bool IsModel(string pid) { return pid != null && Pids.Contains(pid.ToLowerInvariant()); }
+
+        public List<int> Rates { get { return rates; } }
+        public int DpiMin { get { return 50; } }
+        public int DpiMax { get { return dpiMax; } }
+        public bool HasDpi { get { return true; } }
+        public bool HasOnboardMemory { get { return false; } }
+        public bool InOnboardMode { get { return false; } }
+        public string Vendor { get { return "3554"; } }
+        public void UseOnboardMemory() { }
+
+        public static GravaMouse Open()
+        {
+            foreach (var path in Hid.Paths())
+            {
+                string l = path.ToLowerInvariant();
+                if (!l.Contains("vid_3554") || !Pids.Any(p => l.Contains("pid_" + p))) continue;
+                Hid.HIDP_CAPS caps;
+                try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
+                if (caps.UsagePage != 0xFF02 || caps.OutputReportByteLength < 17 || caps.InputReportByteLength < 17) continue;
+                var h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+                if (h.IsInvalid) { h.Dispose(); continue; }
+                var m = new GravaMouse { fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength };
+                try { if (m.Setup()) return m; } catch { }
+                m.Dispose();
+            }
+            return null;
+        }
+
+        // Asks which mouse it is. Only a GravaStar one (maker number 18) that is switched on is used.
+        bool Setup()
+        {
+            var rnd = new Random();
+            var id = Ask(0x01, 0, new byte[] { (byte)rnd.Next(256), (byte)rnd.Next(256), (byte)rnd.Next(256), (byte)rnd.Next(256), 0, 0, 0, 0 });
+            if (id == null || id[9] != 18) return false;
+            model = id[10];
+            int link = id[11];
+            if (model >= 3 && model <= 5) { dpiMax = 32000; dpiBase = 30000; }
+            int top = link == 1 ? 4000 : link == 4 ? 2000 : link == 5 || link == 3 ? 8000 : 1000;
+            rates = RateList.Where(r => r <= top).ToList();
+            var on = Ask(0x03, 0, null);
+            return on != null && on[5] == 1;
+        }
+
+        byte[] ReadOne(int timeoutMs)
+        {
+            if (pending == null)
+            {
+                pendingBuf = new byte[inLen];
+                pending = fs.BeginRead(pendingBuf, 0, pendingBuf.Length, null, null);
+            }
+            if (!pending.AsyncWaitHandle.WaitOne(Math.Max(0, timeoutMs))) return null;
+            int n;
+            try { n = fs.EndRead(pending); }
+            finally { pending = null; }
+            return n > 0 ? (byte[])pendingBuf.Clone() : null;
+        }
+
+        // One request; returns the 16-byte answer (or null). Byte 1 of the answer is 0 when it worked.
+        byte[] Ask(byte cmd, int addr, byte[] data)
+        {
+            var p = new byte[16];
+            p[0] = cmd;
+            p[2] = (byte)(addr >> 8); p[3] = (byte)(addr & 255);
+            int len = data == null ? 0 : Math.Min(10, data.Length);
+            p[4] = (byte)len;
+            if (len > 0) Array.Copy(data, 0, p, 5, len);
+            int sum = 0;
+            for (int i = 0; i < 15; i++) sum += p[i];
+            p[15] = (byte)((0x4D - sum) & 255);
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                while (ReadOne(0) != null) { }
+                var msg = new byte[outLen];
+                msg[0] = 8;
+                Array.Copy(p, 0, msg, 1, 16);
+                var w = fs.BeginWrite(msg, 0, msg.Length, null, null);
+                if (!w.AsyncWaitHandle.WaitOne(1000)) throw new TimeoutException("The mouse did not accept the message.");
+                fs.EndWrite(w);
+                int deadline = Environment.TickCount + 200;
+                while (true)
+                {
+                    int left = deadline - Environment.TickCount;
+                    if (left <= 0) break;
+                    var r = ReadOne(left);
+                    if (r == null) break;
+                    if (r.Length < 17 || r[0] != 8 || r[1] != cmd) continue;     // skip status reports the mouse sends by itself
+                    var a = new byte[16];
+                    Array.Copy(r, 1, a, 0, 16);
+                    if (cmd == 0x07 || cmd == 0x08) { if (a[2] != p[2] || a[3] != p[3]) continue; }
+                    return a[1] == 0 ? a : null;
+                }
+            }
+            return null;
+        }
+
+        byte[] Read(int addr, int len)
+        {
+            var a = Ask(0x08, addr, new byte[len]);
+            if (a == null) return null;
+            var d = new byte[len];
+            Array.Copy(a, 5, d, 0, len);
+            return d;
+        }
+
+        bool WriteAndCheck(int addr, byte[] data)
+        {
+            if (Ask(0x07, addr, data) == null) return false;
+            var back = Read(addr, data.Length);
+            return back != null && back.SequenceEqual(data);
+        }
+
+        public int GetRate()
+        {
+            var d = Read(0, 2);
+            if (d == null || (d[0] + d[1]) % 256 != 0x55) return 0;
+            int i = Array.IndexOf(RateCodes, (int)d[0]);
+            return i < 0 ? 0 : RateList[i];
+        }
+
+        public void SetRate(int hz)
+        {
+            int i = Array.IndexOf(RateList, hz);
+            if (i < 0 || !rates.Contains(hz)) throw new ArgumentException("This mouse doesn't do " + hz + " Hz.");
+            if (!WriteAndCheck(0, new byte[] { (byte)RateCodes[i], (byte)(0x55 - RateCodes[i]) }))
+                throw new TimeoutException("The mouse didn't take it. If GravaStar's software is open, close it and try again.");
+        }
+
+        public int SnapDpi(int dpi)
+        {
+            dpi = Math.Max(DpiMin, Math.Min(DpiMax, dpi));
+            int step = dpi > dpiBase ? 100 : 50;
+            return Math.Max(DpiMin, Math.Min(DpiMax, (dpi + step / 2) / step * step));
+        }
+
+        int Stage()
+        {
+            var s = Read(4, 2);
+            if (s == null || (s[0] + s[1]) % 256 != 0x55 || s[0] > 7) return -1;
+            return s[0];
+        }
+
+        public int GetDpi()
+        {
+            int st = Stage();
+            if (st < 0) return 0;
+            var d = Read(12 + 4 * st, 4);
+            if (d == null || (d[0] + d[1] + d[2] + d[3]) % 256 != 0x55) return 0;
+            int raw = d[0] | (d[2] >> 2 & 3) << 8;
+            return (raw + 1) * ((d[2] & 1) != 0 ? 100 : 50);
+        }
+
+        public void SetDpi(int dpi)
+        {
+            dpi = SnapDpi(dpi);
+            int st = Stage();
+            if (st < 0) throw new TimeoutException("The mouse didn't answer.");
+            bool twice = dpi > dpiBase;
+            int raw = dpi / (twice ? 100 : 50) - 1;
+            byte lo = (byte)(raw & 255);
+            byte ext = (byte)((raw >> 8 & 3) << 2 | (raw >> 8 & 3) << 6 | (twice ? 0x11 : 0));
+            byte chk = (byte)((0x55 - lo - lo - ext) & 255);
+            if (!WriteAndCheck(12 + 4 * st, new byte[] { lo, lo, ext, chk }))
+                throw new TimeoutException("The mouse didn't take it. If GravaStar's software is open, close it and try again.");
+        }
+
+        public override string ToString() { return "GravaStar " + (model > 0 && model < ModelNames.Length ? ModelNames[model] : "mouse"); }
+
+        public void Dispose() { try { fs.Dispose(); } catch { } }
+    }
+
+    // ------------------------------------------------------------------ Network adapters
+    // Reads every real (physical) Ethernet and Wi-Fi adapter with Windows' own NetAdapter commands, picks the best
+    // value for gaming from what that adapter's driver offers, and changes them with one Windows OK (admin).
+    class NetProp
+    {
+        public string Display, Keyword, Value, Reg, DefReg = "", DefDisp = "";
+        public string[] ValidDisp = new string[0], ValidReg = new string[0];
+        public long Min = -1, Max = -1, Step = 1;
+    }
+
+    class NetAdapter
+    {
+        public string Name, Desc, Media, Status, Speed;
+        public bool WiFi;
+        public List<NetProp> Props = new List<NetProp>();
+        public bool Up { get { return string.Equals(Status, "Up", StringComparison.OrdinalIgnoreCase); } }
+        public string Kind { get { return WiFi ? "Wi-Fi" : "Ethernet"; } }
+    }
+
+    class NetChange
+    {
+        public NetAdapter Adapter;
+        public NetProp Prop;
+        public string ToDisp, ToReg, Why;
+    }
+
+    static class NetTuner
+    {
+        static string BackupFile { get { return Path.Combine(Store.DataDir, "network_backup.txt"); } }
+
+        // ---- reading
+        public static List<NetAdapter> Read()
+        {
+            const string script =
+                "$ErrorActionPreference = 'SilentlyContinue'\r\n" +
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8\r\n" +
+                "function C($s) { if ($s -eq $null) { '' } else { ([string]$s) -replace \"[`t`r`n|]\", ' ' } }\r\n" +
+                "$all = @(Get-NetAdapterAdvancedProperty -AllProperties)\r\n" +
+                "foreach ($a in Get-NetAdapter -Physical) {\r\n" +
+                "  'A' + \"`t\" + (C $a.Name) + \"`t\" + (C $a.InterfaceDescription) + \"`t\" + (C $a.PhysicalMediaType) + \"`t\" + (C $a.Status) + \"`t\" + (C $a.LinkSpeed)\r\n" +
+                "  foreach ($p in ($all | Where-Object { $_.Name -eq $a.Name -and $_.RegistryKeyword })) {\r\n" +
+                "    'P' + \"`t\" + (C $p.DisplayName) + \"`t\" + (C $p.RegistryKeyword) + \"`t\" + (C $p.DisplayValue) + \"`t\" + (C (@($p.RegistryValue) -join ',')) + \"`t\" +\r\n" +
+                "      ((@($p.ValidDisplayValues) | ForEach-Object { C $_ }) -join '|') + \"`t\" + ((@($p.ValidRegistryValues) | ForEach-Object { C $_ }) -join '|') + \"`t\" +\r\n" +
+                "      (C $p.NumericParameterMinValue) + \"`t\" + (C $p.NumericParameterMaxValue) + \"`t\" + (C $p.NumericParameterStepValue) + \"`t\" +\r\n" +
+                "      (C (@($p.DefaultRegistryValue) -join ',')) + \"`t\" + (C $p.DefaultDisplayValue)\r\n" +
+                "  }\r\n" +
+                "}\r\n";
+            var list = new List<NetAdapter>();
+            string output = RunHidden(script, 45000);
+            if (output == null) return null;
+            NetAdapter cur = null;
+            foreach (var raw in output.Split('\n'))
+            {
+                var f = raw.TrimEnd('\r').Split('\t');
+                if (f[0] == "A" && f.Length >= 6)
+                {
+                    string media = f[3];
+                    bool wifi = Regex.IsMatch(media, "802\\.11|wireless", RegexOptions.IgnoreCase);
+                    bool eth = Regex.IsMatch(media, "802\\.3", RegexOptions.IgnoreCase);
+                    cur = wifi || eth ? new NetAdapter { Name = f[1], Desc = f[2], Media = media, Status = f[4], Speed = f[5], WiFi = wifi } : null;
+                    if (cur != null) list.Add(cur);
+                }
+                else if (f[0] == "P" && f.Length >= 10 && cur != null)
+                {
+                    var p = new NetProp { Display = f[1], Keyword = f[2], Value = f[3], Reg = f[4] };
+                    if (f[5].Length > 0) p.ValidDisp = f[5].Split('|');
+                    if (f[6].Length > 0) p.ValidReg = f[6].Split('|');
+                    long n;
+                    if (long.TryParse(f[7], out n)) p.Min = n;
+                    if (long.TryParse(f[8], out n)) p.Max = n;
+                    if (long.TryParse(f[9], out n) && n > 0) p.Step = n;
+                    if (f.Length >= 12) { p.DefReg = f[10]; p.DefDisp = f[11]; }
+                    cur.Props.Add(p);
+                }
+            }
+            return list;
+        }
+
+        // Runs a PowerShell script with no window and returns what it printed (null when it couldn't run).
+        static string RunHidden(string script, int timeoutMs)
+        {
+            var psi = new ProcessStartInfo(Store.PowerShellExe, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script)))
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8
+            };
+            using (var p = Process.Start(psi))
+            {
+                p.ErrorDataReceived += delegate { };
+                p.BeginErrorReadLine();
+                var read = p.StandardOutput.ReadToEndAsync();
+                if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } return null; }
+                return read.Wait(5000) ? read.Result : null;
+            }
+        }
+
+        // ---- choosing
+        // keywords (Windows' standard names, then makers' own), or the name the driver shows; what to pick; why.
+        class Rule
+        {
+            public string[] Keys; public Regex Name; public Regex Want; public bool Eth, Wifi, Biggest; public string Why;
+        }
+        static Rule R(string keys, string name, string want, bool eth, bool wifi, string why)
+        {
+            return new Rule
+            {
+                Keys = keys.Length == 0 ? new string[0] : keys.Split(','),
+                Name = name == null ? null : new Regex(name, RegexOptions.IgnoreCase),
+                Want = want == null ? null : new Regex(want, RegexOptions.IgnoreCase),
+                Eth = eth, Wifi = wifi, Biggest = want == null, Why = why
+            };
+        }
+        const string Off = @"^(\d+\.\s*)?(disabled?|off)$", On = @"^(\d+\.\s*)?(enabled?|on)$";
+        static readonly Rule[] Rules =
+        {
+            // power saving: saves a little power, but slows the link down or wakes it up late
+            R("*EEE,EEELinkAdvertisement", @"^energy[- ]efficient ethernet$", Off, true, false, "Energy saving that adds tiny delays when traffic starts."),
+            R("AdvancedEEE", @"^advanced eee$", Off, true, false, "Extra energy saving that adds delay."),
+            R("EnableGreenEthernet", @"^green ethernet$", Off, true, false, "Lowers power on short cables; can cause lag spikes."),
+            R("GigaLite", @"^giga(bit)? lite$", Off, true, false, "Drops the link to a slower speed to save power."),
+            R("PowerSavingMode,AutoPowerSaveModeEnabled", @"^power saving mode$", Off, true, false, "Puts the adapter to sleep between packets."),
+            R("*SelectiveSuspend", @"^selective suspend$", Off, true, true, "Lets Windows suspend the adapter when idle."),
+            R("ReduceSpeedOnPowerDown", @"^reduce speed on power down$", Off, true, false, "Slows the link when the PC idles."),
+            R("ULPMode", @"^ultra low power mode$", Off, true, false, "Deep power saving that adds wake-up delay."),
+            R("EnableConnectedPowerGating", @"power gating", Off, true, false, "Turns parts of the adapter off between packets."),
+            R("LowPowerEnable", @"^power saving$", Off, false, true, "Wi-Fi power saving: the adapter naps between packets."),
+            R("UAPSDSupport", @"u-?apsd", Off, false, true, "Wi-Fi power saving mode that delays packets."),
+            R("MIMOPowerSaveMode", @"mimo power save", @"no smps", false, true, "Keeps every antenna on for the best signal."),
+            // speed: send packets the moment they're ready
+            R("*InterruptModeration", @"^interrupt moderation$", Off, true, true, "Holds packets to batch them; off means lower ping."),
+            R("ITR", @"^interrupt moderation rate$", @"^off$", true, false, "Holds packets to batch them; off means lower ping."),
+            R("*FlowControl", @"^flow control$", Off, true, false, "Can pause traffic when the network is busy."),
+            R("*LsoV1IPv4,*LsoV2IPv4,*LsoV2IPv6", @"^large send offload", Off, true, true, "Bundles big sends; can add delay to game packets."),
+            R("AdaptiveIFS", @"adaptive inter-?frame", Off, true, false, "Adds gaps between packets."),
+            R("*PacketCoalescing", @"packet coalescing", Off, true, true, "Holds packets to batch them."),
+            R("*RSS", @"^receive side scaling$", On, true, true, "Spreads network work over several CPU cores."),
+            R("*IPChecksumOffloadIPv4,*TCPChecksumOffloadIPv4,*TCPChecksumOffloadIPv6,*UDPChecksumOffloadIPv4,*UDPChecksumOffloadIPv6", @"checksum offload", @"rx\s*&\s*tx enabled", true, true, "Lets the adapter check packets instead of the CPU."),
+            R("*ReceiveBuffers", @"^receive buffers$", null, true, true, "More room for incoming packets, so none get dropped."),
+            R("*TransmitBuffers", @"^transmit buffers$", null, true, true, "More room for outgoing packets, so none get dropped."),
+            R("*SpeedDuplex", @"^speed (&|and) duplex$", @"^auto ?negotiation$|^auto$", true, false, "Connects at the fastest speed your router supports."),
+            // Wi-Fi signal
+            R("RoamAggressiveness,RoamIndicateTh", @"roam(ing)? (aggressiveness|sensitivity)", @"lowest", false, true, "Stops the adapter hunting for other access points mid-game."),
+            R("ThroughputBoosterEnabled", @"throughput booster", On, false, true, "Sends Wi-Fi packets in bursts for more speed."),
+            R("TxPowerLevel,TransmitPower", @"transmit power", @"highest|^(\d+\.\s*)?100", false, true, "Strongest signal to your router."),
+        };
+
+        static Rule RuleFor(NetAdapter a, NetProp p)
+        {
+            return Rules.FirstOrDefault(r => (a.WiFi ? r.Wifi : r.Eth) &&
+                (r.Keys.Any(k => string.Equals(k, p.Keyword, StringComparison.OrdinalIgnoreCase)) || (r.Name != null && r.Name.IsMatch(p.Display))));
+        }
+
+        // The settings GearDeck tunes that aren't at the driver's own default (what Windows sets up out of the box).
+        public static List<NetChange> Defaults(NetAdapter a)
+        {
+            var list = new List<NetChange>();
+            foreach (var p in a.Props)
+                if (RuleFor(a, p) != null && p.DefReg.Length > 0 && !string.Equals(p.Reg, p.DefReg, StringComparison.OrdinalIgnoreCase))
+                    list.Add(new NetChange { Adapter = a, Prop = p, ToReg = p.DefReg, ToDisp = p.DefDisp.Length > 0 ? p.DefDisp : p.DefReg, Why = "Driver default" });
+            return list;
+        }
+
+        // The changes for one adapter, picked from what its own driver offers. Settings already right aren't listed.
+        public static List<NetChange> Plan(NetAdapter a, out int alreadyGood)
+        {
+            alreadyGood = 0;
+            var changes = new List<NetChange>();
+            foreach (var p in a.Props)
+            {
+                var rule = RuleFor(a, p);
+                if (rule == null) continue;
+                string toDisp = null, toReg = null;
+                if (rule.Biggest)
+                {
+                    if (p.ValidReg.Length == 0 && p.Max > 0) { toReg = p.Max.ToString(); toDisp = toReg; }
+                    else
+                    {
+                        long best = -1; int bi = -1, n = Math.Min(p.ValidDisp.Length, p.ValidReg.Length);
+                        for (int i = 0; i < n; i++) { long v; if (long.TryParse(p.ValidReg[i], out v) && v > best) { best = v; bi = i; } }
+                        if (bi >= 0) { toReg = p.ValidReg[bi]; toDisp = p.ValidDisp[bi]; }
+                    }
+                }
+                else
+                {
+                    int n = Math.Min(p.ValidDisp.Length, p.ValidReg.Length);
+                    for (int i = 0; i < n; i++)
+                        if (rule.Want.IsMatch(p.ValidDisp[i].Trim())) { toReg = p.ValidReg[i]; toDisp = p.ValidDisp[i]; break; }
+                }
+                if (toReg == null) continue;                        // this driver has no such choice
+                if (string.Equals(p.Reg, toReg, StringComparison.OrdinalIgnoreCase)) { alreadyGood++; continue; }
+                changes.Add(new NetChange { Adapter = a, Prop = p, ToDisp = toDisp, ToReg = toReg, Why = rule.Why });
+            }
+            return changes;
+        }
+
+        // ---- changing
+        static string Q(string s) { return "'" + (s ?? "").Replace("'", "''") + "'"; }
+
+        // Sets the values (one Windows OK), then restarts each changed adapter once. Returns null when it ran, or why not.
+        // Only these can be in a job: an adapter name, a setting's keyword and a value, all plain text.
+        static readonly Regex SafeName = new Regex(@"^[\w\-. ()#]{1,80}$"), SafeKey = new Regex(@"^\*?[A-Za-z0-9_]{1,64}$"), SafeValue = new Regex(@"^[\w\-., ]{0,64}$");
+
+        static string ScriptFor(List<string[]> sets)
+        {
+            var sb = new StringBuilder("$ErrorActionPreference = 'Continue'\r\n");
+            var names = new List<string>();
+            foreach (var s in sets)
+            {
+                sb.Append("Set-NetAdapterAdvancedProperty -Name " + Q(s[0]) + " -RegistryKeyword " + Q(s[1]) + " -RegistryValue " + Q(s[2]) + " -NoRestart\r\n");
+                if (!names.Contains(s[0])) names.Add(s[0]);
+            }
+            foreach (var n in names) sb.Append("Restart-NetAdapter -Name " + Q(n) + " -Confirm:$false\r\n");
+            sb.Append("exit 0\r\n");
+            return sb.ToString();
+        }
+
+        static List<string[]> ParseJob(string job)
+        {
+            var sets = new List<string[]>();
+            foreach (var line in job.Split('\n'))
+            {
+                if (line.Length == 0) continue;
+                var f = line.Split('\t');
+                if (f.Length != 3 || !SafeName.IsMatch(f[0]) || !SafeKey.IsMatch(f[1]) || !SafeValue.IsMatch(f[2])) return null;
+                sets.Add(f);
+            }
+            return sets;
+        }
+
+        // Runs inside the admin copy of GearDeck: checks the job again, then changes the settings with no window.
+        public static int RunAdminJob(string b64)
+        {
+            try
+            {
+                var sets = ParseJob(Encoding.UTF8.GetString(Convert.FromBase64String(b64)));
+                if (sets == null || sets.Count == 0 || sets.Count > 200) return 2;
+                var psi = new ProcessStartInfo(Store.PowerShellExe, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(ScriptFor(sets))))
+                { UseShellExecute = false, CreateNoWindow = true };
+                using (var p = Process.Start(psi)) return p.WaitForExit(85000) ? 0 : 3;
+            }
+            catch { return 1; }
+        }
+
+        public static string Apply(IEnumerable<KeyValuePair<NetAdapter, NetProp>> what, Func<NetProp, string> value)
+        {
+            var sets = what.Select(kv => new[] { kv.Key.Name, kv.Value.Keyword, value(kv.Value) }).ToList();
+            if (sets.Count == 0) return null;
+            var bad = sets.FirstOrDefault(s => !SafeName.IsMatch(s[0]) || !SafeKey.IsMatch(s[1]) || !SafeValue.IsMatch(s[2]));
+            if (bad != null) return "GearDeck can't change \"" + bad[1] + "\" on \"" + bad[0] + "\" (unusual name).";
+            // The installed GearDeck.exe asks Windows itself (the prompt says GearDeck) and works with no window.
+            string self = null;
+            try { self = Process.GetCurrentProcess().MainModule.FileName; } catch { }
+            if (self != null && Path.GetFileName(self).Equals("GearDeck.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                string job = Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join("\n", sets.Select(s => string.Join("\t", s)))));
+                try
+                {
+                    var psi = new ProcessStartInfo(self, "--admin-net=" + job) { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
+                    using (var p = Process.Start(psi))
+                        if (!p.WaitForExit(90000)) return "Windows took too long. Click Check again in a minute.";
+                    return null;
+                }
+                catch (System.ComponentModel.Win32Exception) { return "Cancelled. Windows needs your OK to change network settings."; }
+            }
+            string psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(ScriptFor(sets)));
+            string conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
+            bool headless = File.Exists(conhost) && Environment.OSVersion.Version.Build >= 17763;
+            try
+            {
+                var psi = headless ? new ProcessStartInfo(conhost, "--headless \"" + Store.PowerShellExe + "\" " + psArgs)
+                                   : new ProcessStartInfo(Store.PowerShellExe, psArgs);
+                psi.Verb = "runas"; psi.UseShellExecute = true; psi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (var p = Process.Start(psi))
+                    if (!p.WaitForExit(90000)) return "Windows took too long. Click Check again in a minute.";
+            }
+            catch (System.ComponentModel.Win32Exception) { return "Cancelled. Windows needs your OK to change network settings."; }
+            return null;
+        }
+
+        // ---- undo: the values from before GearDeck first changed each setting
+        public static Dictionary<string, string> LoadBackup()
+        {
+            var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (File.Exists(BackupFile))
+                    foreach (var line in File.ReadAllLines(BackupFile))
+                    {
+                        var f = line.Split('\t');
+                        if (f.Length == 3 && !d.ContainsKey(f[0] + "\t" + f[1])) d[f[0] + "\t" + f[1]] = f[2];
+                    }
+            }
+            catch { }
+            return d;
+        }
+
+        static string SkipFile { get { return Path.Combine(Store.DataDir, "network_skip.txt"); } }
+
+        // Settings you unticked: Optimize leaves them alone, on every adapter, until you tick them again.
+        public static HashSet<string> LoadSkips()
+        {
+            var s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try { if (File.Exists(SkipFile)) foreach (var l in File.ReadAllLines(SkipFile)) if (l.Trim().Length > 0) s.Add(l.Trim()); } catch { }
+            return s;
+        }
+
+        public static void SaveSkips(HashSet<string> s)
+        {
+            Directory.CreateDirectory(Store.DataDir);
+            File.WriteAllLines(SkipFile, s.OrderBy(x => x).ToArray());
+        }
+
+        public static void SaveBackup(Dictionary<string, string> d)
+        {
+            Directory.CreateDirectory(Store.DataDir);
+            if (d.Count == 0) { if (File.Exists(BackupFile)) File.Delete(BackupFile); return; }
+            File.WriteAllLines(BackupFile, d.Select(kv => kv.Key + "\t" + kv.Value).ToArray());
+        }
+    }
+
     // Razer mice, wired or wireless: the 90-byte command reports Razer Synapse uses (as documented by OpenRazer).
     // Works on any Razer mouse that answers them; the model list only adds its top DPI.
     class RazerMouse : IMouseCtl, IDisposable
@@ -1812,6 +2320,8 @@ namespace MouseSettingsApp
         // (github.com/openrazer/openrazer, daemon/openrazer_daemon/hardware/mouse.py), 120 models.
         // A mouse that isn't listed still works, with a top of 30000 DPI (it refuses what it can't do).
         class Model { public int Dpi; public string Name; public Model(int dpi, string name) { Dpi = dpi; Name = name; } }
+        // Used to tell a Razer mouse's keyboard part (for its macro buttons) from a real keyboard.
+        public static bool IsModel(string pid) { return pid != null && Models.ContainsKey(pid.ToLowerInvariant()); }
         static readonly Dictionary<string, Model> Models = new Dictionary<string, Model>
         {
             { "008a", new Model(8500, "Viper Mini") },
@@ -2088,33 +2598,93 @@ namespace MouseSettingsApp
         public void Dispose() { if (h != null) h.Dispose(); }
     }
 
-    // GravaStar keyboards (Mercury V75 and similar): talks the same way GravaStar's web software does.
-    // Messages: [0x5C, length, 0, checksum, data...] padded to 64 bytes on the 0xFFA0 channel.
+    // GravaStar magnetic keyboards (Mercury V60 / V75 / V75 Pro / V75 Lite and the rest of the HE range).
+    // Two ways in, both from GravaStar's own web software:
+    //  - the 0xFFA0 channel: [0x5C, length, 0, checksum, data...] padded to 64 bytes (V75 family)
+    //  - the 0xFFB0 "v2" channel: [category, command, args...] in 64 bytes, answers echo the first bytes (V60 Pro and newer)
     class GravaKeyboard : IDisposable
     {
-        public static readonly int[] Rates = { 8000, 4000, 2000, 1000, 500, 250, 125 };   // the keyboard's own numbering: 0..6
-        internal static readonly string[] Ids = { "vid_1ca2&pid_2201", "vid_1ca5&pid_2201", "vid_1ca5&pid_2202", "vid_31e3&pid_1320" };
+        public static readonly int[] Rates = { 8000, 4000, 2000, 1000, 500, 250, 125 };   // the keyboard's own numbering: 0..6 (both channels)
+        // Product ids GravaStar's web software lists for its magnetic keyboards (the four first ones were found here before).
+        static readonly int[] HePids = { 11272, 11273, 11282, 11275, 11276, 11288, 11289, 11296, 11297, 11290, 11291, 11292, 11293,
+                                         11274, 11278, 11277, 4896, 11283, 11284, 11305, 11306, 11300, 11298 };
+        internal static readonly string[] Ids = new[] { "vid_1ca2&pid_2201", "vid_1ca5&pid_2201", "vid_1ca5&pid_2202", "vid_31e3&pid_1320" }
+            .Concat(new[] { "1ca2", "1ca5", "1ca6", "31e3" }.SelectMany(v => HePids.Select(p => "vid_" + v + "&pid_" + p.ToString("x4"))))
+            .Distinct().ToArray();
         const byte RateCommand = 80;
 
         FileStream fs;
         int inLen, outLen;
         IAsyncResult pending;
         byte[] pendingBuf;
+        bool v2;                 // talks on the 0xFFB0 channel
+        int[,] v2Keys;           // v2: key codes by [row, col], read once
+
+        public bool IsV2 { get { return v2; } }
 
         public static GravaKeyboard Open()
         {
+            GravaKeyboard later = null;      // a v2 channel, used only when there is no 0xFFA0 one
             foreach (var path in Hid.Paths())
             {
                 string p = path.ToLowerInvariant();
                 if (!Ids.Any(id => p.Contains(id))) continue;
                 Hid.HIDP_CAPS caps;
                 try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
-                if (caps.UsagePage != 0xFFA0 || caps.Usage != 1 || caps.OutputReportByteLength < 33) continue;
+                bool old = caps.UsagePage == 0xFFA0 && caps.Usage == 1 && caps.OutputReportByteLength >= 33;
+                bool two = caps.UsagePage == 0xFFB0 && caps.Usage == 1 && caps.OutputReportByteLength >= 33 && caps.InputReportByteLength >= 33;
+                if (!old && (!two || later != null)) continue;
                 var h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
                 if (h.IsInvalid) { h.Dispose(); continue; }
-                return new GravaKeyboard { fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength };
+                var k = new GravaKeyboard { fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength, v2 = two && !old };
+                if (old) { if (later != null) later.Dispose(); return k; }
+                // Only keep a v2 channel that answers the "which protocol" question.
+                byte[] r = null;
+                try { r = k.Ask(new byte[] { 1, 1 }, 2, 600); } catch { }
+                if (r != null) later = k; else k.Dispose();
+            }
+            return later;
+        }
+
+        // ---- v2 channel: one request, the answer whose first `match` bytes repeat it (64 bytes, without the report id).
+        byte[] Ask(byte[] req, int match, int timeoutMs = 600)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                while (ReadOne(0) != null) { }
+                var msg = new byte[outLen];
+                Array.Copy(req, 0, msg, 1, Math.Min(req.Length, outLen - 1));
+                var w = fs.BeginWrite(msg, 0, msg.Length, null, null);
+                if (!w.AsyncWaitHandle.WaitOne(1000)) throw new TimeoutException("The keyboard did not accept the message.");
+                fs.EndWrite(w);
+                int deadline = Environment.TickCount + timeoutMs;
+                while (true)
+                {
+                    int left = deadline - Environment.TickCount;
+                    if (left <= 0) break;
+                    var r = ReadOne(left);
+                    if (r == null) break;
+                    if (r.Length < 1 + Math.Max(match, 27)) continue;
+                    bool same = true;
+                    for (int i = 0; i < match && i < req.Length; i++) if (r[1 + i] != req[i]) { same = false; break; }
+                    if (same) { var d = new byte[r.Length - 1]; Array.Copy(r, 1, d, 0, d.Length); return d; }
+                }
             }
             return null;
+        }
+
+        static int U16(byte[] d, int i) { return d[i + 1] << 8 | d[i]; }
+
+        // v2: where a key code sits, as (row, col); false when it isn't on the keyboard.
+        bool V2Find(int key, out int row, out int col)
+        {
+            row = col = -1;
+            if (v2Keys == null) v2Keys = KeyMatrix();
+            if (v2Keys == null) return false;
+            for (int r = 0; r < 6; r++)
+                for (int c = 0; c < 21; c++)
+                    if (v2Keys[r, c] == key) { row = r; col = c; return true; }
+            return false;
         }
 
         // Layout slots for per-key values (GravaStar numbering)
@@ -2182,6 +2752,11 @@ namespace MouseSettingsApp
         // ---- polling rate
         public int GetRate()
         {
+            if (v2)
+            {
+                var d = Ask(new byte[] { 2, 5, 1 }, 2);
+                return d != null && d[3] < Rates.Length ? Rates[d[3]] : 0;
+            }
             var p = Exchange(0, new byte[] { RateCommand, 255, 255 });
             if (p != null && p.Length > 2 && p[1] == RateCommand && p[2] < Rates.Length) return Rates[p[2]];
             return 0;
@@ -2192,8 +2767,70 @@ namespace MouseSettingsApp
         {
             int idx = Array.IndexOf(Rates, hz);
             if (idx < 0) throw new ArgumentException("Unsupported rate");
+            if (v2)
+            {
+                // It may restart before it answers, so no answer is fine here.
+                try { Ask(new byte[] { 2, 5, 2, (byte)idx }, 2, 800); } catch (IOException) { }
+                return;
+            }
             Write(0, new byte[] { RateCommand, (byte)idx, 255, 255 });
             ReadOne(300);
+        }
+
+        // ---- key response, by key code (the same on both channels for the pages that use it)
+        // rapid: rapid trigger on; act: actuation point; rtp / rtr: rapid trigger press / release distance. All in micrometres.
+        public bool ReadKeyResponse(int key, out bool rapid, out int act, out int rtp, out int rtr)
+        {
+            rapid = false; act = rtp = rtr = -1;
+            if (!v2)
+            {
+                int mode = GetKeyValue(key, SlotMode);
+                act = GetKeyValue(key, SlotActuation);
+                rtp = GetKeyValue(key, SlotRtPress);
+                rtr = GetKeyValue(key, SlotRtRelease);
+                rapid = mode >= 0 && (mode >> 4 & 15) == ModeRapid;
+                return mode >= 0 && act >= 0;
+            }
+            int row, col;
+            if (!V2Find(key, out row, out col)) return false;
+            var d = Ask(new byte[] { 4, 1, (byte)row, (byte)col }, 4);
+            if (d == null) return false;
+            rapid = d[4] == 1;
+            act = rapid && U16(d, 9) > 0 ? U16(d, 9) : U16(d, 5);
+            rtp = U16(d, 11); rtr = U16(d, 13);
+            return true;
+        }
+
+        public bool WriteKeyResponse(int key, bool rapid, int act, int rtp, int rtr)
+        {
+            if (!v2)
+            {
+                int mode = GetKeyValue(key, SlotMode);
+                if (mode < 0) return false;
+                int newMode = ((rapid ? ModeRapid : ModeSingle) << 4) | (mode & 15);
+                bool ok = SetKeyValue(key, SlotMode, newMode) && SetKeyValue(key, SlotActuation, act);
+                if (ok && rapid) ok = SetKeyValue(key, SlotRtPress, rtp) && SetKeyValue(key, SlotRtRelease, rtr);
+                return ok;
+            }
+            int row, col;
+            if (!V2Find(key, out row, out col)) return false;
+            var d = Ask(new byte[] { 4, 1, (byte)row, (byte)col }, 4);
+            if (d == null) return false;
+            // Keep everything the keyboard sent (dead zones, switch details) and change only these fields.
+            var w = new byte[27];
+            Array.Copy(d, 0, w, 0, 27);
+            w[0] = 4; w[1] = 2; w[2] = (byte)row; w[3] = (byte)col;
+            w[4] = (byte)(rapid ? 1 : 0);
+            w[5] = (byte)(act & 255); w[6] = (byte)(act >> 8);
+            if (rapid)
+            {
+                w[9] = (byte)(act & 255); w[10] = (byte)(act >> 8);
+                w[11] = (byte)(rtp & 255); w[12] = (byte)(rtp >> 8);
+                w[13] = (byte)(rtr & 255); w[14] = (byte)(rtr >> 8);
+            }
+            if (Ask(w, 4) == null) return false;
+            var back = Ask(new byte[] { 4, 1, (byte)row, (byte)col }, 4);
+            return back != null && back[4] == w[4] && U16(back, 5) == act && (!rapid || (U16(back, 11) == rtp && U16(back, 13) == rtr));
         }
 
         // ---- key travel
@@ -2201,6 +2838,20 @@ namespace MouseSettingsApp
         public bool GetTravelRange(out int stepUm, out int minUm, out int maxUm)
         {
             stepUm = 100; minUm = 100; maxUm = 4000;
+            if (v2)
+            {
+                var g = Ask(new byte[] { 2, 12, 0 }, 2);
+                if (g != null && g[3] > 0) { stepUm = g[3]; minUm = Math.Max((int)g[3], 100); }
+                // GravaStar's UFO switch (id 13232) goes 3.5 mm, the others 3.4 mm; the W key tells which this one has.
+                int row, col;
+                maxUm = 3400;
+                if (V2Find(26, out row, out col))
+                {
+                    var d = Ask(new byte[] { 4, 1, (byte)row, (byte)col }, 4);
+                    if (d != null && U16(d, 21) == 13232) maxUm = 3500;
+                }
+                return g != null;
+            }
             var p = Exchange(0, new byte[] { 37, 255, 255 });
             if (p == null || p.Length < 7 || p[1] != 37) return false;
             stepUm = Math.Max(1, (int)p[2]);
@@ -2213,6 +2864,23 @@ namespace MouseSettingsApp
         public int[,] KeyMatrix()
         {
             var m = new int[6, 21];
+            if (v2)
+            {
+                if (v2Keys != null) return (int[,])v2Keys.Clone();
+                // Base layer, one row at a time: 21 codes from byte 4. 0x00xx = the key's usage code, 0xF101 = Fn.
+                for (int r = 0; r < 6; r++)
+                {
+                    var d = Ask(new byte[] { 3, 1, 0, (byte)r }, 4);
+                    if (d == null) return null;
+                    for (int c = 0; c < 21; c++)
+                    {
+                        int code = U16(d, 4 + 2 * c);
+                        m[r, c] = code == 0xF101 ? 1 : (code >> 8) == 0 && code > 3 ? code : 0;
+                    }
+                }
+                v2Keys = (int[,])m.Clone();
+                return m;
+            }
             for (int pair = 0; pair < 3; pair++)
             {
                 var p = Exchange(43, new byte[] { 0, (byte)(pair * 2), (byte)(pair * 2 + 1) });
@@ -2244,6 +2912,16 @@ namespace MouseSettingsApp
         public int[,] Travels()
         {
             var m = new int[6, 21];
+            if (v2)
+            {
+                for (int r = 0; r < 6; r++)
+                {
+                    var d = Ask(new byte[] { 4, 3, 1, (byte)r }, 4, 300);
+                    if (d == null) return null;
+                    for (int c = 0; c < 21; c++) m[r, c] = U16(d, 4 + 2 * c);
+                }
+                return m;
+            }
             for (int part = 1; part <= 2; part++)
             {
                 var p = Exchange(18, new byte[] { 2, (byte)part, 255, 255 }, 3, 500);
@@ -2261,8 +2939,30 @@ namespace MouseSettingsApp
         // ---- lighting (key backlight = region 0)
         // Layout: [0]=read/write, [1]=region, [2..37]=9 colors as B,G,R,255, [38]=selected color,
         // [39]=flags (1 on, 2 direction), [40]=brightness 0-4, [41]=effect 0-15, [42]=speed 0-4, [43]=sleep
+        // v2 keyboards keep 8 colors and 0-100 brightness / speed: they are shown in the same layout
+        // (the 9th color is unused, brightness and speed in steps of 25).
         public byte[] GetLighting()
         {
+            if (v2)
+            {
+                var b = Ask(new byte[] { 5, 1, 0, 0 }, 4);
+                var c = Ask(new byte[] { 5, 1, 0, 1 }, 4);
+                if (b == null || c == null) return null;
+                var l = new byte[44];
+                for (int i = 0; i < 9; i++)
+                {
+                    int o = 2 + i * 4;
+                    if (i < 8) { l[o] = c[4 + 4 * i]; l[o + 1] = c[5 + 4 * i]; l[o + 2] = c[6 + 4 * i]; }
+                    else l[o] = l[o + 1] = l[o + 2] = 255;
+                    l[o + 3] = 255;
+                }
+                l[38] = (byte)Math.Min(7, (int)b[9]);
+                l[39] = (byte)((b[4] != 0 ? 1 : 0) | (b[8] != 0 ? 2 : 0));
+                l[40] = (byte)Math.Min(4, (b[6] + 12) / 25);
+                l[41] = (byte)Math.Min(15, (int)b[5]);
+                l[42] = (byte)Math.Min(4, (b[7] + 12) / 25);
+                return l;
+            }
             var p = Exchange(46, new byte[] { 0, 0 });
             if (p == null || p.Length < 44) return null;
             return p.Take(44).ToArray();
@@ -2270,6 +2970,19 @@ namespace MouseSettingsApp
 
         public bool SetLighting(byte[] light)
         {
+            if (v2)
+            {
+                var pal = new byte[36];
+                pal[0] = 5; pal[1] = 2; pal[2] = 0; pal[3] = 1;
+                for (int i = 0; i < 8; i++)
+                {
+                    int o = 2 + i * 4;
+                    pal[4 + 4 * i] = light[o]; pal[5 + 4 * i] = light[o + 1]; pal[6 + 4 * i] = light[o + 2]; pal[7 + 4 * i] = 0;
+                }
+                var eff = new byte[] { 5, 2, 0, 0, (byte)(light[39] & 1), light[41], (byte)(Math.Min(4, (int)light[40]) * 25),
+                                       (byte)(Math.Min(4, (int)light[42]) * 25), (byte)((light[39] & 2) != 0 ? 1 : 0), (byte)Math.Min(7, (int)light[38]) };
+                return Ask(pal, 4) != null && Ask(eff, 4) != null;
+            }
             var d = (byte[])light.Clone();
             d[0] = 1; d[1] = 0;
             var p = Exchange(46, d);
@@ -2628,7 +3341,16 @@ namespace MouseSettingsApp
     // ------------------------------------------------------------------ Connected mice
     class MouseDevice
     {
-        public string Brand, Product;
+        public string Brand, Product, Vid, Pid;
+
+        // Mice and keyboards each also show up as the other kind (a mouse's macro buttons are a "keyboard", a keyboard's
+        // media keys can be a "mouse"), so the sidebar picks by what the device really is: its own name first, then its model.
+        static readonly Regex MouseWords = new Regex(@"\b(mouse|viper|deathadder|basilisk|naga|cobra|orochi|mamba|lancehead|pro x 2|superlight|g ?pro wireless|aerox|rival|prime|xm\d|op1|model [odi]|dark core|m65|harpe|ironclaw|scimitar|glaive|kone|burst|pulsefire)\b", RegexOptions.IgnoreCase);
+        static readonly Regex KeyboardWords = new Regex(@"\b(keyboard|huntsman|blackwidow|ornata|cynosa|deathstalker|keychron|wooting|apex|alloy|k\d{2,3}\b|gravastar|mercury|vulcan|tartarus|g\d{3} ?(tkl|keyboard))", RegexOptions.IgnoreCase);
+        static readonly Regex GravaMouseName = new Regex(@"\bmercury ?(m\d|x)\b", RegexOptions.IgnoreCase);
+        bool GravaMouseHw { get { return (Vid == "3554" && GravaMouse.IsModel(Pid)) || (Product != null && GravaMouseName.IsMatch(Product)); } }
+        public bool LooksLikeMouse { get { return GravaMouseHw || (Vid == "1532" && RazerMouse.IsModel(Pid)) || (Product != null && MouseWords.IsMatch(Product) && !KeyboardWords.IsMatch(Product)); } }
+        public bool LooksLikeKeyboard { get { return !GravaMouseHw && ((Vid == "1532" && Pid != null && RazerKeyboard.Names.ContainsKey(Pid)) || (Product != null && KeyboardWords.IsMatch(Product))); } }
 
         static readonly Dictionary<string, string> Vendors = new Dictionary<string, string>
         {
@@ -2662,8 +3384,11 @@ namespace MouseSettingsApp
                     if (!m.Success) continue;
                     var vid = m.Groups[1].Value.ToUpperInvariant();
                     string v;
-                    var dev = new MouseDevice { Brand = "Unknown brand" };
+                    var dev = new MouseDevice { Brand = "Unknown brand", Vid = vid.ToLowerInvariant() };
+                    var pm = Regex.Match(path, @"PID_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
+                    if (pm.Success) dev.Pid = pm.Groups[1].Value.ToLowerInvariant();
                     if (Vendors.TryGetValue(vid, out v)) dev.Brand = v;
+                    if (dev.Vid == "3554" && GravaMouse.IsModel(dev.Pid)) dev.Brand = "GravaStar";
                     dev.Product = ProductName(path);
                     if (!found.Any(x => x.Brand == dev.Brand && x.Product == dev.Product)) found.Add(dev);
                 }
@@ -2678,6 +3403,8 @@ namespace MouseSettingsApp
             var m = Regex.Match(path ?? "", @"VID_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
             string v;
             if (m.Success && Vendors.TryGetValue(m.Groups[1].Value.ToUpperInvariant(), out v)) dev.Brand = v;
+            var pm = Regex.Match(path ?? "", @"PID_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
+            if (m.Success && pm.Success && m.Groups[1].Value == "3554" && GravaMouse.IsModel(pm.Groups[1].Value)) dev.Brand = "GravaStar";
             dev.Product = ProductName(path);
             return dev;
         }
@@ -3720,7 +4447,10 @@ namespace MouseSettingsApp
 
             try
             {
-                var mice = MouseDevice.Find(0);
+                var all = MouseDevice.Find(0);
+                var mice = all.Where(m => !m.LooksLikeKeyboard).ToList();
+                if (mice.Count == 0) mice = all;
+                mice = mice.OrderBy(m => m.LooksLikeMouse ? 0 : 1).ToList();
                 d.MouseLogitech = mice.Any(m => m.Brand == "Logitech");
                 var best = mice.FirstOrDefault(m => m.Brand != "Unknown brand" && m.Brand != "Microsoft") ??
                            mice.FirstOrDefault(m => m.Brand != "Unknown brand") ?? mice.FirstOrDefault();
@@ -3746,7 +4476,9 @@ namespace MouseSettingsApp
                     .ToList();
                 MouseDevice kb = null;
                 if (d.KeyboardGrava) kb = kbs.FirstOrDefault(k => k.Product != null && k.Product.IndexOf("GravaStar", StringComparison.OrdinalIgnoreCase) >= 0);
-                if (kb == null) kb = kbs.FirstOrDefault(k => !string.IsNullOrEmpty(k.Product)) ?? kbs.FirstOrDefault();
+                if (kb == null) kb = kbs.FirstOrDefault(k => k.LooksLikeKeyboard && !string.IsNullOrEmpty(k.Product));
+                if (kb == null) kb = kbs.FirstOrDefault(k => !k.LooksLikeMouse && !string.IsNullOrEmpty(k.Product));
+                if (kb == null) kb = kbs.FirstOrDefault(k => !k.LooksLikeMouse);
                 if (kb != null) d.Keyboard = kb.Product ?? (kb.Brand == "Unknown brand" ? "Keyboard" : kb.Brand + " keyboard");
                 if (d.KeyboardGrava && (d.Keyboard == null || d.Keyboard.IndexOf("GravaStar", StringComparison.OrdinalIgnoreCase) < 0)) d.Keyboard = "GravaStar keyboard";
             }
@@ -4210,6 +4942,12 @@ namespace MouseSettingsApp
         public static int SwLeds { get { return GetInt("swleds"); } set { SetInt("swleds", value); } }
         public static int SwHome { get { return GetInt("swhome"); } set { SetInt("swhome", value); } }
         public static int PsTrigger { get { return GetInt("pstrig"); } set { SetInt("pstrig", value); } }
+        // Layout: sidebar on the right, icons-only sidebar, sections hidden from it (bit per section), and where GearDeck opens
+        // (0 = the last page used, 1-4 = Mouse, Keyboard, Controller, Monitor).
+        public static bool NavRight { get { return GetInt("navright") == 1; } set { SetInt("navright", value ? 1 : 0); } }
+        public static bool NavCompact { get { return GetInt("navcompact") == 1; } set { SetInt("navcompact", value ? 1 : 0); } }
+        public static int NavHidden { get { return GetInt("navhide") & 31; } set { SetInt("navhide", value & 31); } }
+        public static int StartGroup { get { int v = GetInt("startgroup"); return v >= 0 && v <= 5 ? v : 0; } set { SetInt("startgroup", value); } }
 
         // A GearDeck shortcut in the Startup folder, so Task Manager and Settings > Startup show GearDeck with its own
         // name and icon (a Run entry showed up as "Windows PowerShell"). Older versions used the Run entry: it's removed.
@@ -4793,6 +5531,7 @@ namespace MouseSettingsApp
         public bool Selected { get { return selected; } set { selected = value; Invalidate(); } }
         public string Sub, Icon;
         public int Dot;            // 1 = connected (green), 2 = not connected (grey), 0 = none
+        public bool Compact;       // icons-only sidebar
         public NavButton()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -4820,6 +5559,19 @@ namespace MouseSettingsApp
                 using (var b = new SolidBrush(Ui.Accent))
                     g.FillPath(b, path);
             var fore = selected ? (lightBar ? Ui.SidebarTitle : Color.White) : Ui.SidebarText;
+            if (Compact)
+            {
+                Ui.DrawText(g, string.IsNullOrEmpty(Icon) ? Text.Substring(0, 1) : Icon, Ui.Zf(string.IsNullOrEmpty(Icon) ? Font : Ui.IconFont), new Rectangle(0, 0, Width, Height),
+                    selected ? (lightBar ? Ui.Accent : Ui.Mix(Ui.Accent, Color.White, 0.25)) : fore,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                if (Dot > 0)
+                {
+                    var cbg = selected ? selBg : hover ? Ui.SidebarHover : Ui.Sidebar;
+                    var cdc = Dot == 1 ? Color.FromArgb(52, 211, 120) : Ui.Mix(Ui.SidebarText, cbg, 0.55);
+                    using (var b = new SolidBrush(cdc)) g.FillEllipse(b, Width - 12, 7, 6, 6);
+                }
+                return;
+            }
             int tx = 18;
             if (!string.IsNullOrEmpty(Icon))
             {
@@ -5656,6 +6408,39 @@ namespace MouseSettingsApp
             float kx = Checked ? track.Right - k - 3 : track.X + 3;
             g.FillEllipse(Brushes.White, kx, y + 3, k, k);
             Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle((int)(w + 12), 0, Width - (int)w - 12, Height), Enabled ? ForeColor : Ui.Muted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // A big, easy-to-see checkbox drawn in the app's colors. It never takes focus, so a scrolling list doesn't jump when you click it.
+    class TickBox : CheckBox
+    {
+        public TickBox()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, false);
+            AutoSize = false;
+            Cursor = Cursors.Hand;
+        }
+        protected override void OnCheckedChanged(EventArgs e) { Invalidate(); base.OnCheckedChanged(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            float s = Math.Min(Height - 4, Font.Height + 2);
+            var box = new RectangleF(2, (Height - s) / 2f, s, s);
+            using (var p = Ui.Round(box, 4))
+            {
+                if (Checked) using (var b = new SolidBrush(Enabled ? Ui.Accent : Ui.Mix(Ui.Accent, Ui.Page, 0.55))) g.FillPath(b, p);
+                else using (var pen = new Pen(Ui.Muted, 1.6f)) g.DrawPath(pen, p);
+            }
+            if (Checked)
+                using (var pen = new Pen(Color.White, Math.Max(2f, s / 8f)) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round })
+                    g.DrawLines(pen, new[] { new PointF(box.X + s * 0.24f, box.Y + s * 0.52f), new PointF(box.X + s * 0.43f, box.Y + s * 0.70f), new PointF(box.X + s * 0.77f, box.Y + s * 0.32f) });
+            Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle((int)(s + 12), 0, Width - (int)s - 12, Height), Enabled ? (Checked ? ForeColor : Ui.Muted) : Ui.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
     }
@@ -7309,7 +8094,7 @@ namespace MouseSettingsApp
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -7385,8 +8170,12 @@ namespace MouseSettingsApp
             RefreshAppPage();
             ApplyDevices(Devices.Detect(), false);
             StartUpdateTimer();
-            int lastPage = Store.LastPage - 1;
-            SelectPage(lastPage >= 0 && lastPage < pages.Length && PageAvailable(lastPage) ? lastPage : 0);
+            int lastPage = Store.LastPage - 1, startGroup = Store.StartGroup;
+            ApplyNavLayout(false);
+            navButtons[4].Sub = "Network adapters";
+            LoadNetwork();       // fills in the Network entry in the sidebar
+            if (startGroup > 0) SelectPage(PageForGroup(startGroup - 1));
+            else SelectPage(lastPage >= 0 && lastPage < pages.Length && PageAvailable(lastPage) ? lastPage : FirstShownPage());
             CheckDevicesSoon();
             StartLogiSearch();
             SetStatus(Store.IsRunningInstalled || Installer.IsInstalled
@@ -7452,8 +8241,8 @@ namespace MouseSettingsApp
             nav.Controls.Add(logo);
             navTitle = new Label { Text = "GearDeck", Font = new Font("Segoe UI", 13F, FontStyle.Bold), ForeColor = Ui.SidebarTitle, Location = new Point(54, 22), Size = new Size(150, 30), BackColor = Ui.Sidebar };
             nav.Controls.Add(navTitle);
-            string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "App" };
-            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE713" };
+            string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "App" };
+            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE839", "\uE713" };
             navButtons = new NavButton[names.Length];
             for (int i = 0; i < names.Length; i++)
             {
@@ -7467,10 +8256,10 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 13 } };   // pages 11 and 12 were Profiles and Auto switch
-        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, null, "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu" };
-        readonly int[] groupLast = { 0, 6, 16, 23, 13 };
-        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, null, "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1" };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27 }, new[] { 13, 26 } };   // pages 11 and 12 were Profiles and Auto switch
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters" };
+        readonly int[] groupLast = { 0, 6, 16, 23, 27, 13 };
+        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839" };
         Panel tabBar;
         int curPage = -1;
         Devices devs;
@@ -7481,6 +8270,7 @@ namespace MouseSettingsApp
         bool PageAvailable(int page)
         {
             if (!Groups.Any(g => g.Contains(page))) return false;   // not in the sidebar (like the old Auto switch page)
+            if (GroupHidden(GroupOf(page))) return false;            // its section is hidden on the Layout tab
             if (devs == null) return true;
             if (page == PageKr || page == PageKt || page == PageKl) return devs.KeyboardGrava;
             if (page == PageCs || page == PageSticks) return devs.PadTarantula && !devs.PadSony;
@@ -7621,7 +8411,7 @@ namespace MouseSettingsApp
         void BuildPages()
         {
             BuildTabBar();
-            pages = new Panel[26];
+            pages = new Panel[28];
             for (int i = 0; i < pages.Length; i++)
             {
                 pages[i] = new Panel { Bounds = new Rectangle(238, 22, 662, 582), Visible = false, BackColor = Ui.Page };
@@ -7649,6 +8439,8 @@ namespace MouseSettingsApp
             BuildMorePage(pages[10]);
             TravelGrid.NameOf = KeyName;
             BuildAppPage(pages[PageApp]);
+            BuildLayoutPage(pages[PageLayout]);
+            BuildNetworkPage(pages[PageNet]);
             BuildMonitorPage(pages[PageMon]);
             BuildMonitorTestPage(pages[PageMonTest]);
             BuildMonitorOsdPage(pages[PageMonOsd]);
@@ -7661,7 +8453,7 @@ namespace MouseSettingsApp
             AddTitle(p, "Mouse DPI & polling rate");
             p.Controls.Add(new Label
             {
-                Text = "These are stored inside your mouse. Works with Logitech, Razer, SteelSeries and Corsair mice: GearDeck uses the one you are moving.",
+                Text = "These are stored inside your mouse. Works with Logitech, Razer, SteelSeries, Corsair and GravaStar mice: GearDeck uses the one you are moving.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
             });
 
@@ -7898,7 +8690,7 @@ namespace MouseSettingsApp
                 string who = activeMouseName ?? "this mouse";
                 sb.Append("Windows pointer set to speed 10 with acceleration off. ");
                 if (otherHz > 0) sb.Append("Your mouse sends about " + RoundHz(otherHz) + " readings a second. ");
-                sb.Append("GearDeck can't change DPI or polling rate on " + who + " (only Logitech, Razer, SteelSeries and Corsair), so set them in its own app: ");
+                sb.Append("GearDeck can't change DPI or polling rate on " + who + " (only Logitech, Razer, SteelSeries, Corsair and GravaStar), so set them in its own app: ");
                 sb.Append(otherHz > 0 && otherHz < 900 ? "raise the polling rate to 1000 Hz or more, " : "polling rate 1000 Hz or more, ");
                 sb.Append("and 1600 DPI (or 800 if it can't do 1600).");
             }
@@ -11140,8 +11932,8 @@ namespace MouseSettingsApp
             krBusy = true;
             SetKrEnabled(false);
             krInfo.Text = "Reading your keyboard...";
-            int mode = -1, act = -1, rtp = -1, rtr = -1, minUm = 0, maxUm = 0;
-            bool found = false;
+            int act = -1, rtp = -1, rtr = -1, minUm = 0, maxUm = 0;
+            bool found = false, rapid = false;
             int[,] keys = null;
             RunInBackground(() =>
             {
@@ -11156,10 +11948,7 @@ namespace MouseSettingsApp
                             int st;
                             k.GetTravelRange(out st, out minUm, out maxUm);
                             keys = k.KeyMatrix();
-                            mode = k.GetKeyValue(26, GravaKeyboard.SlotMode);
-                            act = k.GetKeyValue(26, GravaKeyboard.SlotActuation);
-                            rtp = k.GetKeyValue(26, GravaKeyboard.SlotRtPress);
-                            rtr = k.GetKeyValue(26, GravaKeyboard.SlotRtRelease);
+                            if (!k.ReadKeyResponse(26, out rapid, out act, out rtp, out rtr)) act = -1;
                         }
                     }
                     catch { }
@@ -11172,7 +11961,6 @@ namespace MouseSettingsApp
                 if (maxUm > minUm) { travelMinUm = minUm; travelMaxUm = maxUm; actSlider.Bar.Maximum = Math.Max(3, maxUm / 50); }
                 if (act < 0) { krInfo.Text = "The keyboard didn't answer. Click \"Read from keyboard\" to try again."; return; }
                 krLoaded = true;
-                bool rapid = (mode >> 4 & 15) == GravaKeyboard.ModeRapid;
                 actSlider.Value = (int)Math.Round(act / 50.0);
                 chkRapid.Checked = rapid;
                 if (rtp > 0) rtPressSlider.Value = (int)Math.Round(rtp / 10.0);
@@ -11196,10 +11984,14 @@ namespace MouseSettingsApp
             }
             if (targets.Count == 0) { SetStatus("Couldn't read the keyboard's key list. Click \"Read from keyboard\" and try again."); return; }
             string what = krWasdOnly ? "W, A, S and D" : "all " + targets.Count + " keys";
-            if (MessageBox.Show(this, "Set " + what + " to " + (act / 1000.0).ToString("0.00") + " mm actuation" +
+            ShowConfirmBox("Set " + what + " to " + (act / 1000.0).ToString("0.00") + " mm actuation" +
                 (rapid ? ", rapid trigger on (" + (rtp / 1000.0).ToString("0.00") + " / " + (rtr / 1000.0).ToString("0.00") + " mm)?" : ", rapid trigger off?"),
-                "Key response", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                "", "Apply", () => ApplyKeyResponseNow(targets, what, act, rtp, rtr, rapid));
+        }
 
+        void ApplyKeyResponseNow(List<int> targets, string what, int act, int rtp, int rtr, bool rapid)
+        {
+            if (krBusy) return;
             krBusy = true;
             SetKrEnabled(false);
             int failed = 0, done = 0;
@@ -11214,14 +12006,7 @@ namespace MouseSettingsApp
                             if (k == null) { failed = targets.Count; return; }
                             foreach (var key in targets)
                             {
-                                int mode = k.GetKeyValue(key, GravaKeyboard.SlotMode);
-                                if (mode < 0) { failed++; continue; }
-                                int newMode = ((rapid ? GravaKeyboard.ModeRapid : GravaKeyboard.ModeSingle) << 4) | (mode & 15);
-                                bool ok = k.SetKeyValue(key, GravaKeyboard.SlotMode, newMode)
-                                       && k.SetKeyValue(key, GravaKeyboard.SlotActuation, act);
-                                if (ok && rapid)
-                                    ok = k.SetKeyValue(key, GravaKeyboard.SlotRtPress, rtp) && k.SetKeyValue(key, GravaKeyboard.SlotRtRelease, rtr);
-                                if (ok) done++; else failed++;
+                                if (k.WriteKeyResponse(key, rapid, act, rtp, rtr)) done++; else failed++;
                                 int n = done + failed;
                                 BeginInvoke(new Action(() => krInfo.Text = "Saving... " + n + " of " + targets.Count + " keys"));
                             }
@@ -11420,12 +12205,12 @@ namespace MouseSettingsApp
         {
             lightInfo.Text = "Reading your keyboard...";
             byte[] got = null;
-            bool found = false;
+            bool found = false, eight = false;
             RunInBackground(() =>
             {
                 lock (kbLock)
                 {
-                    try { using (var k = GravaKeyboard.Open()) { if (k != null) { found = true; got = k.GetLighting(); } } }
+                    try { using (var k = GravaKeyboard.Open()) { if (k != null) { found = true; eight = k.IsV2; got = k.GetLighting(); } } }
                     catch { }
                 }
             }, () =>
@@ -11433,6 +12218,7 @@ namespace MouseSettingsApp
                 if (!found) { lightInfo.Text = "No GravaStar keyboard found. These settings only work with GravaStar keyboards."; return; }
                 if (got == null) { lightInfo.Text = "The keyboard didn't answer. Open this page again to retry."; return; }
                 light = got;
+                colorDots[8].Visible = !eight;       // newer GravaStar keyboards keep 8 colors
                 SetLightEnabled(true);
                 UpdateLightUi();
             });
@@ -11606,7 +12392,7 @@ namespace MouseSettingsApp
                         ports = ports.OrderBy(p => HidppPort.Pid(p.Path) == wantPid ? 0 : 1).ToList();
                         found = LogiMouse.FindAll(ports, null, true).FirstOrDefault();
                     }
-                    if (found == null && want != "046d" && want != "1038" && want != "1b1c")
+                    if (found == null && want != "046d" && want != "1038" && want != "1b1c" && want != "3554")
                     {
                         try { found = RazerMouse.Open(); } catch { }
                     }
@@ -11617,6 +12403,10 @@ namespace MouseSettingsApp
                     if (found == null && (want == null || want == "1b1c"))
                     {
                         try { found = CorsairMouse.Open(); } catch { }
+                    }
+                    if (found == null && (want == null || want == "3554"))
+                    {
+                        try { found = GravaMouse.Open(); } catch { }
                     }
                     if (found != null)
                     {
@@ -11651,9 +12441,10 @@ namespace MouseSettingsApp
                     SetStatus(want == "1532" ? "Your Razer mouse didn't answer. Move it, and close Razer Synapse if it is open."
                         : want == "1038" ? "GearDeck doesn't know this SteelSeries mouse yet, so set DPI and polling rate in SteelSeries GG."
                         : want == "1b1c" ? "Your Corsair mouse didn't answer. Close iCUE if it is open, then move the mouse."
+                        : want == "3554" ? "Your mouse didn't answer. If it's a GravaStar mouse, move it (it may be asleep) and close GravaStar's software if it is open."
                         : logitech && want == "046d" ? "Your Logitech mouse didn't answer - it may be asleep. Move it over the box below and the buttons will turn on."
-                        : want != null && want != "046d" ? "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries and Corsair mice. This mouse is a different brand."
-                        : "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries and Corsair mice.");
+                        : want != null && want != "046d" ? "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries, Corsair and GravaStar mice. This mouse is a different brand."
+                        : "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries, Corsair and GravaStar mice.");
                     return;
                 }
                 Store.MouseKey = logi.Vendor == "046d" ? "" : "_" + logi.Vendor;
@@ -12029,7 +12820,7 @@ namespace MouseSettingsApp
             if (logi == null)
             {
                 if (pages[PageHw].Visible) { mouseLabel.Text = "Your mouse: " + (name ?? "Mouse"); StartLogiSearch(); }
-                else if (vid == "046d" || vid == "1532" || vid == "1038" || vid == "1b1c") StartLogiSearch();
+                else if (vid == "046d" || vid == "1532" || vid == "1038" || vid == "1b1c" || vid == "3554") StartLogiSearch();
             }
         }
 
@@ -12055,7 +12846,7 @@ namespace MouseSettingsApp
             if (measuring) { sumX += dx; sumY += dy; }
 
             if (pages == null) return;
-            if ((pages[PageHw].Visible || pages[PageDpi].Visible) && logi == null && !logiSearching && (activeVid == "046d" || activeVid == "1532" || activeVid == "1038" || activeVid == "1b1c"))
+            if ((pages[PageHw].Visible || pages[PageDpi].Visible) && logi == null && !logiSearching && (activeVid == "046d" || activeVid == "1532" || activeVid == "1038" || activeVid == "1b1c" || activeVid == "3554"))
                 StartLogiSearch(); // the mouse is moving, so it's awake now: try again
             if (!pages[PageDpi].Visible) return;
             double now = clock.Elapsed.TotalMilliseconds;
@@ -12225,6 +13016,377 @@ namespace MouseSettingsApp
             p.Controls.Add(Ui.Framed(box));
         }
 
+        // ---------------- Network section: every Ethernet and Wi-Fi adapter, set for low ping
+
+        Label netInfo;
+        Panel netList;
+        Button netOptBtn, netUndoBtn, netDefBtn, netCheckBtn;
+        List<NetAdapter> netAdapters;
+        List<NetChange> netChanges = new List<NetChange>();
+        bool netBusy;
+        HashSet<string> netSkip = NetTuner.LoadSkips();
+
+        List<NetChange> NetPicked() { return netChanges.Where(c => !netSkip.Contains(c.Prop.Keyword)).ToList(); }
+
+        void BuildNetworkPage(Panel p)
+        {
+            AddTitle(p, "Network adapters");
+            netInfo = new Label
+            {
+                Text = "GearDeck looks at every network adapter in this PC (cable and Wi-Fi) and picks the best gaming setting for each one from what its driver offers.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 44), UseMnemonic = false
+            };
+            p.Controls.Add(netInfo);
+            netOptBtn = Ui.MakeButton("Optimize", new Rectangle(0, 90, 176, 44), true);
+            netUndoBtn = Ui.MakeButton("Undo my changes", new Rectangle(184, 90, 160, 44), false);
+            netDefBtn = Ui.MakeButton("Windows defaults", new Rectangle(352, 90, 168, 44), false);
+            netCheckBtn = Ui.MakeButton("Check again", new Rectangle(528, 90, 124, 44), false);
+            netDefBtn.Click += delegate { DefaultNetwork(); };
+            netOptBtn.Click += delegate { OptimizeNetwork(); };
+            netUndoBtn.Click += delegate { UndoNetwork(); };
+            netCheckBtn.Click += delegate { LoadNetwork(); };
+            p.Controls.AddRange(new Control[] { netOptBtn, netUndoBtn, netDefBtn, netCheckBtn });
+            netList = new Panel { Location = new Point(0, 148), Size = new Size(662, 430), AutoScroll = true, BackColor = Ui.Page };
+            p.Controls.Add(netList);
+            netOptBtn.Enabled = netUndoBtn.Enabled = netDefBtn.Enabled = false;
+        }
+
+        // Reads every adapter in the background, then shows what would change.
+        void LoadNetwork()
+        {
+            if (netBusy) return;
+            netBusy = true;
+            netOptBtn.Enabled = netUndoBtn.Enabled = netDefBtn.Enabled = netCheckBtn.Enabled = false;
+            if (netAdapters == null) netInfo.Text = "Looking at your network adapters...";
+            List<NetAdapter> got = null;
+            RunInBackground(() => { try { got = NetTuner.Read(); } catch { } }, () =>
+            {
+                netBusy = false;
+                netCheckBtn.Enabled = true;
+                if (got == null) { netInfo.Text = "Windows didn't answer. Click Check again."; return; }
+                netAdapters = got;
+                ShowNetwork();
+            });
+        }
+
+        void ShowNetwork()
+        {
+            netChanges = new List<NetChange>();
+            netList.SuspendLayout();
+            foreach (Control c in netList.Controls.Cast<Control>().ToList()) c.Dispose();
+            netList.Controls.Clear();
+            int y = 0, good = 0;
+            foreach (var a in netAdapters.OrderBy(x => x.Up ? 0 : 1).ThenBy(x => x.WiFi ? 1 : 0))
+            {
+                int ok;
+                var plan = NetTuner.Plan(a, out ok);
+                good += ok;
+                netChanges.AddRange(plan);
+                netList.Controls.Add(new Label
+                {
+                    Text = a.Kind + "  ·  " + a.Desc, Font = Ui.Bold, Location = new Point(0, y), Size = new Size(630, 26), AutoEllipsis = true, UseMnemonic = false
+                });
+                netList.Controls.Add(new Label
+                {
+                    Text = (a.Up ? "Connected at " + a.Speed : a.Status == "Disconnected" ? "Not connected" : a.Status) + "  ·  " +
+                           (plan.Count == 0 ? (ok > 0 ? "all " + ok + " settings GearDeck checks are already set for gaming ✓" : "no settings GearDeck can tune on this adapter")
+                                            : plan.Count + " to change, " + ok + " already right"),
+                    Font = Ui.Small, ForeColor = plan.Count == 0 ? Ui.Accent : Ui.Muted, Location = new Point(0, y + 26), Size = new Size(630, 22), UseMnemonic = false
+                });
+                y += 54;
+                foreach (var c in plan)
+                {
+                    string key = c.Prop.Keyword;
+                    var box = new TickBox
+                    {
+                        Text = c.Prop.Display + ":  " + (c.Prop.Value.Length > 0 ? c.Prop.Value : "(not set)") + "  →  " + c.ToDisp,
+                        Checked = !netSkip.Contains(key), Location = new Point(6, y), Size = new Size(624, 28), UseMnemonic = false, ForeColor = Ui.Text
+                    };
+                    box.CheckedChanged += delegate
+                    {
+                        if (box.Checked) netSkip.Remove(key); else netSkip.Add(key);
+                        try { NetTuner.SaveSkips(netSkip); } catch { }
+                        // the same setting on another adapter follows along
+                        foreach (var other in netList.Controls.OfType<TickBox>()) if (other != box && (string)other.Tag == key && other.Checked != box.Checked) other.Checked = box.Checked;
+                        UpdateNetCount();
+                    };
+                    box.Tag = key;
+                    netList.Controls.Add(box);
+                    netList.Controls.Add(new Label { Text = c.Why, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(38, y + 28), Size = new Size(592, 20), UseMnemonic = false });
+                    y += 54;
+                }
+                y += 14;
+            }
+            if (netAdapters.Count == 0)
+                netList.Controls.Add(new Label { Text = "No Ethernet or Wi-Fi adapter found.", Location = new Point(0, 0), Size = new Size(630, 26) });
+            netList.ResumeLayout();
+            netUndoBtn.Enabled = NetTuner.LoadBackup().Count > 0;
+            netDefBtn.Enabled = netAdapters.Any(x => NetTuner.Defaults(x).Count > 0);
+            UpdateNetCount();
+            var up = netAdapters.FirstOrDefault(x => x.Up);
+            navButtons[4].Sub = up != null ? up.Kind + "  ·  " + up.Speed : netAdapters.Count > 0 ? "Not connected" : "No adapter found";
+            navButtons[4].Dot = up != null ? 1 : 2;
+            navButtons[4].Invalidate();
+        }
+
+        void UpdateNetCount()
+        {
+            int picked = NetPicked().Count, off = netChanges.Count - picked;
+            netOptBtn.Enabled = !netBusy && picked > 0;
+            netInfo.Text = netChanges.Count > 0 && picked == 0
+                ? "Only unticked settings are left (" + off + "), so nothing will change. Tick any you want GearDeck to set."
+                : netChanges.Count == 0
+                ? "Everything GearDeck checks is already set for gaming." + (netUndoBtn.Enabled ? " Undo puts back how it was before GearDeck changed it." : "")
+                : picked + " setting" + (picked == 1 ? "" : "s") + " ticked to change" + (off > 0 ? " (" + off + " unticked, left alone)" : "") +
+                  ". Untick any you don't want. Optimize asks Windows for your OK, then the internet drops for a few seconds.";
+        }
+
+        void OptimizeNetwork()
+        {
+            var todo = NetPicked();
+            if (netBusy || todo.Count == 0) return;
+            ShowConfirmBox("Change " + todo.Count + " network setting" + (todo.Count == 1 ? "" : "s") + "? Internet drops for a few seconds.", "", "Optimize", () =>
+            {
+            if (netBusy) return;
+            RunNetChange("Optimizing...", () =>
+            {
+                // Remember how each setting was before GearDeck first touched it.
+                var backup = NetTuner.LoadBackup();
+                foreach (var c in todo)
+                {
+                    string key = c.Adapter.Name + "\t" + c.Prop.Keyword;
+                    if (!backup.ContainsKey(key)) backup[key] = c.Prop.Reg;
+                }
+                NetTuner.SaveBackup(backup);
+                return NetTuner.Apply(todo.Select(c => new KeyValuePair<NetAdapter, NetProp>(c.Adapter, c.Prop)),
+                                      p => todo.First(c => c.Prop == p).ToReg);
+            }, todo.Count, 1);
+            });
+        }
+
+        // Puts every setting GearDeck tunes back to the adapter driver's own default.
+        void DefaultNetwork()
+        {
+            if (netBusy || netAdapters == null) return;
+            var todo = netAdapters.SelectMany(a => NetTuner.Defaults(a)).ToList();
+            if (todo.Count == 0) { netDefBtn.Enabled = false; SetStatus("Your network settings are already at Windows defaults."); return; }
+            ShowConfirmBox("Set " + todo.Count + " network setting" + (todo.Count == 1 ? "" : "s") + " to Windows defaults? Internet drops for a few seconds.", "", "Reset", () =>
+            {
+            if (netBusy) return;
+            RunNetChange("Setting Windows defaults...", () =>
+            {
+                var backup = NetTuner.LoadBackup();
+                foreach (var c in todo)
+                {
+                    string key = c.Adapter.Name + "\t" + c.Prop.Keyword;
+                    if (!backup.ContainsKey(key)) backup[key] = c.Prop.Reg;
+                }
+                NetTuner.SaveBackup(backup);
+                return NetTuner.Apply(todo.Select(c => new KeyValuePair<NetAdapter, NetProp>(c.Adapter, c.Prop)), p => todo.First(c => c.Prop == p).ToReg);
+            }, todo.Count, 2);
+            });
+        }
+
+        void UndoNetwork()
+        {
+            if (netBusy || netAdapters == null) return;
+            var backup = NetTuner.LoadBackup();
+            var back = new List<KeyValuePair<NetAdapter, NetProp>>();
+            foreach (var a in netAdapters)
+                foreach (var p in a.Props)
+                {
+                    string was;
+                    if (backup.TryGetValue(a.Name + "\t" + p.Keyword, out was) && was.Length > 0 && !string.Equals(was, p.Reg, StringComparison.OrdinalIgnoreCase))
+                        back.Add(new KeyValuePair<NetAdapter, NetProp>(a, p));
+                }
+            if (back.Count == 0) { try { NetTuner.SaveBackup(new Dictionary<string, string>()); } catch { } netUndoBtn.Enabled = false; SetStatus("Nothing to undo: your network settings are as they were."); return; }
+            ShowConfirmBox("Put " + back.Count + " network setting" + (back.Count == 1 ? "" : "s") + " back? Internet drops for a few seconds.", "", "Undo", () =>
+            {
+                if (netBusy) return;
+                RunNetChange("Putting your settings back...", () => NetTuner.Apply(back, p =>
+                {
+                    var kv = back.First(x => x.Value == p);
+                    return backup[kv.Key.Name + "\t" + p.Keyword];
+                }), back.Count, 0);
+            });
+        }
+
+        // Runs a change in the background, reads everything again and says how it went.
+        void RunNetChange(string busyText, Func<string> work, int count, int mode)
+        {
+            netBusy = true;
+            netOptBtn.Enabled = netUndoBtn.Enabled = netDefBtn.Enabled = netCheckBtn.Enabled = false;
+            netInfo.Text = busyText + " Click Yes when Windows asks.";
+            SetStatus(busyText + " Click Yes when Windows asks for GearDeck.");
+            string err = null;
+            List<NetAdapter> after = null;
+            RunInBackground(() =>
+            {
+                try { err = work(); } catch (Exception ex) { err = "Couldn't change the settings: " + ex.Message; }
+                if (err == null) { Thread.Sleep(1500); try { after = NetTuner.Read(); } catch { } }
+            }, () =>
+            {
+                netBusy = false;
+                netCheckBtn.Enabled = true;
+                if (err != null) { SetStatus(err); if (netAdapters != null) ShowNetwork(); return; }
+                if (after != null) netAdapters = after;
+                if (netAdapters != null) ShowNetwork();
+                if (mode == 2)
+                {
+                    int left = netAdapters == null ? 0 : netAdapters.Sum(a => NetTuner.Defaults(a).Count);
+                    SetStatus(left == 0 ? "Network settings are at Windows defaults: " + count + " changed." : (count - left) + " of " + count + " settings went back to default. The adapter refused the rest.");
+                }
+                else if (mode == 0)
+                {
+                    // Forget only what really went back.
+                    int left = 0;
+                    try
+                    {
+                        var backup = NetTuner.LoadBackup();
+                        if (after != null)
+                            foreach (var a in after)
+                                foreach (var p in a.Props)
+                                {
+                                    string key = a.Name + "\t" + p.Keyword, was;
+                                    if (backup.TryGetValue(key, out was) && string.Equals(was, p.Reg, StringComparison.OrdinalIgnoreCase)) backup.Remove(key);
+                                }
+                        left = backup.Count;
+                        NetTuner.SaveBackup(backup);
+                    }
+                    catch { }
+                    netUndoBtn.Enabled = left > 0;
+                    SetStatus(left == 0 ? "Your network settings are back the way they were." : left + " settings didn't go back. Click Undo again.");
+                }
+                else
+                {
+                    int left = NetPicked().Count;
+                    SetStatus(left == 0 ? "Network optimized: " + (count == 1 ? "1 setting" : "all " + count + " settings") + " changed." : (count - left) + " of " + count + " settings changed. The adapter refused the rest.");
+                }
+            });
+        }
+
+        // ---------------- Layout tab (next to App): where the sidebar is, how it looks, which sections it shows, where GearDeck opens
+
+        bool navRight = Store.NavRight, navCompact = Store.NavCompact;
+        int navHidden = Store.NavHidden;
+        const int NavCompactWidth = 68;
+        readonly ToolTip navTips = new ToolTip();
+        Button[] layoutSideBtns, layoutStyleBtns, layoutShowBtns, layoutStartBtns;
+        static readonly string[] SectionNames = { "Mouse", "Keyboard", "Controller", "Monitor", "Network" };
+
+        // Sections 0-4 (Mouse, Keyboard, Controller, Monitor, Network) can be hidden; App (5) always shows.
+        bool GroupHidden(int g) { return g >= 0 && g < SectionNames.Length && ((navHidden >> g) & 1) != 0; }
+
+        int FirstShownPage()
+        {
+            for (int g = 0; g < Groups.Length; g++) if (!GroupHidden(g)) return PageForGroup(g);
+            return PageApp;
+        }
+
+        // Puts the sidebar buttons in place for the chosen style and sections, then lays the window out again.
+        void ApplyNavLayout(bool relayout)
+        {
+            int y = 70;
+            for (int i = 0; i < navButtons.Length; i++)
+            {
+                var b = navButtons[i];
+                bool show = !GroupHidden(i);
+                b.Visible = show;
+                b.Compact = navCompact;
+                navTips.SetToolTip(b, navCompact ? b.Text : null);
+                if (!show) continue;
+                Place(b, navCompact ? new Rectangle(10, y, 48, 48) : new Rectangle(12, y, 186, 54));
+                y += navCompact ? 56 : 58;
+                b.Invalidate();
+            }
+            navTitle.Visible = !navCompact;
+            if (!relayout) return;
+            ApplyLayout();
+            Invalidate(true);
+            if (GroupHidden(GroupOf(curPage))) SelectPage(curPage);   // moves to a section that shows
+        }
+
+        void BuildLayoutPage(Panel p)
+        {
+            AddTitle(p, "Layout");
+            p.Controls.Add(new Label { Text = "Change how GearDeck's window is laid out. Changes show right away and are saved.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 46), Size = new Size(650, 22) });
+
+            p.Controls.Add(new Label { Text = "Sidebar side", Font = Ui.Bold, Location = new Point(0, 84), Size = new Size(300, 26) });
+            layoutSideBtns = new Button[2];
+            for (int i = 0; i < 2; i++)
+            {
+                bool right = i == 1;
+                var b = Ui.MakeButton(right ? "Right" : "Left", new Rectangle(i * 172, 114, 160, 42), false);
+                b.Click += delegate { navRight = right; try { Store.NavRight = right; } catch { } ApplyNavLayout(true); UpdateLayoutButtons(); SetStatus("Sidebar moved to the " + (right ? "right" : "left") + " - saved."); };
+                layoutSideBtns[i] = b; p.Controls.Add(b);
+            }
+
+            p.Controls.Add(new Label { Text = "Sidebar style", Font = Ui.Bold, Location = new Point(0, 174), Size = new Size(300, 26) });
+            layoutStyleBtns = new Button[2];
+            for (int i = 0; i < 2; i++)
+            {
+                bool compact = i == 1;
+                var b = Ui.MakeButton(compact ? "Compact (icons only)" : "Full (names and devices)", new Rectangle(i * 222, 204, 210, 42), false);
+                b.Click += delegate { navCompact = compact; try { Store.NavCompact = compact; } catch { } ApplyNavLayout(true); UpdateLayoutButtons(); SetStatus((compact ? "Compact sidebar: point at an icon to see its name" : "Full sidebar") + " - saved."); };
+                layoutStyleBtns[i] = b; p.Controls.Add(b);
+            }
+
+            p.Controls.Add(new Label { Text = "Show in the sidebar", Font = Ui.Bold, Location = new Point(0, 264), Size = new Size(300, 26) });
+            layoutShowBtns = new Button[SectionNames.Length];
+            for (int i = 0; i < SectionNames.Length; i++)
+            {
+                int g = i;
+                var b = Ui.MakeButton(SectionNames[i], new Rectangle(i * 130, 294, 122, 42), false);
+                b.Click += delegate
+                {
+                    navHidden ^= 1 << g;
+                    try { Store.NavHidden = navHidden; } catch { }
+                    ApplyNavLayout(true);
+                    UpdateLayoutButtons();
+                    SetStatus(SectionNames[g] + (GroupHidden(g) ? " is hidden from the sidebar" : " is back in the sidebar") + " - saved.");
+                };
+                layoutShowBtns[i] = b; p.Controls.Add(b);
+            }
+            p.Controls.Add(new Label { Text = "Highlighted ones show. App always stays, so you can get back here.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 342), Size = new Size(650, 22) });
+
+            p.Controls.Add(new Label { Text = "Open GearDeck on", Font = Ui.Bold, Location = new Point(0, 380), Size = new Size(300, 26) });
+            layoutStartBtns = new Button[SectionNames.Length + 1];
+            int[] xs = { 0, 146, 248, 350, 452, 554 };
+            for (int i = 0; i < layoutStartBtns.Length; i++)
+            {
+                int sg = i;
+                var b = Ui.MakeButton(i == 0 ? "Last page used" : SectionNames[i - 1], new Rectangle(xs[i], 410, i == 0 ? 138 : 96, 42), false);
+                b.Click += delegate { try { Store.StartGroup = sg; } catch { } UpdateLayoutButtons(); SetStatus("GearDeck will open on " + (sg == 0 ? "the last page you used" : SectionNames[sg - 1]) + " - saved."); };
+                layoutStartBtns[i] = b; p.Controls.Add(b);
+            }
+
+            var reset = Ui.MakeButton("Reset layout", new Rectangle(0, 486, 200, 40), false);
+            reset.Click += delegate
+            {
+                navRight = false; navCompact = false; navHidden = 0;
+                try { Store.NavRight = false; Store.NavCompact = false; Store.NavHidden = 0; Store.StartGroup = 0; } catch { }
+                ApplyNavLayout(true);
+                UpdateLayoutButtons();
+                SetStatus("Layout reset: full sidebar on the left with every section, opening on the last page used.");
+            };
+            p.Controls.Add(reset);
+            UpdateLayoutButtons();
+        }
+
+        void UpdateLayoutButtons()
+        {
+            if (layoutSideBtns == null) return;
+            int start = 0;
+            try { start = Store.StartGroup; } catch { }
+            for (int i = 0; i < 2; i++) { StyleChoice(layoutSideBtns[i], (i == 1) == navRight); StyleChoice(layoutStyleBtns[i], (i == 1) == navCompact); }
+            for (int i = 0; i < layoutShowBtns.Length; i++) StyleChoice(layoutShowBtns[i], !GroupHidden(i));
+            for (int i = 0; i < layoutStartBtns.Length; i++)
+            {
+                StyleChoice(layoutStartBtns[i], i == start);
+                layoutStartBtns[i].Enabled = i == 0 || !GroupHidden(i - 1);
+            }
+        }
+
         void BuildAppPage(Panel p)
         {
             AddTitle(p, "App");
@@ -12241,7 +13403,7 @@ namespace MouseSettingsApp
             {
                 if (loading) return;
                 try { Store.StartWithWindows = chkStartup.Checked; }
-                catch (Exception ex) { MessageBox.Show(this, "Could not change this: " + ex.Message, "GearDeck"); }
+                catch (Exception ex) { SetStatus("Could not change this: " + ex.Message); }
                 RefreshAppPage();
             };
             chkTray.CheckedChanged += delegate
@@ -12595,6 +13757,7 @@ namespace MouseSettingsApp
             logo.Image = DrawLogo(56);
             FixInputs(this);
             UpdateModeButtons();
+            UpdateLayoutButtons();
             UpdateButtons();
             SetDarkTitleBar();
             ResumeLayout();
@@ -12752,6 +13915,7 @@ namespace MouseSettingsApp
 
         void SelectPage(int index)
         {
+            if (GroupHidden(GroupOf(index))) index = FirstShownPage();
             if (index != curPage) { try { Store.LastPage = index + 1; } catch { } }
             curPage = index;
             for (int i = 0; i < pages.Length; i++)
@@ -12770,6 +13934,7 @@ namespace MouseSettingsApp
             if (index == PageKb) { RefreshKeyboardInfo(); RefreshKeyboardRate(); }
             if (index == PageKr && !krBusy) LoadKeyResponse();
             if (index == PageKl) LoadLights();
+            if (index == PageNet && !netBusy) LoadNetwork();
             if (index == PageCt || index == PageVib || index == PageCal || index == PageBtns) StartPad(); else StopPad();
             if (index == PageBtns) RefreshButtonsPage();
             CloseConfirmBox();
@@ -13074,7 +14239,12 @@ namespace MouseSettingsApp
             float z = resizing ? Ui.Zoom : ZoomFor(ClientSize);
             bool rezoom = z != Ui.Zoom;
             Ui.Zoom = z;
-            int dx = Math.Max(0, (int)(ClientSize.Width - baseClient.Width * z)) / 2, dy = Math.Max(0, (int)(ClientSize.Height - baseClient.Height * z)) / 4;   // a little above the middle
+            Rectangle nb;
+            int navFull = layoutBase.TryGetValue(navPanel, out nb) ? nb.Width : navPanel.Width;
+            int navZ = (int)Math.Round((navCompact ? navFull * NavCompactWidth / 210 : navFull) * z), navFullZ = (int)Math.Round(navFull * z);
+            // Content keeps its normal-size places (which start right of a full sidebar), moved into the space beside the sidebar.
+            int dx = (navRight ? 0 : navZ) - navFullZ + Math.Max(0, (int)(ClientSize.Width - navZ - (baseClient.Width - navFull) * z)) / 2;
+            int dy = Math.Max(0, (int)(ClientSize.Height - baseClient.Height * z)) / 4;   // a little above the middle
             SuspendLayout();
             zoomApplying = true;
             try
@@ -13085,7 +14255,7 @@ namespace MouseSettingsApp
                     if (!layoutBase.TryGetValue(c, out r)) { r = c.Bounds; layoutBase[c] = r; }   // added later, placed for the normal size
                     if (!zoomHooked.Contains(c) || rezoom) ZoomTree(c, true);
                     var zr = Ui.Zr(r);
-                    if (c == navPanel) c.Bounds = new Rectangle(zr.X, zr.Y, zr.Width, ClientSize.Height - zr.Y);
+                    if (c == navPanel) c.Bounds = new Rectangle(navRight ? ClientSize.Width - navZ : 0, zr.Y, navZ, ClientSize.Height - zr.Y);
                     else c.Bounds = new Rectangle(zr.X + dx, zr.Y + dy, zr.Width, zr.Height);
                 }
             }
@@ -13587,7 +14757,7 @@ namespace MouseSettingsApp
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 try { File.WriteAllText(d.FileName, Store.MakeBackup(), new UTF8Encoding(false)); SetStatus("Settings backed up to " + d.FileName); }
-                catch (Exception ex) { MessageBox.Show(this, "Couldn't save the backup: " + ex.Message, "GearDeck"); }
+                catch (Exception ex) { SetStatus("Couldn't save the backup: " + ex.Message); }
             }
         }
 
@@ -13601,7 +14771,7 @@ namespace MouseSettingsApp
                     if (new FileInfo(d.FileName).Length > 4 * 1024 * 1024) throw new InvalidDataException("That file is too big to be a GearDeck backup.");
                     Store.RestoreBackup(File.ReadAllText(d.FileName));
                 }
-                catch (Exception ex) { MessageBox.Show(this, "Couldn't restore: " + ex.Message, "GearDeck"); return; }
+                catch (Exception ex) { SetStatus("Couldn't restore: " + ex.Message); return; }
                 if (saveTimer != null) saveTimer.Stop();
                 SetStatus("Settings restored. GearDeck is restarting to load them...");
                 RestartAfterExit = true;
@@ -13643,50 +14813,41 @@ namespace MouseSettingsApp
                 Store.AskedInstall = true;
             }
             catch { return; }
-            var r = MessageBox.Show(this,
-                "Install GearDeck on this PC?\n\nIt adds GearDeck to your Start menu and desktop and keeps it up to date. " +
-                "You can then delete the downloaded folder.\n\nChoose No to just try it from this folder (App > Install on this PC installs it later).",
-                "Welcome to GearDeck", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (r != DialogResult.Yes) return;
-            try { Installer.Install(); }
-            catch (Exception ex)
+            ShowConfirmBox("Welcome! Install GearDeck on this PC? It adds it to your Start menu and desktop and keeps it up to date (Cancel to just try it from this folder).", "", "Install", () =>
             {
-                MessageBox.Show(this, "Could not install: " + ex.Message, "GearDeck", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-            SetStatus("Installed. Opening the installed GearDeck...");
-            LaunchInstalledAfterExit = true;
-            QuitApp();
+                try { Installer.Install(); }
+                catch (Exception ex) { SetStatus("Could not install: " + ex.Message); return; }
+                SetStatus("Installed. Opening the installed GearDeck...");
+                LaunchInstalledAfterExit = true;
+                QuitApp();
+            });
         }
 
         void DoInstall()
         {
             try { Installer.Install(); }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, "Could not install: " + ex.Message, "GearDeck", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
+            catch (Exception ex) { SetStatus("Could not install: " + ex.Message); return; }
             RefreshAppPage();
-            var r = MessageBox.Show(this, "Installed! GearDeck is now in your Start menu and on your desktop.\n\nSwitch to the installed app now?",
-                "GearDeck", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-            if (r == DialogResult.Yes)
+            ShowConfirmBox("Installed! GearDeck is in your Start menu and on your desktop. Switch to the installed app now?", "", "Switch", () =>
             {
                 LaunchInstalledAfterExit = true;
                 QuitApp();
-            }
+            });
         }
 
         void DoUninstall()
         {
-            if (MessageBox.Show(this, "Remove GearDeck from this PC?\n\nYour mouse stays set up the way it is now.",
-                "GearDeck", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            ShowConfirmBox("Remove GearDeck from this PC? Your devices stay set up the way they are now.", "", "Remove", DoUninstallNow);
+        }
+
+        void DoUninstallNow()
+        {
             bool later;
             try { later = Installer.Uninstall(); }
-            catch (Exception ex) { MessageBox.Show(this, "Could not remove: " + ex.Message, "GearDeck"); return; }
+            catch (Exception ex) { SetStatus("Could not remove: " + ex.Message); return; }
             if (later)
             {
-                MessageBox.Show(this, "Removed. GearDeck will close now.", "GearDeck");
+                SetStatus("Removed. GearDeck is closing...");
                 DeleteInstallAfterExit = true;
                 QuitApp();
             }
@@ -13755,9 +14916,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.5";
+        public const string Version = "1.8.6";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "GameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "New Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click, sets it for low ping using what that adapter's own driver offers (power saving off, interrupt moderation off, bigger buffers and more). Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -14023,6 +15184,9 @@ namespace MouseSettingsApp
         [STAThread]
         public static void Main(string[] args)
         {
+            // Started by GearDeck with Windows' admin OK to change network adapter settings: do only that, with no window.
+            foreach (var a in args)
+                if (a.StartsWith("--admin-net=", StringComparison.Ordinal)) { Environment.Exit(NetTuner.RunAdminJob(a.Substring(12))); return; }
             try { Native.SetProcessDPIAware(); } catch { }
             AppId.ForProcess();
             foreach (var a in args)
