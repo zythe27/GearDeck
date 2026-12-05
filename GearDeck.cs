@@ -8455,6 +8455,8 @@ namespace MouseSettingsApp
         NavButton[] navButtons;
         SliderRow speed, dbl, wheel, hwheel, hover, dblArea, drag;
         CheckBox chkPrecision, chkTrails, chkVanish, chkSonar, chkSnap, chkSwap, chkClickLock, chkStartup, chkTray;
+        Label startupDesc;
+        const string StartupText = "Runs quietly in the tray next to the clock, so it's ready when you need it.";
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
@@ -10691,9 +10693,9 @@ namespace MouseSettingsApp
             string[] descs =
             {
                 "Plain colors. Look for dots that stay lit, dark or one color.",
-                "Black and grays. In a dark room, look for glow and patches.",
+                "Black and grays. In a dark room, look for glow.",
                 "Gradients should look smooth, with every step visible.",
-                "Boxes near black and white. The more you can see, the better.",
+                "Boxes near black and white. Seeing more is better.",
                 "Fine lines and small text should look even and crisp.",
                 "Every test, one after another, on the picked display."
             };
@@ -14246,7 +14248,8 @@ namespace MouseSettingsApp
             installBtn.Click += delegate { DoInstall(); };
             uninstallBtn.Click += delegate { DoUninstall(); };
 
-            chkStartup = MakeToggle(p, "Start with Windows", "Runs quietly in the tray next to the clock, so it's ready when you need it. (Install first.)", 172);
+            chkStartup = MakeToggle(p, "Start with Windows", StartupText, 172);
+            startupDesc = p.Controls[p.Controls.Count - 1] as Label;   // MakeToggle adds the description last
             chkTray = MakeToggle(p, "Keep running in the tray when I close the window", "Closing the window hides it next to the clock instead of quitting.", 228);
             chkStartup.CheckedChanged += delegate
             {
@@ -15251,7 +15254,8 @@ namespace MouseSettingsApp
             for (int i = 0; i < 4; i++)
             {
                 int prof = i + 1;
-                var b = Ui.MakeButton("Profile " + prof, new Rectangle(74 + i * 124, 0, 116, 40), false);
+                // wide enough for "Profile 3 (in use)"
+                var b = Ui.MakeButton("Profile " + prof, new Rectangle(74 + i * 146, 0, 140, 40), false);
                 b.Click += delegate { if (!gsBusy && gsProfile != prof) LoadGameSirButtons(prof); };
                 gsProfileBtns[i] = b;
                 gsPanel.Controls.Add(b);
@@ -15690,6 +15694,7 @@ namespace MouseSettingsApp
             else { Place(appUpdateBtn, new Rectangle(442, 544, 208, 34)); PlaceX(versionLabel, 442, 520); }
             uninstallBtn.Enabled = inst;
             chkStartup.Enabled = inst;
+            if (startupDesc != null) startupDesc.Text = StartupText + (inst ? "" : " (Install first.)");
             chkStartup.Checked = Store.StartWithWindows;
             chkTray.Checked = Store.TrayMode;
             loading = false;
@@ -15808,9 +15813,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.7";
+        public const string Version = "1.8.8";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "New Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3.\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "New Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -15903,14 +15908,21 @@ namespace MouseSettingsApp
         // Builds the new code in memory the same way the launcher does, so a broken update is never installed.
         static string BuildError(string code)
         {
-            using (var cp = new Microsoft.CSharp.CSharpCodeProvider())
+            // Compile to a temp file and never load it: Windows (Smart App Control) can block loading freshly built code,
+            // which used to make a good update look like "no update".
+            string outFile = Path.Combine(Path.GetTempPath(), "gdcheck_" + Guid.NewGuid().ToString("N") + ".dll");
+            try
             {
-                var p = new System.CodeDom.Compiler.CompilerParameters { GenerateInMemory = true, TreatWarningsAsErrors = false };
-                foreach (var r in new[] { "System.dll", "System.Core.dll", "System.Windows.Forms.dll", "System.Drawing.dll" }) p.ReferencedAssemblies.Add(r);
-                var res = cp.CompileAssemblyFromSource(p, code);
-                foreach (System.CodeDom.Compiler.CompilerError e in res.Errors)
-                    if (!e.IsWarning) return "line " + e.Line + ": " + e.ErrorText;
+                using (var cp = new Microsoft.CSharp.CSharpCodeProvider())
+                {
+                    var p = new System.CodeDom.Compiler.CompilerParameters { GenerateInMemory = false, OutputAssembly = outFile, TreatWarningsAsErrors = false };
+                    foreach (var r in new[] { "System.dll", "System.Core.dll", "System.Windows.Forms.dll", "System.Drawing.dll" }) p.ReferencedAssemblies.Add(r);
+                    var res = cp.CompileAssemblyFromSource(p, code);
+                    foreach (System.CodeDom.Compiler.CompilerError e in res.Errors)
+                        if (!e.IsWarning) return "line " + e.Line + ": " + e.ErrorText;
+                }
             }
+            finally { try { File.Delete(outFile); } catch { } try { File.Delete(Path.ChangeExtension(outFile, ".pdb")); } catch { } }
             return null;
         }
 
@@ -15959,6 +15971,7 @@ namespace MouseSettingsApp
                 PutInPlace(got);
                 r.Installed = true;
             }
+            catch (FileLoadException ex) { r.Error = "Couldn't take the test version (" + ex.Message + ")."; }   // say it, don't hide it
             catch (IOException) { }                                     // being saved right now: try again next time
             catch (Exception ex) { r.Error = "Couldn't take the test version (" + ex.Message + ")."; }
             return r;
