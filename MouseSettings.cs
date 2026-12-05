@@ -746,12 +746,14 @@ namespace MouseSettingsApp
         public int StickAt { get; private set; }     // left stick, then right stick 36 bytes later
         public bool FullLayout { get { return BackAt > 0 && TriggerAt > 0; } }
         public bool IsG7Pro { get; private set; }
+        // Tarantula CE: 7 more buttons after L4 and R4 (C1-C4, T1-T3), in the same 169-byte entries.
+        public bool HasExtraButtons { get; private set; }
         static readonly string[] T3ceIds = { "103d", "10ff", "090d" };
 
         void SetLayout(string pid)
         {
             string name;
-            if (T3ceIds.Contains(pid)) { BackAt = 176; TriggerAt = 1697; StickAt = 1761; }
+            if (T3ceIds.Contains(pid)) { BackAt = 176; TriggerAt = 1697; StickAt = 1761; HasExtraButtons = true; }
             else if (Supported.TryGetValue(pid, out name) && name.Contains("G7 Pro")) { BackAt = 176; TriggerAt = 852; StickAt = 916; IsG7Pro = true; }
         }
 
@@ -924,8 +926,11 @@ namespace MouseSettingsApp
     class GsSettings
     {
         public static readonly string[] Slots = { "D-pad up", "D-pad down", "D-pad left", "D-pad right", "LB", "RB", "LS (press)", "RS (press)",
-                                                  "A", "B", "X", "Y", "Home", "View", "Menu", "Capture", "L4", "R4", "LT", "RT" };
-        public const int Count = 20, L4 = 16, R4 = 17, LT = 18, RT = 19, Nothing = 255;
+                                                  "A", "B", "X", "Y", "Home", "View", "Menu", "Capture", "L4", "R4", "LT", "RT",
+                                                  "C1", "C2", "C3", "C4", "T1", "T2", "T3" };
+        public const int Count = 27, L4 = 16, R4 = 17, LT = 18, RT = 19, C1 = 20, Nothing = 255;
+        // Buttons with no job of their own (back and extra buttons): not set = they do nothing.
+        public static bool IsExtra(int slot) { return slot == L4 || slot == R4 || slot >= C1; }
         // What each button can be set to, in menu order (GameSir's numbers: 1-16 the buttons above, 19 LT, 20 RT).
         public static readonly int[] Targets = { 9, 10, 11, 12, 5, 6, 19, 20, 7, 8, 1, 2, 3, 4, 14, 15, 13, 16 };
 
@@ -935,17 +940,18 @@ namespace MouseSettingsApp
         public bool DpadLock, AbxySwap;
         public int Profile;
 
-        public static int OwnCode(int slot) { return slot < 16 ? slot + 1 : slot + 1; }   // 17 L4, 18 R4, 19 LT, 20 RT
+        public static int OwnCode(int slot) { return slot < C1 ? slot + 1 : slot + 11; }   // 17 L4, 18 R4, 19 LT, 20 RT, 31-37 C1-T3
         public static string CodeName(int code)
         {
             if (code == Nothing) return "Nothing";
             if (code >= 1 && code <= 20) return Slots[code - 1];
+            if (code >= 31 && code <= 37) return Slots[code - 11];
             return "Other (" + code + ")";
         }
         public string Does(int slot)
         {
             int m = Map[slot];
-            if (m == 0) return slot == L4 || slot == R4 ? "Nothing" : "normal";
+            if (m == 0) return IsExtra(slot) ? "Nothing" : "normal";
             return CodeName(m);
         }
         public bool IsChanged(int slot) { return Map[slot] != 0; }
@@ -956,6 +962,7 @@ namespace MouseSettingsApp
             if (slot < 16) return 64 + slot * 7 + 2;
             if (slot == L4) return backAt + 2;
             if (slot == R4) return backAt + 169 + 2;
+            if (slot >= C1) return backAt + (slot - C1 + 2) * 169 + 2;
             return triggerAt + (slot == LT ? 0 : 32) + 11;
         }
 
@@ -985,13 +992,15 @@ namespace MouseSettingsApp
                 g.Map[i] = en == 1 && v != OwnCode(i) ? v : 0;
                 g.Has[i] = true;
             }
-            foreach (int slot in new[] { L4, R4, LT, RT })
+            var more = new List<int> { L4, R4, LT, RT };
+            if (k.HasExtraButtons && k.BackAt > 0) for (int s = C1; s < Count; s++) more.Add(s);
+            foreach (int slot in more)
             {
-                if (slot <= R4 ? k.BackAt <= 0 : k.TriggerAt <= 0) continue;
+                if (slot <= R4 || slot >= C1 ? k.BackAt <= 0 : k.TriggerAt <= 0) continue;
                 {
                     var b = k.ReadProfileRange(profile, g.MapAt(slot), 2);
                     if (b == null || b[0] > 1) continue;
-                    g.Map[slot] = b[0] == 1 && b[1] != 0 && !(slot >= LT && b[1] == OwnCode(slot)) ? b[1] : 0;
+                    g.Map[slot] = b[0] == 1 && b[1] != 0 && !(slot >= LT && b[1] == OwnCode(slot)) ? b[1] : 0;   // own code = its normal job
                     g.Has[slot] = true;
                 }
             }
@@ -2239,9 +2248,8 @@ namespace MouseSettingsApp
             var bad = sets.FirstOrDefault(s => !SafeName.IsMatch(s[0]) || !SafeKey.IsMatch(s[1]) || !SafeValue.IsMatch(s[2]));
             if (bad != null) return "GearDeck can't change \"" + bad[1] + "\" on \"" + bad[0] + "\" (unusual name).";
             // The installed GearDeck.exe asks Windows itself (the prompt says GearDeck) and works with no window.
-            string self = null;
-            try { self = Process.GetCurrentProcess().MainModule.FileName; } catch { }
-            if (self != null && Path.GetFileName(self).Equals("GearDeck.exe", StringComparison.OrdinalIgnoreCase))
+            string self = AdminExe();
+            if (self != null)
             {
                 string job = Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join("\n", sets.Select(s => string.Join("\t", s)))));
                 try
@@ -2251,7 +2259,7 @@ namespace MouseSettingsApp
                         if (!p.WaitForExit(90000)) return "Windows took too long. Click Check again in a minute.";
                     return null;
                 }
-                catch (System.ComponentModel.Win32Exception) { return "Cancelled. Windows needs your OK to change network settings."; }
+                catch (System.ComponentModel.Win32Exception ex) { if (ex.NativeErrorCode == 1223) return AdminError(ex); }   // otherwise: the way below
             }
             string psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(ScriptFor(sets)));
             string conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
@@ -2287,7 +2295,7 @@ namespace MouseSettingsApp
 
         static string SkipFile { get { return Path.Combine(Store.DataDir, "network_skip.txt"); } }
 
-        // Settings you unticked: Optimize leaves them alone, on every adapter, until you tick them again.
+        // Settings you unticked: Test settings leaves them alone, on every adapter, until you tick them again.
         public static HashSet<string> LoadSkips()
         {
             var s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2306,6 +2314,346 @@ namespace MouseSettingsApp
             Directory.CreateDirectory(Store.DataDir);
             if (d.Count == 0) { if (File.Exists(BackupFile)) File.Delete(BackupFile); return; }
             File.WriteAllLines(BackupFile, d.Select(kv => kv.Key + "\t" + kv.Value).ToArray());
+        }
+
+        // ---- testing: try each value of the settings that change ping, measure, keep the fastest
+        public static string TestFile { get { return Path.Combine(Store.DataDir, "network_test.txt"); } }
+        public static string StopFile { get { return Path.Combine(Store.DataDir, "network_test_stop.txt"); } }
+
+        // These change ping the most, so they're tested first (and kept if you press Stop part way).
+        static readonly string[] TestFirst = { "*InterruptModeration", "ITR", "*FlowControl", "*RSS", "*PacketCoalescing" };
+
+        // Settings that work together are tried together (one try per choice instead of one per setting), which keeps
+        // the test short: all the power saving ones, all the checksum offloads, all the large send offloads.
+        static readonly string[] PowerKeys = { "*EEE", "EEELinkAdvertisement", "AdvancedEEE", "EnableGreenEthernet", "GigaLite", "PowerSavingMode",
+            "AutoPowerSaveModeEnabled", "*SelectiveSuspend", "ReduceSpeedOnPowerDown", "ULPMode", "EnableConnectedPowerGating", "LowPowerEnable", "UAPSDSupport" };
+
+        static string GroupOf(string key)
+        {
+            if (PowerKeys.Any(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase))) return "Power saving";
+            if (key.IndexOf("ChecksumOffload", StringComparison.OrdinalIgnoreCase) >= 0) return "Checksum offload";
+            if (key.IndexOf("Lso", StringComparison.OrdinalIgnoreCase) >= 0) return "Large send offload";
+            return null;
+        }
+
+        // One try-out: one setting, or a group of settings that change together. Options[i] holds a registry value for each
+        // of Props; Options[0] is how it is now, Options[Rec] is GearDeck's usual pick.
+        public class TestItem
+        {
+            public string Name;
+            public List<NetProp> Props = new List<NetProp>();
+            public List<string[]> Options = new List<string[]>();
+            public List<string> Labels = new List<string>();
+            public int Rec;
+        }
+
+        class Cand { public NetProp Prop; public string Rec; public List<string> Values; }
+
+        static bool SameValues(string[] a, string[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (!string.Equals(a[i], b[i], StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
+        // What to try on one adapter: every setting GearDeck tunes, its current value first, then GearDeck's pick, then the
+        // other choices (at most 3 values each, so the test stays short).
+        //  - Buffers: only the current size and the biggest (a quiet ping test can't see the dropped packets small ones cause).
+        //  - Speed & Duplex: not tested, kept on Auto (a slower link speed only makes things worse).
+        //  - Grouped settings: as now, GearDeck's pick, and the opposite of the pick.
+        public static List<TestItem> TestPlan(NetAdapter a, HashSet<string> skip)
+        {
+            int ok;
+            var plan = Plan(a, out ok);
+            var cands = new List<Cand>();
+            var props = a.Props.Where(p => RuleFor(a, p) != null)
+                .OrderBy(p => { int i = Array.FindIndex(TestFirst, k => string.Equals(k, p.Keyword, StringComparison.OrdinalIgnoreCase)); return i < 0 ? 99 : i; })
+                .ToList();
+            foreach (var p in props)
+            {
+                if (skip.Contains(p.Keyword) || !SafeKey.IsMatch(p.Keyword) || !SafeValue.IsMatch(p.Reg) || p.Reg.Length == 0) continue;
+                if (p.Keyword.IndexOf("SpeedDuplex", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                var ch = plan.FirstOrDefault(c => c.Prop == p);
+                var cand = new Cand { Prop = p, Rec = ch != null ? ch.ToReg : p.Reg };
+                var vals = new List<string> { p.Reg, cand.Rec };
+                if (p.Keyword.EndsWith("Buffers", StringComparison.OrdinalIgnoreCase)) { }
+                else if (p.ValidReg.Length > 0)
+                {
+                    var all = p.ValidReg.Where(v => SafeValue.IsMatch(v) && v.Length > 0).ToList();
+                    if (all.Count <= 4) vals.AddRange(all);
+                    else if (all.Count > 0) { vals.Add(all[0]); vals.Add(all[all.Count - 1]); }
+                }
+                else if (p.Max > 0)
+                {
+                    long step = Math.Max(1, p.Step), mid = Math.Max(p.Min, p.Max / 2 / step * step);
+                    vals.Add(mid.ToString()); vals.Add(p.Max.ToString());
+                }
+                cand.Values = vals.Where(v => v.Length > 0 && SafeValue.IsMatch(v)).Distinct(StringComparer.OrdinalIgnoreCase).Take(3).ToList();
+                if (cand.Values.Count > 1) cands.Add(cand);
+            }
+
+            var items = new List<TestItem>();
+            var done = new HashSet<string>();
+            foreach (var c in cands)
+            {
+                string g = GroupOf(c.Prop.Keyword);
+                var members = g == null ? null : cands.Where(x => GroupOf(x.Prop.Keyword) == g).ToList();
+                if (members == null || members.Count < 2)
+                {
+                    var it = new TestItem { Name = c.Prop.Display };
+                    it.Props.Add(c.Prop);
+                    foreach (var v in c.Values) { it.Options.Add(new[] { v }); it.Labels.Add(Shown(c.Prop, v)); }
+                    it.Rec = Math.Max(0, c.Values.FindIndex(v => string.Equals(v, c.Rec, StringComparison.OrdinalIgnoreCase)));
+                    items.Add(it);
+                    continue;
+                }
+                if (!done.Add(g)) continue;
+                var gi = new TestItem { Name = g + " (" + members.Count + " settings)" };
+                gi.Props.AddRange(members.Select(x => x.Prop));
+                var now = members.Select(x => x.Prop.Reg).ToArray();
+                var pick = members.Select(x => x.Rec).ToArray();
+                // the opposite: not GearDeck's pick; off (0) when the pick is on, else not how it is now
+                var other = members.Select(x => x.Values.Where(v => !string.Equals(v, x.Rec, StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(v => v == "0" ? 0 : 1).ThenBy(v => string.Equals(v, x.Prop.Reg, StringComparison.OrdinalIgnoreCase) ? 1 : 0).FirstOrDefault() ?? x.Rec).ToArray();
+                foreach (var opt in new[] { now, pick, other })
+                    if (!gi.Options.Any(o => SameValues(o, opt))) gi.Options.Add(opt);
+                if (gi.Options.Count < 2) continue;
+                gi.Rec = Math.Max(0, gi.Options.FindIndex(o => SameValues(o, pick)));
+                for (int i = 0; i < gi.Options.Count; i++)
+                {
+                    var opt = gi.Options[i];
+                    var shown = members.Select((x, k) => Shown(x.Prop, opt[k])).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    string name = i == 0 ? (i == gi.Rec ? "As now (GearDeck's pick)" : "As now") : i == gi.Rec ? "GearDeck's pick" : "Opposite";
+                    gi.Labels.Add(shown.Count == 1 && shown[0].Length <= 20 ? name + ": " + shown[0] : name);
+                }
+                items.Add(gi);
+            }
+            return items;
+        }
+        public static string Shown(NetProp p, string reg)
+        {
+            int i = Array.FindIndex(p.ValidReg, v => string.Equals(v, reg, StringComparison.OrdinalIgnoreCase));
+            return i >= 0 && i < p.ValidDisp.Length ? p.ValidDisp[i] : reg;
+        }
+
+        // Starts the admin copy of GearDeck that runs the test (one Windows OK). Returns null when it started.
+        // The GearDeck.exe to run as admin: this one, or (when GearDeck is running inside PowerShell because Windows held the
+        // new .exe back for a moment) the one in GearDeck's folder, if it was built from this same code. Null when there's none.
+        public static string AdminExe()
+        {
+            try
+            {
+                string self = Process.GetCurrentProcess().MainModule.FileName;
+                if (Path.GetFileName(self).Equals("GearDeck.exe", StringComparison.OrdinalIgnoreCase)) return self;
+                string exe = Path.Combine(Store.AppDir, "GearDeck.exe"), stamp = exe + ".hash", code = Path.Combine(Store.AppDir, "GearDeck.cs");
+                if (!File.Exists(exe) || !File.Exists(stamp) || !File.Exists(code)) return null;
+                // the launcher's stamp: v1|code hash|icon hash (newest icon-*.ico, else app.ico)
+                string ico = new DirectoryInfo(Store.AppDir).GetFiles("icon-*.ico").OrderByDescending(f => f.LastWriteTime).Select(f => f.FullName).FirstOrDefault();
+                if (ico == null) ico = Path.Combine(Store.AppDir, "app.ico");
+                Func<string, string> sha = p => { using (var h = System.Security.Cryptography.SHA256.Create()) return BitConverter.ToString(h.ComputeHash(File.ReadAllBytes(p))).Replace("-", ""); };
+                string want = "v1|" + sha(code) + (File.Exists(ico) ? "|" + sha(ico) : "");
+                return string.Equals(File.ReadAllText(stamp).Trim(), want, StringComparison.OrdinalIgnoreCase) ? exe : null;
+            }
+            catch { return null; }
+        }
+
+        static string AdminError(System.ComponentModel.Win32Exception ex)
+        {
+            return ex.NativeErrorCode == 1223 ? "Cancelled. Windows needs your OK to change network settings."
+                : "Windows (Smart App Control) is blocking GearDeck.exe right now, so the testing can't run. Try again after reopening GearDeck later.";
+        }
+
+        // a: the adapter to test (null = only set); sets: values to set first on any adapter, without testing.
+        public static string StartTest(NetAdapter a, List<TestItem> items, List<NetChange> sets, out Process proc, out bool blocked)
+        {
+            proc = null; blocked = false;
+            if (a != null && !SafeName.IsMatch(a.Name)) return "GearDeck can't test \"" + a.Name + "\" (unusual name).";
+            var bad = sets.FirstOrDefault(c => !SafeName.IsMatch(c.Adapter.Name) || !SafeKey.IsMatch(c.Prop.Keyword) || !SafeValue.IsMatch(c.ToReg));
+            if (bad != null) return "GearDeck can't change \"" + bad.Prop.Keyword + "\" on \"" + bad.Adapter.Name + "\" (unusual name).";
+            string self = AdminExe();
+            if (self == null) { blocked = true; return "Testing needs GearDeck.exe, which isn't ready after the update yet. Close GearDeck, open it again from its shortcut, then test."; }
+            var sb = new StringBuilder();
+            if (a != null) sb.Append("A\t" + a.Name + "\n");
+            foreach (var c in sets) sb.Append("V\t" + c.Adapter.Name + "\t" + c.Prop.Keyword + "\t" + c.ToReg + "\n");
+            if (a != null) foreach (var it in items) sb.Append("C\t" + string.Join(";", it.Props.Select(p => p.Keyword)) + "\t" + it.Rec + "\t" + string.Join("|", it.Options.Select(o => string.Join(";", o))) + "\n");
+            try { File.Delete(TestFile); File.Delete(StopFile); } catch { }
+            try
+            {
+                proc = Process.Start(new ProcessStartInfo(self, "--admin-nettest=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(sb.ToString())))
+                { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
+                return null;
+            }
+            catch (System.ComponentModel.Win32Exception ex) { blocked = ex.NativeErrorCode != 1223; return AdminError(ex); }
+        }
+
+        // Runs inside the admin copy: checks the job again, then tries each choice and keeps the fastest.
+        public static int RunAdminTest(string b64)
+        {
+            string adapter = null;
+            var items = new List<Tuple<string[], int, List<string[]>>>();   // keywords, GearDeck's pick, the choices
+            var sets = new List<string[]>();    // adapter, keyword, value: set without testing
+            try
+            {
+                foreach (var line in Encoding.UTF8.GetString(Convert.FromBase64String(b64)).Split('\n'))
+                {
+                    if (line.Length == 0) continue;
+                    var f = line.Split('\t');
+                    if (f[0] == "A" && f.Length == 2 && SafeName.IsMatch(f[1])) adapter = f[1];
+                    else if (f[0] == "V" && f.Length == 4 && SafeName.IsMatch(f[1]) && SafeKey.IsMatch(f[2]) && SafeValue.IsMatch(f[3])) sets.Add(new[] { f[1], f[2], f[3] });
+                    else if (f[0] == "C" && f.Length == 4)
+                    {
+                        var keys = f[1].Split(';');
+                        var opts = f[3].Split('|').Select(o => o.Split(';')).ToList();
+                        int rec;
+                        if (keys.Length > 20 || !keys.All(k => SafeKey.IsMatch(k)) || !int.TryParse(f[2], out rec) || opts.Count < 2 || opts.Count > 6 || rec < 0 || rec >= opts.Count
+                            || opts.Any(o => o.Length != keys.Length || o.Any(v => v.Length == 0 || !SafeValue.IsMatch(v)))) return 2;
+                        items.Add(Tuple.Create(keys, rec, opts));
+                    }
+                    else return 2;
+                }
+            }
+            catch { return 2; }
+            if (items.Count > 0 && adapter == null) return 2;
+            if ((items.Count == 0 && sets.Count == 0) || items.Count > 60 || sets.Count > 200) return 2;
+            Action<string> say = s => { try { Directory.CreateDirectory(Store.DataDir); File.AppendAllText(TestFile, s + "\n"); } catch { } };
+            Func<bool> stopped = () => { try { return File.Exists(StopFile); } catch { return false; } };
+            try
+            {
+                // First the settings a ping test can't judge, all at once (each adapter restarts once).
+                if (sets.Count > 0)
+                {
+                    say("P\t" + sets.Count);
+                    var psi = new ProcessStartInfo(Store.PowerShellExe, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(ScriptFor(sets))))
+                    { UseShellExecute = false, CreateNoWindow = true };
+                    using (var p = Process.Start(psi)) p.WaitForExit(85000);
+                    say("Q\t" + sets.Count);
+                }
+                if (items.Count == 0) { say("D"); return 0; }
+                // Each try starts where the last one ended, so "as it is now" is only measured once, at the very start.
+                say("N\t" + (1 + items.Sum(t => t.Item3.Count - 1)));
+                int n = 0;
+                bool known = false;
+                double kS = 0, kGw = 0, kNet = 0; int kLoss = 0;
+                for (int gi = 0; gi < items.Count; gi++)
+                {
+                    var keys = items[gi].Item1; int rec = items[gi].Item2; var opts = items[gi].Item3;
+                    int state = 0;
+                    var score = new Dictionary<int, double[]>();   // choice -> score, router, internet, loss
+                    for (int oi = 0; oi < opts.Count; oi++)
+                    {
+                        if (stopped()) break;
+                        double s, gw, net; int loss;
+                        if (oi == 0 && known) { s = kS; gw = kGw; net = kNet; loss = kLoss; }
+                        else
+                        {
+                            say("R\t" + (++n) + "\t" + gi + "\t" + oi);
+                            if (oi != state) { SetMany(adapter, keys, opts[oi], opts[state]); state = oi; }
+                            s = Measure(adapter, out gw, out net, out loss);
+                        }
+                        score[oi] = new[] { s, gw, net, loss };
+                        say("T\t" + gi + "\t" + oi + "\t" + Fmt(s) + "\t" + Fmt(gw) + "\t" + Fmt(net) + "\t" + loss);
+                    }
+                    // Keep the fastest; when GearDeck's usual pick is about as fast, keep that (small gaps are just noise).
+                    int pick = state;
+                    if (score.Count > 0)
+                    {
+                        var best = score.OrderBy(kv => kv.Value[0]).First();
+                        double[] r;
+                        pick = score.TryGetValue(rec, out r) && r[0] <= best.Value[0] + Math.Max(0.05, best.Value[0] * 0.10) ? rec : best.Key;
+                    }
+                    if (pick != state) SetMany(adapter, keys, opts[pick], opts[state]);
+                    double[] ks;
+                    known = score.TryGetValue(pick, out ks);
+                    if (known) { kS = ks[0]; kGw = ks[1]; kNet = ks[2]; kLoss = (int)ks[3]; }
+                    say("B\t" + gi + "\t" + pick);
+                    if (stopped()) { say("S"); return 0; }
+                }
+                if (!known) kS = Measure(adapter, out kGw, out kNet, out kLoss);
+                say("F\t" + Fmt(kS) + "\t" + Fmt(kGw) + "\t" + Fmt(kNet) + "\t" + kLoss);
+                say("D");
+                return 0;
+            }
+            catch (Exception ex) { say("E\t" + ex.Message.Replace('\t', ' ').Replace('\n', ' ')); return 1; }
+        }
+
+        static string Fmt(double v) { return v.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture); }
+
+        // Sets the values that differ, then restarts the adapter once so they all take effect now.
+        static void SetMany(string adapter, string[] keys, string[] to, string[] from)
+        {
+            var sb = new StringBuilder("$ErrorActionPreference = 'Continue'\r\n");
+            int count = 0;
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (string.Equals(to[i], from[i], StringComparison.OrdinalIgnoreCase)) continue;
+                sb.Append("Set-NetAdapterAdvancedProperty -Name " + Q(adapter) + " -RegistryKeyword " + Q(keys[i]) + " -RegistryValue " + Q(to[i]) + " -NoRestart\r\n");
+                count++;
+            }
+            if (count == 0) return;
+            sb.Append("Restart-NetAdapter -Name " + Q(adapter) + " -Confirm:$false\r\nexit 0\r\n");
+            var psi = new ProcessStartInfo(Store.PowerShellExe, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(sb.ToString())))
+            { UseShellExecute = false, CreateNoWindow = true };
+            using (var p = Process.Start(psi)) p.WaitForExit(60000);
+        }
+
+        // Waits for the link to come back, then pings the router and the internet. Lower score = faster.
+        static double Measure(string adapter, out double gwMs, out double netMs, out int lossPct)
+        {
+            gwMs = netMs = -1; lossPct = 100;
+            System.Net.IPAddress gw = null;
+            var until = DateTime.Now.AddSeconds(30);
+            using (var ping = new System.Net.NetworkInformation.Ping())
+            {
+                bool up = false;
+                while (DateTime.Now < until)
+                {
+                    gw = GatewayOf(adapter);
+                    if (gw != null) { try { if (ping.Send(gw, 300).Status == System.Net.NetworkInformation.IPStatus.Success) { up = true; break; } } catch { } }
+                    Thread.Sleep(250);
+                }
+                if (!up) return 999;
+                Thread.Sleep(1000);   // let the link settle
+                // The adapter's settings only change the first hop, so the score is the router ping. The first replies after
+                // a restart are slow while the link settles, so they're skipped; the typical (median) ping of the rest counts.
+                // The internet ping is shown, not scored: the route out there moves by several ms on its own.
+                var g = Times(ping, gw, 60, 400, 5);
+                var t = Times(ping, System.Net.IPAddress.Parse("1.1.1.1"), 10, 1000, 30);
+                int lost = 70 - g.Count - t.Count;
+                lossPct = lost * 100 / 70;
+                if (g.Count < 20) return 999;
+                gwMs = Median(g.Skip(10).ToList());
+                netMs = t.Count > 0 ? Median(t) : -1;
+                return gwMs + (60 - g.Count) * 5;
+            }
+        }
+
+        static List<double> Times(System.Net.NetworkInformation.Ping ping, System.Net.IPAddress ip, int count, int timeout, int gapMs)
+        {
+            var list = new List<double>();
+            for (int i = 0; i < count; i++)
+            {
+                var sw = Stopwatch.StartNew();
+                try { if (ping.Send(ip, timeout).Status == System.Net.NetworkInformation.IPStatus.Success) list.Add(sw.Elapsed.TotalMilliseconds); } catch { }
+                Thread.Sleep(gapMs);
+            }
+            return list;
+        }
+
+        static double Median(List<double> v) { var s = v.OrderBy(x => x).ToList(); return s[s.Count / 2]; }
+
+        static System.Net.IPAddress GatewayOf(string adapter)
+        {
+            try
+            {
+                foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (!string.Equals(ni.Name, adapter, StringComparison.OrdinalIgnoreCase) || ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                    foreach (var g in ni.GetIPProperties().GatewayAddresses)
+                        if (g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !g.Address.Equals(System.Net.IPAddress.Any)) return g.Address;
+                }
+            }
+            catch { }
+            return null;
         }
     }
 
@@ -4943,11 +5291,13 @@ namespace MouseSettingsApp
         public static int SwHome { get { return GetInt("swhome"); } set { SetInt("swhome", value); } }
         public static int PsTrigger { get { return GetInt("pstrig"); } set { SetInt("pstrig", value); } }
         // Layout: sidebar on the right, icons-only sidebar, sections hidden from it (bit per section), and where GearDeck opens
-        // (0 = the last page used, 1-4 = Mouse, Keyboard, Controller, Monitor).
+        // (0 = the last page used, 1-6 = Mouse, Keyboard, Controller, Monitor, Network, Input delay).
         public static bool NavRight { get { return GetInt("navright") == 1; } set { SetInt("navright", value ? 1 : 0); } }
         public static bool NavCompact { get { return GetInt("navcompact") == 1; } set { SetInt("navcompact", value ? 1 : 0); } }
-        public static int NavHidden { get { return GetInt("navhide") & 31; } set { SetInt("navhide", value & 31); } }
-        public static int StartGroup { get { int v = GetInt("startgroup"); return v >= 0 && v <= 5 ? v : 0; } set { SetInt("startgroup", value); } }
+        public static int NavHidden { get { return GetInt("navhide") & 63; } set { SetInt("navhide", value & 63); } }
+        public static int StartGroup { get { int v = GetInt("startgroup"); return v >= 0 && v <= 6 ? v : 0; } set { SetInt("startgroup", value); } }
+        // Input delay check switched on (it only listens while it's on).
+        public static bool DelayCheck { get { return GetInt("delaycheck") == 1; } set { SetInt("delaycheck", value ? 1 : 0); } }
 
         // A GearDeck shortcut in the Startup folder, so Task Manager and Settings > Startup show GearDeck with its own
         // name and icon (a Run entry showed up as "Windows PowerShell"). Older versions used the Run entry: it's removed.
@@ -6286,15 +6636,20 @@ namespace MouseSettingsApp
         public GsSettings Settings;
         public event EventHandler Changed;
         int hover = -1;
-        static readonly int[] Order = { 8, 9, 10, 11, 4, 5, 18, 19, 16, 17, 0, 1, 2, 3, 6, 7, 13, 14, 12, 15 };
+        static readonly int[] Base = { 8, 9, 10, 11, 4, 5, 18, 19, 16, 17, 0, 1, 2, 3, 6, 7, 13, 14, 12, 15 };
+        // With C1-C4 and T1-T3 (Tarantula CE): 7 across, so all 27 fit in the same space.
+        static readonly int[] WithExtras = { 8, 9, 10, 11, 4, 5, 18, 19, 16, 17, 20, 21, 22, 23, 24, 25, 26, 0, 1, 2, 3, 6, 7, 13, 14, 12, 15 };
+        bool Extras { get { return Settings != null && Settings.Has[GsSettings.C1]; } }
+        int[] Order { get { return Extras ? WithExtras : Base; } }
         public GsChips()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
         Rectangle Chip(int k)
         {
-            int w = (Width - 4 * 8) / 5, h = (Height - 3 * 6) / 4;
-            return new Rectangle((k % 5) * (w + 8), (k / 5) * (h + 6), w, h);
+            int cols = Extras ? 7 : 5, gap = Extras ? 6 : 8;
+            int w = (Width - (cols - 1) * gap) / cols, h = (Height - 3 * 6) / 4;
+            return new Rectangle((k % cols) * (w + gap), (k / cols) * (h + 6), w, h);
         }
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -6339,11 +6694,11 @@ namespace MouseSettingsApp
             menu.Items.Add(new ToolStripLabel(GsSettings.Slots[slot] + " does:") { Font = Ui.Bold, ForeColor = Ui.Muted });
             var values = new List<int> { 0 };
             foreach (int t in GsSettings.Targets) if (t != GsSettings.OwnCode(slot)) values.Add(t);
-            if (slot != GsSettings.L4 && slot != GsSettings.R4) values.Add(GsSettings.Nothing);
+            if (!GsSettings.IsExtra(slot)) values.Add(GsSettings.Nothing);
             foreach (int v in values)
             {
                 int val = v;
-                string name = v == 0 ? (slot == GsSettings.L4 || slot == GsSettings.R4 ? "Nothing" : GsSettings.Slots[slot] + " (normal)") : GsSettings.CodeName(v);
+                string name = v == 0 ? (GsSettings.IsExtra(slot) ? "Nothing" : GsSettings.Slots[slot] + " (normal)") : GsSettings.CodeName(v);
                 var item = new ToolStripMenuItem(name) { Checked = Settings.Map[slot] == v };
                 item.Click += delegate { Settings.Map[slot] = val; Invalidate(); if (Changed != null) Changed(this, EventArgs.Empty); };
                 menu.Items.Add(item);
@@ -6410,6 +6765,15 @@ namespace MouseSettingsApp
             Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle((int)(w + 12), 0, Width - (int)w - 12, Height), Enabled ? ForeColor : Ui.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
+    }
+
+    // A label drawn off-screen first, so text that changes several times a second doesn't blink.
+    class SmoothLabel : Label
+    {
+        public SmoothLabel() { DoubleBuffered = true; }
+        // Setting the same text or color again does nothing (no repaint).
+        public override string Text { get { return base.Text; } set { if (base.Text != (value ?? "")) base.Text = value; } }
+        public override Color ForeColor { get { return base.ForeColor; } set { if (base.ForeColor != value) base.ForeColor = value; } }
     }
 
     // A big, easy-to-see checkbox drawn in the app's colors. It never takes focus, so a scrolling list doesn't jump when you click it.
@@ -8094,7 +8458,7 @@ namespace MouseSettingsApp
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27, PageDelay = 28;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -8241,8 +8605,8 @@ namespace MouseSettingsApp
             nav.Controls.Add(logo);
             navTitle = new Label { Text = "GearDeck", Font = new Font("Segoe UI", 13F, FontStyle.Bold), ForeColor = Ui.SidebarTitle, Location = new Point(54, 22), Size = new Size(150, 30), BackColor = Ui.Sidebar };
             nav.Controls.Add(navTitle);
-            string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "App" };
-            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE839", "\uE713" };
+            string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "Input delay", "App" };
+            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE839", "\uE916", "\uE713" };
             navButtons = new NavButton[names.Length];
             for (int i = 0; i < names.Length; i++)
             {
@@ -8256,10 +8620,10 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27 }, new[] { 13, 26 } };   // pages 11 and 12 were Profiles and Auto switch
-        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters" };
-        readonly int[] groupLast = { 0, 6, 16, 23, 27, 13 };
-        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839" };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27 }, new[] { 28 }, new[] { 13, 26 } };   // pages 11 and 12 were Profiles and Auto switch
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters", "Input delay" };
+        readonly int[] groupLast = { 0, 6, 16, 23, 27, 28, 13 };
+        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839", "\uE916" };
         Panel tabBar;
         int curPage = -1;
         Devices devs;
@@ -8411,7 +8775,7 @@ namespace MouseSettingsApp
         void BuildPages()
         {
             BuildTabBar();
-            pages = new Panel[28];
+            pages = new Panel[29];
             for (int i = 0; i < pages.Length; i++)
             {
                 pages[i] = new Panel { Bounds = new Rectangle(238, 22, 662, 582), Visible = false, BackColor = Ui.Page };
@@ -8441,6 +8805,7 @@ namespace MouseSettingsApp
             BuildAppPage(pages[PageApp]);
             BuildLayoutPage(pages[PageLayout]);
             BuildNetworkPage(pages[PageNet]);
+            BuildDelayPage(pages[PageDelay]);
             BuildMonitorPage(pages[PageMon]);
             BuildMonitorTestPage(pages[PageMonTest]);
             BuildMonitorOsdPage(pages[PageMonOsd]);
@@ -8909,6 +9274,8 @@ namespace MouseSettingsApp
                 kbKind = found ? kind : 0;
                 kbRates = rates;
                 kbHasRate = found && rate > 0;
+                kbReadHz = kbHasRate ? rate : 0;
+                kbReadDone = true;
                 if (!kbHasRate) kbRateNow.Text = found ? "No answer" : "Not available with your keyboard";
                 UpdateKeyboardRateButtons(rate);
                 if (done != null) done(rate);
@@ -12837,6 +13204,7 @@ namespace MouseSettingsApp
             if (dx == 0 && dy == 0) return;
             var rawDev = Marshal.ReadIntPtr(rawBuffer, 8);
             NoteMouse(rawDev);
+            if (delayOn && rawDev == activeHandle) DelayMouseReport();
             if (bestMeasuring && rawDev == activeHandle)
             {
                 int b = (int)((clock.Elapsed.TotalMilliseconds - bestStart) / 100);
@@ -13020,7 +13388,12 @@ namespace MouseSettingsApp
 
         Label netInfo;
         Panel netList;
-        Button netOptBtn, netUndoBtn, netDefBtn, netCheckBtn;
+        Button netUndoBtn, netDefBtn, netCheckBtn, netTestBtn;
+        bool netTesting;
+        System.Windows.Forms.Timer netTestTimer;
+        NetAdapter netTestAdapter;
+        List<NetTuner.TestItem> netTestItems;
+        List<NetChange> netTestSets;
         List<NetAdapter> netAdapters;
         List<NetChange> netChanges = new List<NetChange>();
         bool netBusy;
@@ -13037,18 +13410,196 @@ namespace MouseSettingsApp
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 44), UseMnemonic = false
             };
             p.Controls.Add(netInfo);
-            netOptBtn = Ui.MakeButton("Optimize", new Rectangle(0, 90, 176, 44), true);
+            netTestBtn = Ui.MakeButton("Test settings", new Rectangle(0, 90, 176, 44), true);
             netUndoBtn = Ui.MakeButton("Undo my changes", new Rectangle(184, 90, 160, 44), false);
             netDefBtn = Ui.MakeButton("Windows defaults", new Rectangle(352, 90, 168, 44), false);
             netCheckBtn = Ui.MakeButton("Check again", new Rectangle(528, 90, 124, 44), false);
             netDefBtn.Click += delegate { DefaultNetwork(); };
-            netOptBtn.Click += delegate { OptimizeNetwork(); };
+            netTestBtn.Click += delegate { if (netTesting) StopNetTest(); else TestNetwork(); };
             netUndoBtn.Click += delegate { UndoNetwork(); };
             netCheckBtn.Click += delegate { LoadNetwork(); };
-            p.Controls.AddRange(new Control[] { netOptBtn, netUndoBtn, netDefBtn, netCheckBtn });
+            p.Controls.AddRange(new Control[] { netTestBtn, netUndoBtn, netDefBtn, netCheckBtn });
             netList = new Panel { Location = new Point(0, 148), Size = new Size(662, 430), AutoScroll = true, BackColor = Ui.Page };
             p.Controls.Add(netList);
-            netOptBtn.Enabled = netUndoBtn.Enabled = netDefBtn.Enabled = false;
+            netUndoBtn.Enabled = netDefBtn.Enabled = netTestBtn.Enabled = false;
+        }
+
+        // The adapter to test: the connected one (cable first), and what to try on it.
+        NetAdapter NetTestTarget(out List<NetTuner.TestItem> items)
+        {
+            items = null;
+            if (netAdapters == null) return null;
+            var a = netAdapters.Where(x => x.Up).OrderBy(x => x.WiFi ? 1 : 0).FirstOrDefault();
+            if (a != null) items = NetTuner.TestPlan(a, netSkip);
+            return a;
+        }
+
+        // One button for everything: sets the ticked settings that a quick ping test can't judge (power saving, buffers,
+        // Wi-Fi and so on) to GearDeck's pick on every adapter, then tests the ones that change ping on the adapter you use.
+        void TestNetwork()
+        {
+            if (netBusy || netTesting) return;
+            List<NetTuner.TestItem> items;
+            var a = NetTestTarget(out items);
+            if (items == null) items = new List<NetTuner.TestItem>();
+            var tested = new HashSet<string>(items.SelectMany(i => i.Props).Select(p => p.Keyword), StringComparer.OrdinalIgnoreCase);
+            var sets = NetPicked().Where(c => !(c.Adapter == a && tested.Contains(c.Prop.Keyword))).ToList();
+            if (sets.Count == 0 && items.Count == 0)
+            {
+                SetStatus(a == null ? "Nothing to change, and nothing to test: connect to the internet to test your adapter." : "Nothing to change or test (or you unticked it).");
+                return;
+            }
+            int trials = items.Count > 0 ? 1 + items.Sum(i => i.Options.Count - 1) : 0, settingCount = items.Sum(i => i.Props.Count);
+            int minutes = Math.Max(1, (trials * 9 + (sets.Count > 0 ? 15 : 0) + 59) / 60);
+            string ask = (sets.Count > 0 ? "Set " + sets.Count + " setting" + (sets.Count == 1 ? "" : "s") : "") +
+                         (sets.Count > 0 && items.Count > 0 ? " and test " : items.Count > 0 ? "Test " : "") +
+                         (items.Count > 0 ? settingCount + " setting" + (settingCount == 1 ? "" : "s") + " (" + trials + " tries)" : "") + ", about " + minutes + " min? Internet drops briefly.";
+            ShowConfirmBox(ask, "", "Test", () =>
+            {
+                if (netBusy || netTesting) return;
+                // Remember how each setting was before GearDeck first touched it, so Undo can put it back.
+                try
+                {
+                    var backup = NetTuner.LoadBackup();
+                    foreach (var p in items.SelectMany(i => i.Props)) { string key = a.Name + "\t" + p.Keyword; if (!backup.ContainsKey(key)) backup[key] = p.Reg; }
+                    foreach (var c in sets) { string key = c.Adapter.Name + "\t" + c.Prop.Keyword; if (!backup.ContainsKey(key)) backup[key] = c.Prop.Reg; }
+                    NetTuner.SaveBackup(backup);
+                }
+                catch { }
+                Process proc;
+                bool blocked;
+                string err = NetTuner.StartTest(items.Count > 0 ? a : null, items, sets, out proc, out blocked);
+                if (err != null)
+                {
+                    // Windows won't start GearDeck.exe as admin right now: still set what doesn't need testing, the other way.
+                    if (blocked && sets.Count > 0)
+                    {
+                        SetStatus(err);
+                        RunNetChange("Setting " + sets.Count + " settings (testing needs GearDeck.exe, which Windows is blocking right now)...",
+                            () => NetTuner.Apply(sets.Select(c => new KeyValuePair<NetAdapter, NetProp>(c.Adapter, c.Prop)), p => sets.First(c => c.Prop == p).ToReg),
+                            sets.Count, 1);
+                    }
+                    else SetStatus(err);
+                    return;
+                }
+                netTesting = netBusy = true;
+                netTestAdapter = a; netTestItems = items; netTestSets = sets;
+                netUndoBtn.Enabled = netDefBtn.Enabled = netCheckBtn.Enabled = false;
+                netTestBtn.Text = "Stop test"; netTestBtn.Enabled = true;
+                SetStatus("Testing your network settings. Leave games and downloads off until it's done.");
+                if (netTestTimer == null) { netTestTimer = new System.Windows.Forms.Timer { Interval = 700 }; netTestTimer.Tick += delegate { ShowNetTest(false); }; }
+                netTestShown = null;
+                netTestTimer.Start();
+                ShowNetTest(false);
+                RunInBackground(() => { try { using (proc) proc.WaitForExit(30 * 60 * 1000); } catch { } }, () =>
+                {
+                    netTestTimer.Stop();
+                    netTesting = netBusy = false;
+                    netTestBtn.Text = "Test settings";
+                    ShowNetTest(true);
+                    try { File.Delete(NetTuner.StopFile); } catch { }
+                });
+            });
+        }
+
+        void StopNetTest()
+        {
+            try { Directory.CreateDirectory(Store.DataDir); File.WriteAllText(NetTuner.StopFile, "stop"); } catch { }
+            netTestBtn.Enabled = false;
+            netInfo.Text = "Stopping after this try, keeping the fastest found so far...";
+        }
+
+        // Shows the test as it goes (read from the file the admin copy writes), and the result at the end.
+        string netTestShown;   // what the list shows now, so it's only rebuilt when the test moves on (no flicker)
+
+        void ShowNetTest(bool finished)
+        {
+            string text;
+            try
+            {
+                using (var fs = new FileStream(NetTuner.TestFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var r = new StreamReader(fs)) text = r.ReadToEnd();
+            }
+            catch { text = ""; }
+            if (!finished && text == netTestShown) return;
+            netTestShown = finished ? null : text;
+            string[] lines = text.Split('\n');
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            int total = 0, at = 0, setting = -1, setDone = -1;
+            string now = null, error = null, firstScore = null, finalScore = null, firstGw = null, finalGw = null, firstNet = null, finalNet = null;
+            bool stoppedEarly = false, done = false;
+            var tried = new List<string[]>();
+            var picked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in lines)
+            {
+                var f = raw.TrimEnd('\r').Split('\t');
+                if (f[0] == "N" && f.Length > 1) int.TryParse(f[1], out total);
+                else if (f[0] == "P" && f.Length > 1) int.TryParse(f[1], out setting);
+                else if (f[0] == "Q" && f.Length > 1) int.TryParse(f[1], out setDone);
+                else if (f[0] == "R" && f.Length > 3) { int.TryParse(f[1], out at); now = f[2] + "\t" + f[3]; }
+                else if (f[0] == "T" && f.Length > 6) { tried.Add(f); if (firstScore == null) { firstScore = f[3]; firstGw = f[4]; firstNet = f[5]; } }
+                else if (f[0] == "B" && f.Length > 2) picked[f[1]] = f[2];
+                else if (f[0] == "F" && f.Length > 3) { finalScore = f[1]; finalGw = f[2]; finalNet = f[3]; }
+                else if (f[0] == "S") stoppedEarly = true;
+                else if (f[0] == "D") done = true;
+                else if (f[0] == "E" && f.Length > 1) error = f[1];
+            }
+            // R, T and B lines name a try-out and a choice by number (see NetTuner.RunAdminTest)
+            Func<string, NetTuner.TestItem> itemOf = s => { int i; return netTestItems != null && int.TryParse(s, out i) && i >= 0 && i < netTestItems.Count ? netTestItems[i] : null; };
+            Func<NetTuner.TestItem, string, string> labelOf = (it, s) => { int i; return it != null && int.TryParse(s, out i) && i >= 0 && i < it.Labels.Count ? it.Labels[i] : s; };
+            Func<string, string> ms = s => { double v; return double.TryParse(s, System.Globalization.NumberStyles.Float, inv, out v) && v >= 0 && v < 900 ? Ms(v) : "—"; };
+
+            netList.SuspendLayout();
+            foreach (Control c in netList.Controls.Cast<Control>().ToList()) c.Dispose();
+            netList.Controls.Clear();
+            int y = 0;
+            Action<string, Font, Color, int> line = (t, font, col, h) => { netList.Controls.Add(new Label { Text = t, Font = font, ForeColor = col, Location = new Point(0, y), Size = new Size(630, h), AutoEllipsis = true, UseMnemonic = false }); y += h; };
+            if (netTestSets != null && netTestSets.Count > 0)
+            {
+                line("Set to GearDeck's pick" + (setDone >= 0 ? " ✓" : setting >= 0 ? "  (setting...)" : ""), Ui.Bold, Ui.Text, 24);
+                string names = string.Join(", ", netTestSets.Select(c => c.Prop.Display + " → " + c.ToDisp).Distinct());
+                var l = new Label { Text = names, Font = Ui.Small, ForeColor = setDone >= 0 ? Ui.Accent : Ui.Muted, Location = new Point(0, y), Size = new Size(630, 60), UseMnemonic = false };
+                using (var g = netList.CreateGraphics()) l.Height = Math.Min(120, (int)Math.Ceiling(g.MeasureString(names, l.Font, 630).Height) + 6);
+                netList.Controls.Add(l);
+                y += l.Height + 8;
+            }
+            if (netTestItems != null && netTestItems.Count > 0)
+                line((finished ? "Tested" : "Testing") + "  ·  " + (netTestAdapter != null ? netTestAdapter.Kind + "  ·  " + netTestAdapter.Desc : ""), Ui.Bold, Ui.Text, 28);
+            foreach (var grp in tried.GroupBy(t => t[1]))
+            {
+                var it = itemOf(grp.Key);
+                if (it == null) continue;
+                string pick;
+                picked.TryGetValue(grp.Key, out pick);
+                var parts = grp.Select(t => labelOf(it, t[2]) + " " + ms(t[4]) + (pick == t[2] ? " ✓" : ""));
+                line(it.Name, Ui.Bold, Ui.Text, 24);
+                line("Router ping:  " + string.Join("   ·   ", parts) + (pick == null ? "   (testing...)" : ""), Ui.Small, pick != null ? Ui.Accent : Ui.Muted, 30);
+            }
+            netList.ResumeLayout();
+
+            if (!finished)
+            {
+                string cur = "";
+                if (now != null) { var f = now.Split('\t'); var it = itemOf(f[0]); if (it != null) cur = it.Name + ": " + labelOf(it, f[1]); }
+                netInfo.Text = total == 0 && setting < 0 ? "Waiting for Windows... click Yes when it asks for GearDeck."
+                    : at == 0 ? "Setting " + Math.Max(0, setting) + " settings... the internet drops for a few seconds."
+                    : "Try " + at + " of " + total + (cur.Length > 0 ? ":  " + cur : "") + ". The internet drops for a few seconds each time.";
+                return;
+            }
+            if (error != null) { netInfo.Text = "The test stopped: " + error; SetStatus("Network test stopped: " + error); }
+            else if (total == 0 && setting < 0) { netInfo.Text = "Nothing ran. Windows needs your OK (click Yes when it asks)."; SetStatus("Network test didn't run."); }
+            else
+            {
+                string setText = setDone > 0 ? "Set " + setDone + " setting" + (setDone == 1 ? "" : "s") + ". " : "";
+                string head = setText + (stoppedEarly ? "Stopped early: kept the fastest found so far." : total == 0 ? "Done." : done ? "Done: each tested setting is now on its fastest value (✓)." : "The test ended.");
+                string gain = finalGw != null ? "  Router ping " + ms(firstGw) + " → " + ms(finalGw) + ", internet " + ms(firstNet) + " → " + ms(finalNet) + "." : "";
+                netInfo.Text = head + gain + " Undo puts back what you had. Check again shows every setting.";
+                SetStatus("Network test: " + head + gain);
+            }
+            netCheckBtn.Enabled = true;
+            netUndoBtn.Enabled = NetTuner.LoadBackup().Count > 0;
+            netTestBtn.Enabled = false;     // until Check again reads the adapters again
+            netDefBtn.Enabled = false;
         }
 
         // Reads every adapter in the background, then shows what would change.
@@ -13056,7 +13607,7 @@ namespace MouseSettingsApp
         {
             if (netBusy) return;
             netBusy = true;
-            netOptBtn.Enabled = netUndoBtn.Enabled = netDefBtn.Enabled = netCheckBtn.Enabled = false;
+            netUndoBtn.Enabled = netDefBtn.Enabled = netCheckBtn.Enabled = netTestBtn.Enabled = false;
             if (netAdapters == null) netInfo.Text = "Looking at your network adapters...";
             List<NetAdapter> got = null;
             RunInBackground(() => { try { got = NetTuner.Read(); } catch { } }, () =>
@@ -13132,36 +13683,16 @@ namespace MouseSettingsApp
         void UpdateNetCount()
         {
             int picked = NetPicked().Count, off = netChanges.Count - picked;
-            netOptBtn.Enabled = !netBusy && picked > 0;
+            List<NetTuner.TestItem> testable;
+            int tests = NetTestTarget(out testable) != null && testable != null ? testable.Sum(i => i.Props.Count) : 0;
+            netTestBtn.Enabled = !netBusy && (picked > 0 || tests > 0);
+            string testText = tests > 0 ? " Test settings tries every one of the " + tests + " settings on your connected adapter and keeps the fastest." : "";
             netInfo.Text = netChanges.Count > 0 && picked == 0
-                ? "Only unticked settings are left (" + off + "), so nothing will change. Tick any you want GearDeck to set."
+                ? "Only unticked settings are left (" + off + "), so they stay as they are." + testText
                 : netChanges.Count == 0
-                ? "Everything GearDeck checks is already set for gaming." + (netUndoBtn.Enabled ? " Undo puts back how it was before GearDeck changed it." : "")
+                ? "Everything GearDeck sets is already right for gaming." + testText + (netUndoBtn.Enabled ? " Undo puts back how it was." : "")
                 : picked + " setting" + (picked == 1 ? "" : "s") + " ticked to change" + (off > 0 ? " (" + off + " unticked, left alone)" : "") +
-                  ". Untick any you don't want. Optimize asks Windows for your OK, then the internet drops for a few seconds.";
-        }
-
-        void OptimizeNetwork()
-        {
-            var todo = NetPicked();
-            if (netBusy || todo.Count == 0) return;
-            ShowConfirmBox("Change " + todo.Count + " network setting" + (todo.Count == 1 ? "" : "s") + "? Internet drops for a few seconds.", "", "Optimize", () =>
-            {
-            if (netBusy) return;
-            RunNetChange("Optimizing...", () =>
-            {
-                // Remember how each setting was before GearDeck first touched it.
-                var backup = NetTuner.LoadBackup();
-                foreach (var c in todo)
-                {
-                    string key = c.Adapter.Name + "\t" + c.Prop.Keyword;
-                    if (!backup.ContainsKey(key)) backup[key] = c.Prop.Reg;
-                }
-                NetTuner.SaveBackup(backup);
-                return NetTuner.Apply(todo.Select(c => new KeyValuePair<NetAdapter, NetProp>(c.Adapter, c.Prop)),
-                                      p => todo.First(c => c.Prop == p).ToReg);
-            }, todo.Count, 1);
-            });
+                  ". Untick any you don't want." + (tests > 0 ? testText : " Test settings sets them.") + " The internet drops briefly.";
         }
 
         // Puts every setting GearDeck tunes back to the adapter driver's own default.
@@ -13215,7 +13746,7 @@ namespace MouseSettingsApp
         void RunNetChange(string busyText, Func<string> work, int count, int mode)
         {
             netBusy = true;
-            netOptBtn.Enabled = netUndoBtn.Enabled = netDefBtn.Enabled = netCheckBtn.Enabled = false;
+            netUndoBtn.Enabled = netDefBtn.Enabled = netCheckBtn.Enabled = netTestBtn.Enabled = false;
             netInfo.Text = busyText + " Click Yes when Windows asks.";
             SetStatus(busyText + " Click Yes when Windows asks for GearDeck.");
             string err = null;
@@ -13260,9 +13791,328 @@ namespace MouseSettingsApp
                 else
                 {
                     int left = NetPicked().Count;
-                    SetStatus(left == 0 ? "Network optimized: " + (count == 1 ? "1 setting" : "all " + count + " settings") + " changed." : (count - left) + " of " + count + " settings changed. The adapter refused the rest.");
+                    SetStatus(left == 0 ? "Network settings set: " + (count == 1 ? "1 setting" : "all " + count + " settings") + " changed (without testing)." : (count - left) + " of " + count + " settings changed. The adapter refused the rest.");
                 }
             });
+        }
+
+        // ---------------- Input delay section: how much delay each device adds, measured live while it's switched on
+
+        CheckBox delaySwitch;
+        Label delayHint;
+        SmoothLabel delayTotal;
+        SmoothLabel[] dlName = new SmoothLabel[5], dlValue = new SmoothLabel[5], dlDetail = new SmoothLabel[5];
+        volatile bool delayOn, delayWindowOpen;
+        System.Windows.Forms.Timer delayTimer;
+        Thread delayThread;
+        int kbReadHz; bool kbReadDone, kbReadAsked;
+        // mouse: reports counted in tenth-of-a-second buckets while it moves
+        long dlBucket = -10; int dlCount; double dlMouseLast = -1e9, dlMouseHz;
+        readonly List<double> dlMouseRates = new List<double>();
+        // controller (filled by the worker thread)
+        double dlPadHz; long dlPadAt; uint dlPsPacket; DateTime dlPsAt = DateTime.MinValue;
+        // network ping (filled by the worker thread; lock dlLock)
+        readonly object dlLock = new object();
+        readonly List<double> dlGw = new List<double>(), dlNet = new List<double>();
+        int dlGwSent, dlGwLost, dlNetSent, dlNetLost;
+        static readonly int[] CommonHz = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+
+        void BuildDelayPage(Panel p)
+        {
+            AddTitle(p, "Input delay");
+            p.Controls.Add(new Label
+            {
+                Text = "Shows how much delay each device adds before your PC gets what you do. Turn it on, then use your gear with this window open: move the mouse, move the controller sticks.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40), UseMnemonic = false
+            });
+            delaySwitch = MakeToggle(p, "Check input delay", "Off: nothing is measured. On: GearDeck measures live while its window is open.", 84);
+            delaySwitch.Checked = Store.DelayCheck;
+            delaySwitch.CheckedChanged += delegate
+            {
+                try { Store.DelayCheck = delaySwitch.Checked; } catch { }
+                if (delaySwitch.Checked) StartDelay(); else StopDelay();
+                SetStatus(delaySwitch.Checked ? "Input delay check is on. Move your mouse and controller sticks to measure them." : "Input delay check is off. Nothing is being measured.");
+            };
+            string[] names = { "Mouse", "Keyboard", "Controller", "Display", "Network (ping)" };
+            for (int i = 0; i < 5; i++)
+            {
+                int y = 152 + i * 72;
+                dlName[i] = new SmoothLabel { Text = names[i], Font = Ui.Bold, Location = new Point(0, y), Size = new Size(420, 26), AutoEllipsis = true, UseMnemonic = false };
+                dlValue[i] = new SmoothLabel { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(420, y), Size = new Size(230, 26), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
+                dlDetail[i] = new SmoothLabel { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, y + 26), Size = new Size(650, 40), UseMnemonic = false };
+                p.Controls.AddRange(new Control[] { dlName[i], dlValue[i], dlDetail[i] });
+            }
+            delayTotal = new SmoothLabel { Font = Ui.Bold, Location = new Point(0, 516), Size = new Size(650, 26), UseMnemonic = false };
+            delayHint = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 542), Size = new Size(650, 40), UseMnemonic = false,
+                Text = "Each number is the average delay that part adds (half the time between two readings). Games and Windows add their own on top." };
+            p.Controls.Add(delayTotal); p.Controls.Add(delayHint);
+            delayTimer = new System.Windows.Forms.Timer { Interval = 300 };
+            delayTimer.Tick += delegate { UpdateDelay(); };
+            FormClosed += delegate { delayOn = false; };
+            if (delaySwitch.Checked) StartDelay(); else ShowDelayOff();
+        }
+
+        void StartDelay()
+        {
+            delayOn = true;
+            delayWindowOpen = true;
+            lock (dlLock) { dlGw.Clear(); dlNet.Clear(); dlGwSent = dlGwLost = dlNetSent = dlNetLost = 0; }
+            dlMouseRates.Clear(); dlMouseHz = 0; dlPadHz = 0; dlPsAt = DateTime.MinValue;
+            if (delayThread == null || !delayThread.IsAlive)
+            {
+                delayThread = new Thread(DelayWorker) { IsBackground = true, Name = "InputDelay" };
+                delayThread.Start();
+            }
+            delayTimer.Start();
+            UpdateDelay();
+        }
+
+        void StopDelay()
+        {
+            delayOn = false;
+            delayTimer.Stop();
+            ShowDelayOff();
+        }
+
+        void ShowDelayOff()
+        {
+            for (int i = 0; i < 5; i++) { dlValue[i].Text = "Off"; dlValue[i].ForeColor = Ui.Muted; }
+            dlDetail[0].Text = dlDetail[1].Text = dlDetail[2].Text = dlDetail[3].Text = dlDetail[4].Text = "";
+            delayTotal.Text = "Turn on \"Check input delay\" to measure.";
+            SetDelaySub("Off", 0);
+        }
+
+        void SetDelaySub(string sub, int dot)
+        {
+            if (navButtons == null || navButtons.Length < 7) return;
+            if (navButtons[5].Sub != sub || navButtons[5].Dot != dot) { navButtons[5].Sub = sub; navButtons[5].Dot = dot; navButtons[5].Invalidate(); }
+        }
+
+        // Called for every movement report of the mouse in use (only while the check is on).
+        void DelayMouseReport()
+        {
+            double now = clock.Elapsed.TotalMilliseconds;
+            long b = (long)(now / 100);
+            if (b != dlBucket)
+            {
+                if (b == dlBucket + 1 && dlCount > 1)
+                {
+                    dlMouseRates.Add(dlCount * 10.0);
+                    if (dlMouseRates.Count > 30) dlMouseRates.RemoveAt(0);
+                }
+                dlBucket = b; dlCount = 0;
+            }
+            dlCount++;
+            dlMouseLast = now;
+        }
+
+        static int SnapHz(double hz)
+        {
+            int n = CommonHz.OrderBy(c => Math.Abs(c - hz)).First();
+            return Math.Abs(n - hz) / n < 0.15 ? n : (int)Math.Round(hz);
+        }
+
+        static string Ms(double ms) { return ms < 0.995 ? ms.ToString("0.00") + " ms" : ms < 9.95 ? ms.ToString("0.0") + " ms" : Math.Round(ms) + " ms"; }
+
+        static double Percentile(List<double> v, double q)
+        {
+            if (v.Count == 0) return 0;
+            var s = v.OrderBy(x => x).ToList();
+            return s[Math.Min(s.Count - 1, (int)(q * s.Count))];
+        }
+
+        void UpdateDelay()
+        {
+            if (!delayOn) return;
+            delayWindowOpen = Visible && WindowState != FormWindowState.Minimized;
+            // Ask the keyboard for its rate once the window is up (asked earlier, the answer can't arrive).
+            if (!kbReadAsked && IsHandleCreated) { kbReadAsked = true; if (!kbReadDone) RefreshKeyboardRate(1, r => { }); }
+            double now = clock.Elapsed.TotalMilliseconds, total = 0;
+            bool any = false;
+
+            // Mouse
+            string mouseName = logi != null ? logi.ToString() : activeMouseName ?? (devs != null ? devs.Mouse : null);
+            dlName[0].Text = "Mouse" + (mouseName != null ? "  ·  " + mouseName : "");
+            if (dlMouseRates.Count >= 3) dlMouseHz = Percentile(dlMouseRates, 0.75);
+            bool moving = now - dlMouseLast < 1500;
+            if (dlMouseHz >= 50)
+            {
+                int hz = SnapHz(dlMouseHz);
+                double avg = 500.0 / hz;
+                dlValue[0].Text = Ms(avg); dlValue[0].ForeColor = Ui.Accent;
+                dlDetail[0].Text = hz + " Hz: a new reading every " + Ms(1000.0 / hz) + "." + (moving ? "" : " Move the mouse to measure again.") +
+                    (hz < 1000 ? " Raise the polling rate on Mouse > DPI & Hz for less delay." : "");
+                total += avg; any = true;
+            }
+            else { dlValue[0].Text = "Move it"; dlValue[0].ForeColor = Ui.Muted; dlDetail[0].Text = "Move your mouse in fast circles over this window."; }
+
+            // Keyboard: its own polling rate, when GearDeck can read it
+            dlName[1].Text = "Keyboard" + (devs != null && devs.Keyboard != null ? "  ·  " + devs.Keyboard : "");
+            if (kbReadHz > 0)
+            {
+                dlValue[1].Text = Ms(500.0 / kbReadHz); dlValue[1].ForeColor = Ui.Accent;
+                dlDetail[1].Text = "Read from the keyboard: " + kbReadHz + " Hz, a new reading every " + Ms(1000.0 / kbReadHz) + "." + (kbReadHz < 1000 ? " Raise it on Keyboard > Settings." : "");
+            }
+            else
+            {
+                dlValue[1].Text = kbReadDone ? "≈ 0.50 ms" : "Checking..."; dlValue[1].ForeColor = Ui.Muted;
+                dlDetail[1].Text = kbReadDone ? "GearDeck can't read this keyboard's rate. Most keyboards send 1000 readings a second (about 0.5 ms)." : "";
+            }
+
+            // Controller
+            dlName[2].Text = "Controller" + (devs != null && devs.Controller != null ? "  ·  " + devs.Controller : "");
+            if (psLive != null && psLive.Alive)
+            {
+                uint pk = psLive.State.Packet;
+                var t = DateTime.Now;
+                double secs = (t - dlPsAt).TotalSeconds;
+                if (dlPsAt != DateTime.MinValue && secs > 0.5 && pk >= dlPsPacket) { double r = (pk - dlPsPacket) / secs; if (r >= 50) { dlPadHz = r; dlPadAt = Environment.TickCount; } }
+                if (dlPsAt == DateTime.MinValue || secs > 0.5) { dlPsPacket = pk; dlPsAt = t; }
+            }
+            if (devs != null && devs.Controller == null) dlPadHz = 0;   // unplugged: forget the old reading
+            double padHz = dlPadHz;
+            if (padHz >= 50)
+            {
+                int hz = SnapHz(padHz);
+                dlValue[2].Text = Ms(500.0 / hz); dlValue[2].ForeColor = Ui.Accent;
+                dlDetail[2].Text = hz + " Hz: a new reading every " + Ms(1000.0 / hz) + "." + (Environment.TickCount - dlPadAt > 4000 ? " Move the sticks to measure again." : "");
+            }
+            else if (devs != null && devs.Controller != null) { dlValue[2].Text = "Move sticks"; dlValue[2].ForeColor = Ui.Muted; dlDetail[2].Text = "Spin both sticks for a second to measure."; }
+            else { dlValue[2].Text = "Not connected"; dlValue[2].ForeColor = Ui.Muted; dlDetail[2].Text = "Plug in or turn on a controller."; }
+
+            // Display: half a frame on average at the current refresh rate
+            Displays.Info m = null;
+            try { var all = monList != null && monList.Count > 0 ? monList : Displays.All(); int here = MonHere(); if (here >= 0 && here < all.Count) m = all[here]; } catch { }
+            if (m != null && m.Hz > 0)
+            {
+                dlName[3].Text = "Display" + (m.Monitor != null ? "  ·  " + m.Monitor : "");
+                double avg = 500.0 / m.Hz;
+                dlValue[3].Text = Ms(avg); dlValue[3].ForeColor = Ui.Accent;
+                dlDetail[3].Text = m.Hz + " Hz: a new frame every " + Ms(1000.0 / m.Hz) + "." + (m.MaxHz > m.Hz + 1 ? " It can do " + m.MaxHz + " Hz: set it on Monitor > Settings." : "");
+                total += avg; any = true;
+            }
+            else { dlValue[3].Text = "—"; dlDetail[3].Text = "Couldn't read this display."; }
+
+            // Network
+            double gw, net, gwJit, netJit; int gwLoss, netLoss;
+            lock (dlLock)
+            {
+                gw = dlGw.Count > 0 ? dlGw.Average() : -1; net = dlNet.Count > 0 ? dlNet.Average() : -1;
+                gwJit = Jitter(dlGw); netJit = Jitter(dlNet);
+                gwLoss = dlGwSent > 0 ? dlGwLost * 100 / dlGwSent : 0; netLoss = dlNetSent > 0 ? dlNetLost * 100 / dlNetSent : 0;
+            }
+            if (net >= 0)
+            {
+                dlValue[4].Text = Ms(net); dlValue[4].ForeColor = Ui.Accent;
+                dlDetail[4].Text = "Internet " + Ms(net) + " (jitter " + Ms(netJit) + (netLoss > 0 ? ", " + netLoss + "% lost" : "") + ")" +
+                    (gw >= 0 ? "  ·  router " + Ms(gw) + " (jitter " + Ms(gwJit) + (gwLoss > 0 ? ", " + gwLoss + "% lost" : "") + ")" : "") + ". Lower jitter means steadier aim online.";
+            }
+            else { dlValue[4].Text = dlNetSent > 2 ? "No answer" : "Measuring..."; dlValue[4].ForeColor = Ui.Muted; dlDetail[4].Text = dlNetSent > 2 ? "The internet didn't answer. Check your connection." : ""; }
+
+            delayTotal.Text = any ? "Mouse to screen: about " + Ms(total) + " added by your mouse and display on average." : "Move your mouse to measure.";
+            SetDelaySub("On" + (any ? "  ·  " + Ms(total) : ""), 1);
+        }
+
+        static double Jitter(List<double> v)
+        {
+            if (v.Count < 2) return 0;
+            double s = 0;
+            for (int i = 1; i < v.Count; i++) s += Math.Abs(v[i] - v[i - 1]);
+            return s / (v.Count - 1);
+        }
+
+        // Background work while the check is on: controller readings (in short bursts while the sticks move) and pings.
+        void DelayWorker()
+        {
+            try { DelayLoop(); } catch { }   // never let this thread take GearDeck down
+        }
+
+        void DelayLoop()
+        {
+            int slot = -1, nextFind = 0, nextPing = 0, nextBurst = 0;
+            var lastPad = new Pad.Gamepad();
+            System.Net.IPAddress gateway = null; int nextGw = 0;
+            using (var ping = new System.Net.NetworkInformation.Ping())
+                while (delayOn)
+                {
+                    try
+                    {
+                        if (!delayWindowOpen) { Thread.Sleep(250); continue; }
+                        int now = Environment.TickCount;
+                        if (slot < 0 && now - nextFind >= 0)
+                        {
+                            nextFind = now + 2000;
+                            for (int i = 0; i < 4 && slot < 0; i++) { Pad.State s0; if (Pad.GetState(i, out s0) == 0) { slot = i; lastPad = s0.Pad; } }
+                        }
+                        if (slot >= 0)
+                        {
+                            Pad.State s;
+                            if (Pad.GetState(slot, out s) != 0) slot = -1;
+                            else
+                            {
+                                // Measure only while you really move it (some controllers send readings even when still),
+                                // in a short burst at most every 3 seconds, so the rest of the PC isn't slowed down.
+                                var g = s.Pad;
+                                bool moved = g.Buttons != lastPad.Buttons || Math.Abs(g.LX - lastPad.LX) > 1500 || Math.Abs(g.LY - lastPad.LY) > 1500 ||
+                                             Math.Abs(g.RX - lastPad.RX) > 1500 || Math.Abs(g.RY - lastPad.RY) > 1500 || Math.Abs(g.LT - lastPad.LT) > 10 || Math.Abs(g.RT - lastPad.RT) > 10;
+                                lastPad = g;
+                                if (moved && now - nextBurst >= 0)
+                                {
+                                    var windows = new List<double>();
+                                    int calls;
+                                    Pad.MeasureChanges(slot, 500, windows, out calls);
+                                    double r = Percentile(windows, 0.75);
+                                    if (r >= 50) { dlPadHz = r; dlPadAt = Environment.TickCount; }
+                                    nextBurst = Environment.TickCount + 3000;
+                                    if (Pad.GetState(slot, out s) == 0) lastPad = s.Pad;
+                                }
+                            }
+                        }
+                        if (now - nextPing >= 0)
+                        {
+                            nextPing = now + 1000;
+                            if (gateway == null || now - nextGw >= 0) { gateway = FindGateway(); nextGw = now + 15000; }
+                            if (gateway != null) DelayPing(ping, gateway, 500, dlGw, ref dlGwSent, ref dlGwLost);
+                            DelayPing(ping, System.Net.IPAddress.Parse("1.1.1.1"), 1000, dlNet, ref dlNetSent, ref dlNetLost);
+                        }
+                        Thread.Sleep(5);
+                    }
+                    catch { Thread.Sleep(500); }
+                }
+        }
+
+        void DelayPing(System.Net.NetworkInformation.Ping ping, System.Net.IPAddress ip, int timeout, List<double> into, ref int sent, ref int lost)
+        {
+            var sw = Stopwatch.StartNew();
+            System.Net.NetworkInformation.PingReply r = null;
+            try { r = ping.Send(ip, timeout); } catch { }
+            double ms = sw.Elapsed.TotalMilliseconds;
+            lock (dlLock)
+            {
+                sent++;
+                if (r == null || r.Status != System.Net.NetworkInformation.IPStatus.Success) { lost++; return; }
+                // Windows rounds the reply time to whole milliseconds: on a fast link the stopwatch is closer.
+                into.Add(r.RoundtripTime <= 1 ? Math.Min(ms, 1.0) : r.RoundtripTime);
+                if (into.Count > 30) into.RemoveAt(0);
+                if (sent > 60) { sent = 30; lost = lost / 2; }
+            }
+        }
+
+        // The router of the connection Windows uses (the first adapter that's up and has one).
+        static System.Net.IPAddress FindGateway()
+        {
+            try
+            {
+                foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Tunnel) continue;
+                    foreach (var g in ni.GetIPProperties().GatewayAddresses)
+                        if (g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !g.Address.Equals(System.Net.IPAddress.Any)) return g.Address;
+                }
+            }
+            catch { }
+            return null;
         }
 
         // ---------------- Layout tab (next to App): where the sidebar is, how it looks, which sections it shows, where GearDeck opens
@@ -13272,9 +14122,9 @@ namespace MouseSettingsApp
         const int NavCompactWidth = 68;
         readonly ToolTip navTips = new ToolTip();
         Button[] layoutSideBtns, layoutStyleBtns, layoutShowBtns, layoutStartBtns;
-        static readonly string[] SectionNames = { "Mouse", "Keyboard", "Controller", "Monitor", "Network" };
+        static readonly string[] SectionNames = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "Input delay" };
 
-        // Sections 0-4 (Mouse, Keyboard, Controller, Monitor, Network) can be hidden; App (5) always shows.
+        // Sections 0-5 (Mouse, Keyboard, Controller, Monitor, Network, Input delay) can be hidden; App (6) always shows.
         bool GroupHidden(int g) { return g >= 0 && g < SectionNames.Length && ((navHidden >> g) & 1) != 0; }
 
         int FirstShownPage()
@@ -13336,7 +14186,7 @@ namespace MouseSettingsApp
             for (int i = 0; i < SectionNames.Length; i++)
             {
                 int g = i;
-                var b = Ui.MakeButton(SectionNames[i], new Rectangle(i * 130, 294, 122, 42), false);
+                var b = Ui.MakeButton(SectionNames[i], new Rectangle(i * 108, 294, 102, 42), false);
                 b.Click += delegate
                 {
                     navHidden ^= 1 << g;
@@ -13351,11 +14201,10 @@ namespace MouseSettingsApp
 
             p.Controls.Add(new Label { Text = "Open GearDeck on", Font = Ui.Bold, Location = new Point(0, 380), Size = new Size(300, 26) });
             layoutStartBtns = new Button[SectionNames.Length + 1];
-            int[] xs = { 0, 146, 248, 350, 452, 554 };
             for (int i = 0; i < layoutStartBtns.Length; i++)
             {
                 int sg = i;
-                var b = Ui.MakeButton(i == 0 ? "Last page used" : SectionNames[i - 1], new Rectangle(xs[i], 410, i == 0 ? 138 : 96, 42), false);
+                var b = Ui.MakeButton(i == 0 ? "Last page" : SectionNames[i - 1], new Rectangle(i * 93, 410, 88, 42), false);
                 b.Click += delegate { try { Store.StartGroup = sg; } catch { } UpdateLayoutButtons(); SetStatus("GearDeck will open on " + (sg == 0 ? "the last page you used" : SectionNames[sg - 1]) + " - saved."); };
                 layoutStartBtns[i] = b; p.Controls.Add(b);
             }
@@ -14432,7 +15281,7 @@ namespace MouseSettingsApp
             gsResetBtn.Click += delegate
             {
                 if (gsEdit == null) return;
-                for (int i = 0; i < GsSettings.Count; i++) if (i != GsSettings.L4 && i != GsSettings.R4) gsEdit.Map[i] = 0;
+                for (int i = 0; i < GsSettings.Count; i++) if (!GsSettings.IsExtra(i)) gsEdit.Map[i] = 0;
                 gsChips.Invalidate(); UpdateGsDirty();
             };
             gsReloadBtn = Ui.MakeButton("Read again", new Rectangle(424, 486, 150, 42), false);
@@ -14485,10 +15334,13 @@ namespace MouseSettingsApp
                 for (int i = 0; i < 4; i++)
                 {
                     StyleChoice(gsProfileBtns[i], i + 1 == gsProfile);
-                    gsProfileBtns[i].Text = "Profile " + (i + 1) + (i + 1 == gsInUse ? " \u2022" : "");
+                    gsProfileBtns[i].Text = "Profile " + (i + 1) + (i + 1 == gsInUse ? " (in use)" : "");
                 }
-                gsInfo.Text = "Profile " + gsProfile + (gsProfile == gsInUse ? " (in use now)" : " (not in use; switch with the profile button on the controller)") +
-                              ". Click a button to change it, then Save to controller." + (full ? "" : " Back buttons and triggers: use GameSir Connect for this model.");
+                // kept short so it fits on one line; the profile in use matters most (changes elsewhere do nothing until you switch)
+                gsInfo.ForeColor = gsProfile == gsInUse || gsInUse < 1 ? Ui.Muted : Ui.Accent;
+                gsInfo.Text = (gsProfile == gsInUse ? "Profile " + gsProfile + " is in use. Click a button to change it, then Save."
+                              : gsInUse >= 1 ? "Profile " + gsProfile + " isn't in use (profile " + gsInUse + " is), so changes here only work after you switch."
+                              : "Click a button to change it, then Save.") + (full ? "" : " Back buttons: use GameSir Connect.");
                 ShowGsSettings();
                 SetGsEnabled(true);
             });
@@ -14515,7 +15367,8 @@ namespace MouseSettingsApp
         void UpdateGsDirty()
         {
             if (gsSaveBtn == null) return;
-            gsSaveBtn.Enabled = !gsBusy && gsEdit != null && !gsEdit.SameAs(gsRead);
+            // also on a profile that isn't in use, so its buttons can be put on the one in use
+            gsSaveBtn.Enabled = !gsBusy && gsEdit != null && (!gsEdit.SameAs(gsRead) || (gsInUse >= 1 && gsInUse <= 4 && gsEdit.Profile != gsInUse));
         }
 
         void SetGsEnabled(bool on)
@@ -14529,26 +15382,65 @@ namespace MouseSettingsApp
         void SaveGameSirButtons()
         {
             if (gsBusy || gsEdit == null || gsRead == null) return;
+            SaveGameSirTo(gsEdit.Clone(), gsRead, 0);
+        }
+
+        // Saves edit (read as "before") to its profile, and to profile "alsoTo" too when that's 1-4.
+        void SaveGameSirTo(GsSettings edit, GsSettings before, int alsoTo)
+        {
+            if (edit == null || before == null) return;
+            if (gsBusy)
+            {
+                // still reading the controller after the last save: go ahead as soon as it's done
+                if (alsoTo < 1) return;
+                var wait = new System.Windows.Forms.Timer { Interval = 200 };
+                int tries = 0;
+                wait.Tick += delegate { if (gsBusy && ++tries < 50) return; wait.Stop(); wait.Dispose(); if (!gsBusy) SaveGameSirTo(edit, before, alsoTo); };
+                wait.Start();
+                return;
+            }
             gsBusy = true;
             SetGsEnabled(false);
             gsInfo.Text = "Saving...";
-            var edit = gsEdit.Clone();
-            var before = gsRead;
             string err = null;
+            bool connectOpen = false;
             RunInBackground(() =>
             {
+                try { connectOpen = Process.GetProcessesByName("GameSir Connect").Length > 0; } catch { }
                 try
                 {
                     using (var k = GameSirPad.Open(true))
-                        err = k == null ? "The controller isn't plugged in." : edit.Write(k, before);
+                    {
+                        if (k == null) { err = "The controller isn't plugged in."; return; }
+                        if (alsoTo < 1)
+                        {
+                            err = edit.Write(k, before);
+                            return;
+                        }
+                        // The same buttons on the other profile: read it, then change only what differs there.
+                        var there = GsSettings.Read(k, alsoTo);
+                        if (there == null) { err = "The controller didn't answer for profile " + alsoTo + "."; return; }
+                        var copy = there.Clone();
+                        for (int i = 0; i < GsSettings.Count; i++) if (copy.Has[i] && edit.Has[i]) copy.Map[i] = edit.Map[i];
+                        copy.Rumble = edit.Rumble; copy.DpadLock = edit.DpadLock; copy.AbxySwap = edit.AbxySwap;
+                        err = copy.Write(k, there);
+                    }
                 }
                 catch (Exception ex) { err = ex.Message; }
             }, () =>
             {
                 gsBusy = false;
+                int prof = alsoTo >= 1 ? alsoTo : edit.Profile;
                 if (err != null) { SetStatus("Not saved: " + err); gsInfo.Text = err; SetGsEnabled(true); return; }
-                SetStatus("Saved to profile " + edit.Profile + " on the controller.");
-                LoadGameSirButtons(edit.Profile);
+                // GameSir Connect can put its own copy of the buttons back while it's open.
+                string tail = connectOpen ? " Close GameSir Connect, or it may change them back." : "";
+                // Changes to a profile that isn't in use do nothing until you switch to it, so offer the one in use too.
+                int use = gsInUse;
+                if (alsoTo < 1 && use >= 1 && use <= 4 && edit.Profile != use)
+                    ShowConfirmBox("Saved to profile " + edit.Profile + ", but the controller is using profile " + use + ". Put these buttons on profile " + use + " too?" + tail, "", "Save",
+                        () => SaveGameSirTo(edit, edit, use));
+                else SetStatus("Saved to profile " + prof + " on the controller." + tail);
+                LoadGameSirButtons(prof);
             });
         }
 
@@ -14916,9 +15808,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.6";
+        public const string Version = "1.8.7";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "New Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click, sets it for low ping using what that adapter's own driver offers (power saving off, interrupt moderation off, bigger buffers and more). Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "New Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3.\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -15056,7 +15948,11 @@ namespace MouseSettingsApp
                     if (!File.Exists(cur) || Sha256(File.ReadAllBytes(cur)) != Sha256(got[f])) { same = false; break; }
                 }
                 if (same) return r;
-                r.NewVersion = ver; r.Notes = "your test version";
+                // Same number as now: it's a newer test build of this version, so say when it was saved.
+                string when = "";
+                try { when = File.GetLastWriteTime(Path.Combine(src, "GearDeck.cs")).ToShortTimeString(); } catch { }
+                r.NewVersion = ver == Version ? ver + " (new test build" + (when.Length > 0 ? " saved " + when : "") + ")" : ver;
+                r.Notes = "your test version";
                 if (!install) return r;
                 string err = BuildError(code);
                 if (err != null) { r.Error = "The test version doesn't build yet (" + err + "). Nothing was changed."; return r; }
@@ -15186,7 +16082,10 @@ namespace MouseSettingsApp
         {
             // Started by GearDeck with Windows' admin OK to change network adapter settings: do only that, with no window.
             foreach (var a in args)
+            {
                 if (a.StartsWith("--admin-net=", StringComparison.Ordinal)) { Environment.Exit(NetTuner.RunAdminJob(a.Substring(12))); return; }
+                if (a.StartsWith("--admin-nettest=", StringComparison.Ordinal)) { Environment.Exit(NetTuner.RunAdminTest(a.Substring(16))); return; }
+            }
             try { Native.SetProcessDPIAware(); } catch { }
             AppId.ForProcess();
             foreach (var a in args)
