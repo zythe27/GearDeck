@@ -1,6 +1,6 @@
-# Starts the GearDeck app. The app itself is in GearDeck.cs next to this file (same name as this script, ending in .cs).
-# It is built into GearDeck.exe in this folder (again only when the code changes), so Windows and Task Manager show
-# GearDeck with its own name and icon. If the .exe can't be built or started, GearDeck runs inside this PowerShell.
+# Starts the Axiontune app. The app itself is in the .cs file next to this one with the same name (Axiontune.cs; GearDeck.cs in older copies).
+# It is built into an .exe of the same name in this folder (again only when the code changes), so Windows and Task Manager show
+# Axiontune with its own name and icon. If the .exe can't be built or started, Axiontune runs inside this PowerShell.
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 # Started as admin from Program Files: build in a temp folder only admins can change (the user's temp folder can be
 # changed by any program, which could swap the code being built).
@@ -13,22 +13,23 @@ try {
     }
 } catch { }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$code = Join-Path $here ([IO.Path]::GetFileNameWithoutExtension($MyInvocation.MyCommand.Path) + '.cs')
+$appName = [IO.Path]::GetFileNameWithoutExtension($MyInvocation.MyCommand.Path)
+$code = Join-Path $here ($appName + '.cs')
 $appArgs = @("--appdir=$here") + @($args | ForEach-Object { "$_" })
 
-# Returns the path of an up-to-date GearDeck.exe, or $null.
-function Get-GearDeckExe {
+# Returns the path of an up-to-date app .exe, or $null.
+function Get-AppExe {
     try {
-        $exe = Join-Path $here 'GearDeck.exe'
+        $exe = Join-Path $here ($appName + '.exe')
         $stamp = "$exe.hash"
-        # The icon in your Windows accent colour (made by GearDeck), else the standard one.
+        # The icon in your Windows accent colour (made by Axiontune), else the standard one.
         $ico = Get-ChildItem $here -Filter 'icon-*.ico' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
         if (-not $ico) { $ico = Join-Path $here 'app.ico' }
         $hash = 'v1|' + (Get-FileHash $code -Algorithm SHA256).Hash
         if (Test-Path $ico) { $hash += '|' + (Get-FileHash $ico -Algorithm SHA256).Hash }
         if ((Test-Path $exe) -and (Test-Path $stamp) -and ([IO.File]::ReadAllText($stamp).Trim() -eq $hash)) { return $exe }
 
-        $tmp = Join-Path $env:TEMP ('GearDeck-' + [guid]::NewGuid().ToString('N') + '.exe')
+        $tmp = Join-Path $env:TEMP ($appName + '-' + [guid]::NewGuid().ToString('N') + '.exe')
         $cp = New-Object System.CodeDom.Compiler.CompilerParameters
         $cp.GenerateExecutable = $true
         $cp.OutputAssembly = $tmp
@@ -40,7 +41,7 @@ function Get-GearDeckExe {
         $res = (New-Object Microsoft.CSharp.CSharpCodeProvider).CompileAssemblyFromFile($cp, $code)
         if ($res.Errors.HasErrors -or -not (Test-Path $tmp)) { Remove-Item $tmp -ErrorAction SilentlyContinue; return $null }
 
-        # The old GearDeck.exe may still be closing (restart after an update): wait for it a little.
+        # The old .exe may still be closing (restart after an update): wait for it a little.
         for ($i = 0; $i -lt 40; $i++) {
             try { Move-Item $tmp $exe -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 250 }
         }
@@ -50,18 +51,18 @@ function Get-GearDeckExe {
     } catch { return $null }
 }
 
-# Smart App Control on: Windows turns down a GearDeck.exe built on this PC and says so in a notification every time,
+# Smart App Control on: Windows turns down an .exe built on this PC and says so in a notification every time,
 # so don't build or try it at all: run inside PowerShell straight away.
 $sacOn = $false
 try { $sacOn = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction Stop).VerifiedAndReputablePolicyState -eq 1 } catch { }
-$exe = if ($sacOn) { $null } else { Get-GearDeckExe }
+$exe = if ($sacOn) { $null } else { Get-AppExe }
 if ($exe) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo $exe
     $psi.Arguments = ($appArgs | ForEach-Object { '"' + ($_ -replace '"', '') + '"' }) -join ' '
     $psi.WorkingDirectory = $here
     $psi.UseShellExecute = $false
     # Smart App Control can turn a just-built .exe down for a few seconds while Windows checks it: try again.
-    # When this same .exe was turned down before, try it just once, so GearDeck isn't slow to open.
+    # When this same .exe was turned down before, try it just once, so Axiontune isn't slow to open.
     $blockedFile = "$exe.blocked"
     $stampNow = ''; try { $stampNow = [IO.File]::ReadAllText("$exe.hash").Trim() } catch { }
     $wasBlocked = (Test-Path $blockedFile) -and ([IO.File]::ReadAllText($blockedFile).Trim() -eq $stampNow)
@@ -92,7 +93,7 @@ try {
         } catch { }
     }
     if (-not $ok) {
-        [System.Windows.Forms.MessageBox]::Show("GearDeck could not start:`n`n" + $first, 'GearDeck') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("Axiontune could not start:`n`n" + $first, 'Axiontune') | Out-Null
         exit 1
     }
 }
