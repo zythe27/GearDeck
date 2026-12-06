@@ -6258,6 +6258,105 @@ namespace MouseSettingsApp
 
         public bool HasOnboardMemory { get { return onboardIndex != 0; } }
 
+        // ---- Saving the rate and DPI into the mouse's own profile (feature 0x8100), so they stay when it's
+        // switched off or used on another PC. Only profile format 6 (PRO X 2, Superlight 2 and other newer mice):
+        //   byte 0, 1: rate per connection (index: 125 Hz << n), byte 2: DPI slot in use, byte 3: DPI-shift slot,
+        //   bytes 4-28: five DPI slots of 5 bytes (X low/high, Y low/high, lift-off), last 2 bytes: CRC-16/CCITT.
+        int SectorSize()
+        {
+            var d = Port.Request(Dev, onboardIndex, 0, null, 1000);
+            if (d == null || d[5] != 6) return 0;
+            return (d[11] << 8) | d[12];
+        }
+        byte[] ReadSector(int sector, int size)
+        {
+            var b = new byte[size];
+            for (int off = 0; off < size; off += 16)
+            {
+                int o = Math.Min(off, size - 16);
+                var r = Port.Request(Dev, onboardIndex, 5, new[] { (byte)(sector >> 8), (byte)sector, (byte)(o >> 8), (byte)o }, 1000);
+                if (r == null) throw new TimeoutException("The mouse didn't answer.");
+                Array.Copy(r, 4, b, o, 16);
+            }
+            return b;
+        }
+        static int Crc16(byte[] b, int n)
+        {
+            int c = 0xFFFF;
+            for (int i = 0; i < n; i++)
+            {
+                c ^= b[i] << 8;
+                for (int k = 0; k < 8; k++) c = (c & 0x8000) != 0 ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF;
+            }
+            return c;
+        }
+        // The profile the mouse uses: the first one switched on in the list at sector 0.
+        int ProfileSector()
+        {
+            var dir = ReadSector(0, 64);
+            for (int i = 0; i + 3 < dir.Length; i += 4)
+            {
+                int s = (dir[i] << 8) | dir[i + 1];
+                if (s == 0xFFFF) break;
+                if (dir[i + 2] != 0) return s;
+            }
+            return -1;
+        }
+        public bool CanSaveOnboard
+        {
+            get
+            {
+                if (onboardIndex == 0 || !extended || !dpiExtended) return false;
+                try
+                {
+                    int size = SectorSize(), sec = size >= 64 ? ProfileSector() : -1;
+                    if (sec <= 0) return false;
+                    var p = ReadSector(sec, size);
+                    return Crc16(p, size - 2) == ((p[size - 2] << 8) | p[size - 1]) && p[2] < 5;
+                }
+                catch { return false; }
+            }
+        }
+        // Writes the rate (Hz) and DPI into the profile and makes the mouse use it. 0 keeps the value it has now.
+        public void SaveOnboard(int hz, int dpi)
+        {
+            if (hz > 0 && !Rates.Contains(hz)) throw new ArgumentException("This mouse doesn't support " + hz + " Hz.");
+            if (hz <= 0) hz = GetRate();
+            if (dpi <= 0) dpi = GetDpi();
+            dpi = SnapDpi(dpi);
+            int size = SectorSize(), sec = size >= 64 ? ProfileSector() : -1;
+            if (sec <= 0) throw new InvalidOperationException("This mouse's saved profile can't be changed by GearDeck.");
+            var p = ReadSector(sec, size);
+            if (Crc16(p, size - 2) != ((p[size - 2] << 8) | p[size - 1])) throw new InvalidOperationException("The mouse's saved profile didn't read right; nothing was changed.");
+            var before = (byte[])p.Clone();
+            if (hz > 0) { byte idx = 0; while ((125 << idx) != hz && idx < 7) idx++; p[0] = idx; p[1] = idx; }
+            if (dpi > 0)
+            {
+                int slot = -1;
+                for (int i = 0; i < 5; i++) { int o = 4 + i * 5; if ((p[o] | (p[o + 1] << 8)) == dpi && (p[o + 2] | (p[o + 3] << 8)) == dpi) { slot = i; break; } }
+                if (slot < 0) { slot = p[2] < 5 ? p[2] : 0; int o = 4 + slot * 5; p[o] = p[o + 2] = (byte)dpi; p[o + 1] = p[o + 3] = (byte)(dpi >> 8); }
+                p[2] = (byte)slot;
+            }
+            int crc = Crc16(p, size - 2);
+            p[size - 2] = (byte)(crc >> 8); p[size - 1] = (byte)crc;
+            if (!p.SequenceEqual(before))
+            {
+                if (Port.Request(Dev, onboardIndex, 6, new[] { (byte)(sec >> 8), (byte)sec, (byte)0, (byte)0, (byte)(size >> 8), (byte)size }, 1500) == null) throw new TimeoutException("The mouse didn't answer.");
+                for (int off = 0; off < size; off += 16)
+                {
+                    var chunk = new byte[16];
+                    Array.Copy(p, off, chunk, 0, Math.Min(16, size - off));
+                    if (Port.Request(Dev, onboardIndex, 7, chunk, 1500) == null) throw new TimeoutException("The mouse didn't answer.");
+                }
+                if (Port.Request(Dev, onboardIndex, 8, null, 3000) == null) throw new TimeoutException("The mouse didn't answer.");
+                if (!ReadSector(sec, size).SequenceEqual(p)) throw new InvalidOperationException("The mouse didn't keep the new profile.");
+            }
+            // use the saved profile, on the DPI slot just set
+            Port.Request(Dev, onboardIndex, 1, new byte[] { 1 }, 1000);
+            Thread.Sleep(150);
+            Port.Request(Dev, onboardIndex, 12, new[] { p[2] }, 1000);   // set current DPI slot
+        }
+
         // ---- DPI (feature 0x2202 "extended adjustable DPI", or older 0x2201)
         byte dpiIndex;
         bool dpiExtended;
@@ -8458,6 +8557,8 @@ namespace MouseSettingsApp
         public static int StartGroup { get { int v = GetInt("startgroup"); return v >= 0 && v <= 7 ? v : 0; } set { SetInt("startgroup", value); } }
         // Input delay check switched on (it only listens while it's on).
         public static bool DelayCheck { get { return GetInt("delaycheck") == 1; } set { SetInt("delaycheck", value ? 1 : 0); } }
+        // Monitor "Auto": keep every display at the fastest refresh rate it has at its resolution.
+        public static bool MonAuto { get { return GetInt("monauto") == 1; } set { SetInt("monauto", value ? 1 : 0); } }
 
         // A GearDeck shortcut in the Startup folder, so Task Manager and Settings > Startup show GearDeck with its own
         // name and icon (a Run entry showed up as "Windows PowerShell"). Older versions used the Run entry: it's removed.
@@ -10775,6 +10876,10 @@ namespace MouseSettingsApp
         [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")] static extern int GetTargetName(ref TARGET_NAME r);
         [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")] static extern int GetColorInfo(ref COLOR_INFO r);
         [DllImport("user32.dll", EntryPoint = "DisplayConfigSetDeviceInfo")] static extern int SetColorState(ref COLOR_SET r);
+        // Windows 11 24H2 and newer tell HDR apart from wide color ("Automatic color management"), which also turns
+        // advanced color on: value bit 4 = HDR supported, bit 5 = HDR on; mode 2 = HDR. Type 16 switches HDR alone.
+        [StructLayout(LayoutKind.Sequential)] struct COLOR_INFO2 { public HEADER header; public uint value; public int encoding; public uint bits; public int mode; }
+        [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")] static extern int GetColorInfo2(ref COLOR_INFO2 r);
 
         const int DM_POSITION = 0x20, DM_ORIENTATION = 0x80, DM_PELSWIDTH = 0x80000, DM_PELSHEIGHT = 0x100000, DM_FREQ = 0x400000;
         const int CDS_UPDATEREGISTRY = 0x01, CDS_TEST = 0x02, CDS_SET_PRIMARY = 0x10, CDS_NORESET = 0x10000000;
@@ -10786,6 +10891,14 @@ namespace MouseSettingsApp
             public int Number, Width, Height, Hz, MaxHz, Bits, Orientation, PosX, PosY;
             public string Monitor;
             public bool HdrSupported, HdrOn;
+            // How it's connected: the cable (DISPLAYCONFIG output technology, -2 = unknown), the color format
+            // (0 RGB, 1 YCbCr 4:4:4, 2 4:2:2, 3 4:2:0, -1 unknown), bits per color, and the graphics chip it's plugged into.
+            public int Cable = -2, ColorFormat = -1, ColorBits;
+            // Variable refresh (FreeSync / G-SYNC Compatible) range the monitor reports in its EDID, 0 = none.
+            public int VrrMin, VrrMax;
+            public int HdrNits;     // highest HDR brightness the monitor reports, 0 = not given
+            public string Gpu;
+            public bool GpuIntegrated, OtherGpuDiscrete;
             public List<int[]> Modes = new List<int[]>();     // width, height, Hz, in the screen's normal (landscape) way round
             internal LUID Adapter; internal uint TargetId; internal bool HasTarget;
             public int NativeW { get { return Orientation % 2 == 1 ? Height : Width; } }
@@ -10860,9 +10973,91 @@ namespace MouseSettingsApp
             return ApplyPending(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
         }
 
+        public static string CableName(int t)
+        {
+            switch (t)
+            {
+                case 0: return "VGA";
+                case 4: return "DVI";
+                case 5: return "HDMI";
+                case 10: return "DisplayPort";
+                case 11: case 6: case 13: case int.MinValue: return "built-in screen";
+                case 15: return "wireless (Miracast)";
+                case 16: case 17: return "a virtual display";
+                case 18: return "USB-C (DisplayPort)";
+                default: return null;
+            }
+        }
+
+        // Graphics chips built into the processor (on the motherboard's ports) and real graphics cards, by name.
+        public static bool LooksIntegrated(string gpu)
+        {
+            return gpu != null && Regex.IsMatch(gpu, @"^(AMD )?Radeon\(TM\) (\d+M )?Graphics$|^AMD Radeon Graphics$|Vega \d+|Radeon\(TM\) \d{3,4}M|Intel\(R\) (UHD|HD|Iris)|^Intel\(R\) Arc\(TM\) Graphics$|Intel\(R\) Graphics", RegexOptions.IgnoreCase);
+        }
+        public static bool LooksDiscrete(string gpu)
+        {
+            return gpu != null && Regex.IsMatch(gpu, @"GeForce|RTX|GTX|Quadro|Radeon (\(TM\) )?(RX|Pro)\b|Arc\(TM\) [AB]\d", RegexOptions.IgnoreCase);
+        }
+
+        // The monitor's variable refresh range from its EDID (the AMD FreeSync block, which G-SYNC Compatible monitors
+        // carry too): { min, max } Hz, or { 0, 0 }. iface: the monitor's \\?\DISPLAY#MAKER#instance#{...} name.
+        // Also the HDR peak brightness from its HDR block: { min Hz, max Hz, peak nits } (0 = not given).
+        static readonly Dictionary<string, int[]> edidCache = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+        static int[] EdidFacts(string iface)
+        {
+            var parts = (iface ?? "").Split('#');
+            if (parts.Length < 3) return new[] { 0, 0, 0 };
+            string key = parts[1] + "\\" + parts[2];
+            lock (edidCache) { int[] kept; if (edidCache.TryGetValue(key, out kept)) return kept; }
+            int[] found = { 0, 0, 0 };
+            using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\DISPLAY\" + key + @"\Device Parameters"))
+            {
+                var e = k == null ? null : k.GetValue("EDID") as byte[];
+                if (e != null && e.Length >= 256)
+                    for (int b = 1; b * 128 + 127 < e.Length; b++)
+                    {
+                        int x = b * 128;
+                        if (e[x] != 0x02) continue;                       // CTA-861 extension
+                        int end = x + e[x + 2];
+                        for (int i = x + 4; i < end && i < x + 127; )
+                        {
+                            int tag = e[i] >> 5, len = e[i] & 31;
+                            // Vendor block with AMD's id 00-00-1A: version, flags, lowest Hz, highest Hz
+                            if (tag == 3 && len >= 7 && i + 7 < e.Length && e[i + 1] == 0x1A && e[i + 2] == 0 && e[i + 3] == 0 && e[i + 7] > e[i + 6] && e[i + 6] > 0 && found[1] == 0)
+                            { found[0] = e[i + 6]; found[1] = e[i + 7]; }
+                            // HDR static metadata (extended tag 6): highest brightness as a code value, 50 · 2^(cv/32) nits
+                            if (tag == 7 && len >= 4 && i + 4 < e.Length && e[i + 1] == 6 && (e[i + 2] & 4) != 0 && e[i + 4] > 0)
+                                found[2] = (int)Math.Round(50 * Math.Pow(2, e[i + 4] / 32.0));
+                            i += len + 1;
+                        }
+                    }
+            }
+            lock (edidCache) edidCache[key] = found;
+            return found;
+        }
+
+        // The frame cap that keeps a game inside variable refresh (what NVIDIA Reflex uses): Hz - Hz²/3600.
+        public static int VrrCap(int hz) { return hz <= 0 ? 0 : (int)Math.Floor(hz - hz * hz / 3600.0); }
+
+        // GDI display name (\\.\DISPLAY1) -> graphics chip name, for every output of every chip.
+        static Dictionary<string, string> GpuOutputs()
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < 64; i++)
+            {
+                var dd = new DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE)) };
+                if (!EnumDisplayDevices(null, i, ref dd, 0)) break;
+                if (!string.IsNullOrEmpty(dd.DeviceName) && !string.IsNullOrWhiteSpace(dd.DeviceString)) map[dd.DeviceName] = dd.DeviceString.Trim();
+            }
+            return map;
+        }
+
         public static List<Info> All()
         {
             var targets = ReadTargets();
+            Dictionary<string, string> gpus;
+            try { gpus = GpuOutputs(); } catch { gpus = new Dictionary<string, string>(); }
+            bool anyDiscrete = gpus.Values.Any(LooksDiscrete);
             var list = new List<Info>();
             foreach (var s in Screen.AllScreens)
             {
@@ -10882,6 +11077,12 @@ namespace MouseSettingsApp
                     var dd = new DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE)) };
                     if (EnumDisplayDevices(s.DeviceName, 0, ref dd, 0) && !string.IsNullOrWhiteSpace(dd.DeviceString)) info.Monitor = dd.DeviceString.Trim();
                     info.Modes = ModeList(s.DeviceName, dd.DeviceID ?? "");
+                    try
+                    {
+                        var di = new DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE)) };
+                        if (EnumDisplayDevices(s.DeviceName, 0, ref di, 1)) { int[] v = EdidFacts(di.DeviceID); info.VrrMin = v[0]; info.VrrMax = v[1]; info.HdrNits = v[2]; }
+                    }
+                    catch { }
                     if (info.Hz > 1 && !info.Modes.Any(x => x[0] == info.NativeW && x[1] == info.NativeH && x[2] == info.Hz)) info.Modes.Add(new[] { info.NativeW, info.NativeH, info.Hz });
                     foreach (int r in info.Rates) if (r > info.MaxHz) info.MaxHz = r;
                 }
@@ -10892,6 +11093,14 @@ namespace MouseSettingsApp
                     info.Adapter = (LUID)t2[0]; info.TargetId = (uint)t2[1]; info.HasTarget = true;
                     if (!string.IsNullOrWhiteSpace((string)t2[2])) info.Monitor = ((string)t2[2]).Trim();
                     info.HdrSupported = (bool)t2[3]; info.HdrOn = (bool)t2[4];
+                    info.Cable = (int)t2[5]; info.ColorFormat = (int)t2[6]; info.ColorBits = (int)t2[7];
+                }
+                string gpu;
+                if (gpus.TryGetValue(s.DeviceName, out gpu))
+                {
+                    info.Gpu = gpu;
+                    info.GpuIntegrated = LooksIntegrated(gpu) && !LooksDiscrete(gpu);
+                    info.OtherGpuDiscrete = anyDiscrete && !LooksDiscrete(gpu);
                 }
                 list.Add(info);
             }
@@ -10921,8 +11130,21 @@ namespace MouseSettingsApp
                     var ci = new COLOR_INFO();
                     ci.header.type = 9; ci.header.size = Marshal.SizeOf(typeof(COLOR_INFO)); ci.header.adapterId = p.target.adapterId; ci.header.id = p.target.id;
                     bool sup = false, on = false;
-                    if (GetColorInfo(ref ci) == 0) { sup = (ci.value & 1) != 0 && (ci.value & 8) == 0; on = (ci.value & 2) != 0; }
-                    map[sn.name] = new object[] { p.target.adapterId, p.target.id, friendly, sup, on };
+                    int format = -1, bits = 0;
+                    var c2 = new COLOR_INFO2();
+                    c2.header.type = 15; c2.header.size = Marshal.SizeOf(typeof(COLOR_INFO2)); c2.header.adapterId = p.target.adapterId; c2.header.id = p.target.id;
+                    if (GetColorInfo2(ref c2) == 0)
+                    {
+                        sup = (c2.value & 0x10) != 0 && (c2.value & 8) == 0; on = (c2.value & 0x20) != 0 || c2.mode == 2;
+                        format = c2.encoding >= 0 && c2.encoding <= 3 ? c2.encoding : -1; bits = (int)c2.bits;
+                    }
+                    else if (GetColorInfo(ref ci) == 0)
+                    {
+                        sup = (ci.value & 1) != 0 && (ci.value & 8) == 0; on = (ci.value & 2) != 0;
+                        format = ci.encoding >= 0 && ci.encoding <= 3 ? ci.encoding : -1; bits = (int)ci.bits;
+                    }
+                    int cable = friendly != null ? tn.outputTechnology : p.target.outputTechnology;
+                    map[sn.name] = new object[] { p.target.adapterId, p.target.id, friendly, sup, on, cable, format, bits };
                 }
             }
             catch { }
@@ -10933,8 +11155,12 @@ namespace MouseSettingsApp
         {
             if (!info.HasTarget) return false;
             var cs = new COLOR_SET();
-            cs.header.type = 10; cs.header.size = Marshal.SizeOf(typeof(COLOR_SET)); cs.header.adapterId = info.Adapter; cs.header.id = info.TargetId;
+            cs.header.size = Marshal.SizeOf(typeof(COLOR_SET)); cs.header.adapterId = info.Adapter; cs.header.id = info.TargetId;
             cs.value = on ? 1u : 0u;
+            // Newer Windows: switch HDR itself (16), leaving wide color as it is; older: advanced color (10).
+            cs.header.type = 16;
+            if (SetColorState(ref cs) == 0) return true;
+            cs.header.type = 10;
             return SetColorState(ref cs) == 0;
         }
 
@@ -11246,6 +11472,17 @@ namespace MouseSettingsApp
             }, null);
         }
 
+        // The names ASUS gives its monitor-only settings (from ASUS's own monitor app). "|0=Off" names a value.
+        static readonly Dictionary<int, string> AsusNames = new Dictionary<int, string>
+        {
+            { 0xE0, "Trace Free" }, { 0xE1, "Power saving" }, { 0xE2, "HDR setting" },
+            { 0xE3, "Crosshair|0=Off" }, { 0xE4, "Timer|0=Off" }, { 0xE5, "Shadow Boost|0=Off" },
+            { 0xE6, "Blue light filter|0=Off" }, { 0xE7, "QuickFit|0=Off" }, { 0xE8, "GamePlus position" },
+            { 0xE9, "Menu (OSD) settings" }, { 0xEA, "FPS counter|0=Off" }, { 0xEB, "Menu hints" },
+            { 0xEC, "Reset picture mode" }, { 0xED, "Proximity sensor" }, { 0xEE, "ELMB (motion blur)|0=Off|1=On" },
+            { 0xF2, "Aura lighting" }, { 0xF3, "KVM switch" }, { 0xF4, "PiP / PbP" },
+        };
+
         // key: which monitor (its name), so the list can be remembered. fresh: ask the monitor even if it's remembered.
         // Standard settings a monitor may answer without listing them. Maker-only codes aren't asked for:
         // an unknown one can be anything (on one ASUS it's the power mode), so it isn't safe to test.
@@ -11310,6 +11547,10 @@ namespace MouseSettingsApp
             if (vn >= 0)
                 foreach (Match x in Regex.Matches(Inner(caps, vn + 7), @"([0-9A-Fa-f]{2})\s*\(([^()]*)\)"))
                     makerNames[Convert.ToInt32(x.Groups[1].Value, 16)] = x.Groups[2].Value.Trim();
+            // An ASUS monitor (ASUS DisplayWidget Center knows it): ASUS's own names for its own settings.
+            if (AsusCaps(key) != null || (model != null && AsusCaps(model) != null))
+                foreach (var an in AsusNames)
+                    if (!makerNames.ContainsKey(an.Key)) makerNames[an.Key] = an.Value;
 
             int at = -1;
             foreach (Match x in Regex.Matches(caps, @"vcp\(", RegexOptions.IgnoreCase)) { at = x.Index; break; }
@@ -11662,6 +11903,210 @@ namespace MouseSettingsApp
                     }
             };
         }
+    }
+
+    // Motion test: boxes glide across three gray bands, one step every screen refresh. Smearing behind a box is slow
+    // pixels (turn overdrive up in the monitor's menu); a bright or dark halo is overdrive set too high (turn it down).
+    // The top line counts how many frames reach the screen each second, so skipped frames show up too.
+    class MotionTest : Form
+    {
+        [DllImport("dwmapi.dll")] static extern int DwmFlush();
+        // Waiting for this one monitor's refresh (DwmFlush follows the fastest monitor when they differ).
+        [StructLayout(LayoutKind.Sequential)] struct OPEN_HDC { public IntPtr hDc; public uint hAdapter; public uint luidLow; public int luidHigh; public uint VidPnSourceId; }
+        [StructLayout(LayoutKind.Sequential)] struct WAIT_VBLANK { public uint hAdapter, hDevice, VidPnSourceId; }
+        [StructLayout(LayoutKind.Sequential)] struct CLOSE_ADAPTER { public uint hAdapter; }
+        [DllImport("gdi32.dll")] static extern int D3DKMTOpenAdapterFromHdc(ref OPEN_HDC p);
+        [DllImport("gdi32.dll")] static extern int D3DKMTWaitForVerticalBlankEvent(ref WAIT_VBLANK p);
+        [DllImport("gdi32.dll")] static extern int D3DKMTCloseAdapter(ref CLOSE_ADAPTER p);
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateDC(string driver, string device, string output, IntPtr mode);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        readonly string device;
+
+        static readonly int[] Speeds = { 480, 960, 1920 };      // pixels per second
+        static readonly int[][] Bands = { new[] { 40, 170 }, new[] { 128, 255 }, new[] { 210, 60 } };   // background, box
+        readonly int hz;
+        int speedIdx = 1, shownFps, frames;
+        double x;
+        Rectangle[] lastBoxes = new Rectangle[3];
+        volatile bool running = true;
+        Thread loop;
+        readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        long secondStart;
+        bool cursorHidden;
+
+        public MotionTest(Rectangle bounds, int hz, string device)
+        {
+            this.hz = hz > 1 ? hz : 60;
+            this.device = device;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = bounds;
+            TopMost = true;
+            ShowInTaskbar = false;
+            KeyPreview = true;
+            BackColor = Color.Black;
+            Text = "GearDeck motion test";
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        int BoxSize { get { return Math.Max(40, ClientSize.Height / 8); } }
+        Rectangle Band(int i) { int top = 60, h = (ClientSize.Height - top) / 3; return new Rectangle(0, top + i * h, ClientSize.Width, h); }
+        Rectangle BoxIn(int i)
+        {
+            var b = Band(i); int s = BoxSize;
+            return new Rectangle((int)x - s, b.Y + (b.Height - s) / 2, s, s);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Cursor.Hide(); cursorHidden = true;
+            loop = new Thread(() =>
+            {
+                var open = new OPEN_HDC();
+                bool own = false;
+                try
+                {
+                    if (device != null)
+                    {
+                        open.hDc = CreateDC(null, device, null, IntPtr.Zero);
+                        own = open.hDc != IntPtr.Zero && D3DKMTOpenAdapterFromHdc(ref open) == 0;
+                        if (open.hDc != IntPtr.Zero) DeleteDC(open.hDc);
+                    }
+                }
+                catch { own = false; }
+                try
+                {
+                    var wait = new WAIT_VBLANK { hAdapter = open.hAdapter, VidPnSourceId = open.VidPnSourceId };
+                    while (running)
+                    {
+                        // Wait for this screen's next refresh, then move one step and draw just the boxes.
+                        bool ok = false;
+                        if (own) try { ok = D3DKMTWaitForVerticalBlankEvent(ref wait) == 0; } catch { own = false; }
+                        if (!ok && DwmFlush() != 0) Thread.Sleep(1000 / hz);
+                        if (!running || IsDisposed) break;
+                        try { Invoke((Action)Frame); } catch { break; }
+                    }
+                }
+                catch { }
+                if (own) try { var c = new CLOSE_ADAPTER { hAdapter = open.hAdapter }; D3DKMTCloseAdapter(ref c); } catch { }
+            }) { IsBackground = true, Name = "MotionTest" };
+            loop.Start();
+        }
+
+        void Frame()
+        {
+            int w = ClientSize.Width + BoxSize;
+            x += Speeds[speedIdx] / (double)hz;
+            if (x > w) x -= w;
+            for (int i = 0; i < 3; i++)
+            {
+                var now = BoxIn(i);
+                Invalidate(Rectangle.Union(lastBoxes[i], now));
+                lastBoxes[i] = now;
+            }
+            frames++;
+            long ms = clock.ElapsedMilliseconds;
+            if (ms - secondStart >= 1000)
+            {
+                shownFps = (int)Math.Round(frames * 1000.0 / (ms - secondStart));
+                frames = 0; secondStart = ms;
+                Invalidate(new Rectangle(0, 0, ClientSize.Width, 60));
+            }
+            Update();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Color.Black);
+            for (int i = 0; i < 3; i++)
+            {
+                int bg = Bands[i][0], fg = Bands[i][1];
+                using (var b = new SolidBrush(Color.FromArgb(bg, bg, bg))) g.FillRectangle(b, Band(i));
+                using (var b = new SolidBrush(Color.FromArgb(fg, fg, fg))) g.FillRectangle(b, BoxIn(i));
+            }
+            string fps = shownFps == 0 ? "measuring..." : shownFps + " frames a second" + (shownFps < hz - hz / 20 ? "  (some frames are skipped)" : "");
+            string text = "Motion test  ·  " + Speeds[speedIdx] + " pixels a second  ·  screen " + hz + " Hz  ·  " + fps
+                + "      Click or Space: faster/slower   ·   Esc: stop";
+            TextRenderer.DrawText(g, text, Ui.Small, new Rectangle(0, 0, ClientSize.Width, 30), Color.FromArgb(220, 220, 224), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "A smear behind the boxes: turn overdrive up in the monitor's menu.  A bright or dark halo: turn it down.", Ui.Small,
+                new Rectangle(0, 28, ClientSize.Width, 30), Color.FromArgb(150, 150, 156), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        void NextSpeed(int d) { speedIdx = (speedIdx + d + Speeds.Length) % Speeds.Length; Invalidate(); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Escape) Close();
+            else if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Right || e.KeyCode == Keys.Up) NextSpeed(1);
+            else if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Down) NextSpeed(-1);
+        }
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            NextSpeed(e.Button == MouseButtons.Right ? -1 : 1);
+        }
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            running = false;
+            if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
+            base.OnFormClosing(e);
+        }
+    }
+
+    // Stuck pixel fixer: a small square that flashes red, green, blue, white and black very fast. Dragged over a stuck
+    // pixel for 10-20 minutes it can get it working again (it can't fix a dead, always-black pixel).
+    class PixelFixer : Form
+    {
+        static readonly Color[] Colors = { Color.Red, Color.Lime, Color.Blue, Color.White, Color.Black };
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 15 };
+        readonly Random rnd = new Random();
+        Point grab;
+        bool dragging;
+
+        public PixelFixer(Point center)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = new Rectangle(center.X - 90, center.Y - 90, 180, 180);
+            TopMost = true;
+            ShowInTaskbar = false;
+            KeyPreview = true;
+            Text = "GearDeck stuck pixel fixer";
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            timer.Tick += delegate { Invalidate(); };
+        }
+
+        protected override void OnShown(EventArgs e) { base.OnShown(e); timer.Start(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            // A different color in each small block, changing every tick, so every sub-pixel gets switched hard.
+            const int n = 6;
+            int s = ClientSize.Width / n;
+            for (int y = 0; y < n; y++)
+                for (int x = 0; x < n; x++)
+                    using (var b = new SolidBrush(Colors[rnd.Next(Colors.Length)])) g.FillRectangle(b, x * s, y * s, s, s);
+            using (var pen = new Pen(Color.FromArgb(160, 160, 160))) g.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left) { dragging = true; grab = e.Location; }
+            else if (e.Button == MouseButtons.Right) Close();
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (dragging) Location = new Point(Location.X + e.X - grab.X, Location.Y + e.Y - grab.Y);
+        }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); dragging = false; }
+        protected override void OnKeyDown(KeyEventArgs e) { base.OnKeyDown(e); if (e.KeyCode == Keys.Escape) Close(); }
+        protected override void OnFormClosed(FormClosedEventArgs e) { timer.Stop(); timer.Dispose(); base.OnFormClosed(e); }
     }
 
     // A small colored tag like "INPUT RANGE".
@@ -12157,7 +12602,22 @@ namespace MouseSettingsApp
             for (int i = 0; i < 3; i++) navButtons[i].Invalidate();
             ShowMonitorInfo();
             // Watch for display changes from the start, so the sidebar and Monitor page update right away.
-            if (!monHooked) { monHooked = true; Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaysChanged; }
+            if (!monHooked)
+            {
+                monHooked = true;
+                Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaysChanged;
+                // GearDeck moved to another display: the sidebar shows the display it's on now.
+                Move += delegate
+                {
+                    try
+                    {
+                        string dev = Screen.FromControl(this).DeviceName;
+                        if (dev != monLastScreen) { monLastScreen = dev; ShowMonitorInfo(); }
+                    }
+                    catch { }
+                };
+                AutoKeepBest();
+            }
             PrefetchOsd();
             PsConnect();
             SwConnect();
@@ -12377,7 +12837,7 @@ namespace MouseSettingsApp
 
             p.Controls.Add(new Label
             {
-                Text = "Logitech: changing these switches the mouse from its onboard memory to software mode, and \"Back to onboard memory\" (top right) undoes it. " +
+                Text = "Logitech: newer mice (PRO X 2, Superlight 2) save these in the mouse itself; older ones switch to software mode, and \"Back to onboard memory\" (top right) undoes it. " +
                        "Razer: saved in the mouse. GearDeck puts your choices back if the mouse resets. Close G HUB, Synapse, GG or iCUE while changing them.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 404), Size = new Size(650, 64)
             });
@@ -14118,14 +14578,25 @@ namespace MouseSettingsApp
 
         void BuildMonitorPage(Panel p)
         {
-            monInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 30), Size = new Size(650, 22), UseMnemonic = false };
+            monInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 30), Size = new Size(662, 22), UseMnemonic = false, AutoEllipsis = true };
             p.Controls.Add(monInfo);
             AddDisplayPicker(p, 56);
 
             var card = new CardPanel { Bounds = new Rectangle(0, 100, 662, 214), Title = "Display" };
             p.Controls.Add(card);
-            monWarn = new Label { Font = Ui.Small, ForeColor = Color.FromArgb(234, 179, 8), Location = new Point(90, 11), Size = new Size(382, 20), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
+            monWarn = new Label { Font = Ui.Small, ForeColor = Color.FromArgb(234, 179, 8), Location = new Point(80, 11), Size = new Size(306, 20), TextAlign = ContentAlignment.TopRight, UseMnemonic = false, AutoEllipsis = true };
             card.Controls.Add(monWarn);
+            monAuto = new ToggleSwitch { Text = "Auto", Font = Ui.Small, Location = new Point(396, 8), Size = new Size(82, 26) };
+            try { monAuto.Checked = Store.MonAuto; } catch { }
+            monAuto.CheckedChanged += delegate
+            {
+                if (monFilling) return;
+                try { Store.MonAuto = monAuto.Checked; } catch { }
+                SetStatus(monAuto.Checked ? "Auto: GearDeck keeps every display at its fastest refresh rate (not while a game is open)." : "Auto is off: GearDeck leaves the refresh rate alone.");
+                if (monAuto.Checked) AutoKeepBest();
+            };
+            new ToolTip().SetToolTip(monAuto, "Keeps every display at its fastest refresh rate, for example after a driver update puts it back to 60 Hz.");
+            card.Controls.Add(monAuto);
             var best = Ui.MakeButton("Best settings", new Rectangle(484, 6, 164, 30), true);
             best.Font = Ui.Small;
             best.Click += delegate { UseBestDisplaySettings(); };
@@ -14169,13 +14640,16 @@ namespace MouseSettingsApp
             monHdrNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 64), Size = new Size(300, 22), UseMnemonic = false };
             hdr.Controls.Add(monHdrNote);
 
-            var more = new CardPanel { Bounds = new Rectangle(340, 324, 322, 92), Title = "Scale, night light, layout" };
+            // How the display is connected: cable, color format, and the graphics chip it's plugged into.
+            var more = new CardPanel { Bounds = new Rectangle(340, 324, 322, 92), Title = "Connection" };
             p.Controls.Add(more);
-            more.Controls.Add(new Label { Text = "Windows keeps these in its own settings.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 32), Size = new Size(300, 20) });
-            var win = Ui.MakeButton("Windows display settings", new Rectangle(14, 54, 210, 30), false);
+            var win = Ui.MakeButton("Windows settings", new Rectangle(184, 6, 124, 26), false);
             win.Font = Ui.Small;
-            win.Click += delegate { try { Process.Start("ms-settings:display"); } catch { SetStatus("Couldn't open Windows display settings."); } };
+            win.Click += delegate { try { AdminStart.OpenAsUser("ms-settings:display"); } catch { SetStatus("Couldn't open Windows display settings."); } };
             more.Controls.Add(win);
+            monConn = new Label { Font = Ui.Small, Location = new Point(14, 36), Size = new Size(300, 20), UseMnemonic = false, AutoEllipsis = true };
+            monGpu = new Label { Font = Ui.Small, Location = new Point(14, 58), Size = new Size(300, 30), UseMnemonic = false, AutoEllipsis = true };
+            more.Controls.Add(monConn); more.Controls.Add(monGpu);
 
             var pic = new CardPanel { Bounds = new Rectangle(0, 426, 662, 152), Title = "Monitor picture" };
             p.Controls.Add(pic);
@@ -14224,6 +14698,27 @@ namespace MouseSettingsApp
                 card.Controls.Add(go);
                 p.Controls.Add(card);
             }
+            var motion = new CardPanel { Bounds = new Rectangle(0, 362, 438, 120), Title = "Motion & overdrive" };
+            motion.Controls.Add(new Label { Text = "Boxes move across gray bands. A smear behind them: turn overdrive up in the monitor's menu. A bright or dark halo: turn it down. It also counts skipped frames.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 32), Size = new Size(410, 44), UseMnemonic = false });
+            var mgo = Ui.MakeButton("Start", new Rectangle(14, 78, 90, 32), false);
+            mgo.Font = Ui.Small;
+            mgo.Click += delegate { RunScreenTest(6); };
+            motion.Controls.Add(mgo);
+            p.Controls.Add(motion);
+            var fixer = new CardPanel { Bounds = new Rectangle(448, 362, 214, 120), Title = "Stuck pixel fixer" };
+            fixer.Controls.Add(new Label { Text = "Flashes fast. Drag it onto a stuck pixel for 10-20 min.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 32), Size = new Size(188, 44), UseMnemonic = false });
+            var fgo = Ui.MakeButton("Start", new Rectangle(14, 78, 90, 32), false);
+            fgo.Font = Ui.Small;
+            fgo.Click += delegate
+            {
+                var m = MonPicked();
+                var scr = m != null ? m.Screen : Screen.FromControl(this);
+                var px = new PixelFixer(new Point(scr.Bounds.X + scr.Bounds.Width / 2, scr.Bounds.Y + scr.Bounds.Height / 2));
+                px.Show(this);
+                SetStatus("Drag the square over the stuck pixel and leave it 10-20 min (don't watch it if flashing light bothers you). Right-click or Esc stops it.");
+            };
+            fixer.Controls.Add(fgo);
+            p.Controls.Add(fixer);
         }
 
         void RefreshMonitorPage()
@@ -14249,6 +14744,7 @@ namespace MouseSettingsApp
                     string before = MonSignature();
                     ShowMonitorInfo();
                     bool changed = MonSignature() != before;
+                    AutoKeepBest();
 
                     if (changed && curPage == PageMonOsd) ReadOsd(true);
                 }));
@@ -14331,7 +14827,8 @@ namespace MouseSettingsApp
                 StyleSel(b, i == target);
             }
             if (m == null) { monInfo.Text = "Couldn't read your displays."; return; }
-            monInfo.Text = (m.Monitor ?? "Display " + m.Number) + "  ·  " + m.Short + "  ·  " + m.Bits + "-bit color" + (m.Screen.Primary ? "  ·  main display" : "");
+            monInfo.Text = (m.Monitor ?? "Display " + m.Number) + "  ·  " + m.Short + (m.Screen.Primary ? "  ·  main display" : "")
+                + (m.VrrMax > 0 ? "  ·  Variable refresh " + m.VrrMin + "–" + m.VrrMax + " Hz: cap games at " + Displays.VrrCap(m.Hz) + " FPS" : "");
 
             monFilling = true;
             try
@@ -14357,8 +14854,13 @@ namespace MouseSettingsApp
                     StyleSel(b, rates[i] == m.Hz);
                 }
                 int seenHz = BestHzSeen(m);
+                // The monitor says (in its EDID) it goes faster than any mode this connection offers: the cable or port
+                // holds it back (often HDMI, an old cable, or an adapter).
+                bool cableLimits = m.VrrMax > m.MaxHz + 2 && seenHz <= m.MaxHz + 1;
                 monWarn.Text = m.MaxHz > m.Hz + 1 ? "Runs at " + m.Hz + " Hz but can do " + m.MaxHz + " Hz"
-                    : seenHz > m.MaxHz + 1 ? "Did " + seenHz + " Hz before: turn on overclock in the monitor's menu" : "";
+                    : seenHz > m.MaxHz + 1 ? "Did " + seenHz + " Hz before: turn on overclock in the monitor's menu"
+                    : cableLimits ? "Monitor does " + m.VrrMax + " Hz, this " + (m.Cable == 5 ? "HDMI " : "") + "cable gives " + m.MaxHz + (m.Cable == 5 ? ": try DisplayPort" : ": try another cable or port")
+                    : "";
 
                 for (int i = 0; i < 4; i++) { monOriBtns[i].Enabled = !busy; StyleSel(monOriBtns[i], m.Orientation == i); }
 
@@ -14368,7 +14870,12 @@ namespace MouseSettingsApp
 
                 monHdr.Checked = m.HdrOn;
                 monHdr.Enabled = m.HdrSupported && !busy;
-                monHdrNote.Text = !m.HdrSupported ? "This display doesn't offer HDR." : m.HdrOn ? "HDR is on." : "HDR is off.";
+                monHdrNote.Text = !m.HdrSupported ? "This display doesn't offer HDR."
+                    // Under about 600 nits HDR mostly looks dim and washed out (no local dimming); brighter screens do it well.
+                    : m.HdrNits > 0 && m.HdrNits < 600 ? "Up to ~" + m.HdrNits + " nits: games look better with HDR off."
+                    : m.HdrNits >= 600 ? "Up to ~" + m.HdrNits + " nits: bright enough for HDR games." + (m.HdrOn ? "" : " HDR is off.")
+                    : m.HdrOn ? "HDR is on." : "HDR is off.";
+                ShowConnection(m);
             }
             finally { monFilling = false; }
 
@@ -14376,6 +14883,34 @@ namespace MouseSettingsApp
             {
                 string sub = monList[hereIdx].Short;
                 if (navButtons[3].Sub != sub) { navButtons[3].Sub = sub; navButtons[3].Invalidate(); }
+            }
+        }
+
+        Label monConn, monGpu;
+        static readonly Color MonWarnColor = Color.FromArgb(234, 179, 8);
+
+        // Cable and color format on one line, the graphics chip on the next, with what to change when it's not ideal.
+        void ShowConnection(Displays.Info m)
+        {
+            if (monConn == null) return;
+            string cable = Displays.CableName(m.Cable);
+            string[] formats = { "RGB", "YCbCr 4:4:4", "YCbCr 4:2:2", "YCbCr 4:2:0" };
+            string color = m.ColorBits > 0 ? m.ColorBits + "-bit " + (m.ColorFormat >= 0 ? formats[m.ColorFormat] : "color") : null;
+            bool squeezed = m.ColorFormat == 2 || m.ColorFormat == 3;
+            monConn.Text = squeezed
+                ? "Colors are squeezed (" + formats[m.ColorFormat].Substring(6) + "), so text looks soft. " + (m.Cable == 5 ? "Use DisplayPort or a lower Hz." : "Pick RGB in the graphics driver.")
+                : string.Join("  ·  ", new[] { cable != null ? "Cable: " + cable : null, color }.Where(s => s != null).ToArray());
+            monConn.ForeColor = squeezed ? MonWarnColor : Color.Empty;   // Empty: the card's own text color
+            if (m.Gpu == null) { monGpu.Text = ""; return; }
+            if (m.OtherGpuDiscrete && m.GpuIntegrated)
+            {
+                monGpu.Text = "Plugged into the motherboard. Move the cable to the graphics card for more FPS and less delay.";
+                monGpu.ForeColor = MonWarnColor;
+            }
+            else
+            {
+                monGpu.Text = (Displays.LooksDiscrete(m.Gpu) ? "Graphics card: " : "Graphics: ") + m.Gpu;
+                monGpu.ForeColor = Ui.Muted;
             }
         }
 
@@ -14467,11 +15002,22 @@ namespace MouseSettingsApp
         void UseBestDisplaySettings(string before)
         {
             ShowMonitorInfo();
+            // HDR off where the monitor is too dim for it (under ~600 nits games look washed out): no black screen
+            // possible, so no Keep step. The HDR switch turns it back on.
+            var hdrOff = new List<int>();
+            foreach (var m in monList)
+                if (m.HdrOn && m.HdrNits > 0 && m.HdrNits < 600)
+                    try { if (Displays.SetHdr(m, false)) hdrOff.Add(m.Number); } catch { }
+            if (hdrOff.Count > 0)
+            {
+                before = (before ?? "") + "HDR off on display " + string.Join(" and ", hdrOff.Select(n => n.ToString()).ToArray()) + " (too dim for HDR games). ";
+                ShowMonitorInfo();
+            }
             string hint = OverclockHint();
             var plan = BestDisplayPlan();
             if (plan.Count == 0)
             {
-                if (hint != null) { SetStatus(hint); if (monWarn != null) monWarn.Text = hint.Substring(0, hint.IndexOf(':')); return; }
+                if (hint != null) { SetStatus((before ?? "") + hint); if (monWarn != null) monWarn.Text = hint.Substring(0, hint.IndexOf(':')); return; }
                 SetStatus((before ?? "") + "Displays already at their best: " + string.Join(", ", monList.Select(m => m.Short.Replace("  ·  ", " at "))) + ".");
                 return;
             }
@@ -14490,10 +15036,47 @@ namespace MouseSettingsApp
             TryDisplayChange(s.Width + " × " + s.Height + " at " + hz + " Hz", () => Displays.SetMode(dev, s.Width, s.Height, hz));
         }
 
+        ToggleSwitch monAuto;
+        string monLastScreen;
+        string monAutoFailed;   // the plan Windows turned down last time, so Auto doesn't keep trying it
+
+        // Auto: any display below the fastest refresh rate it has at its current resolution goes back up (the
+        // resolution is left alone, so a lower one picked on purpose stays). Never while a game is open.
+        void AutoKeepBest()
+        {
+            try
+            {
+                if (!Store.MonAuto || monRevert != null || monList == null) return;
+                var plan = new List<object[]>();
+                foreach (var m in monList)
+                {
+                    var rates = m.Rates;
+                    if (rates.Count == 0) continue;
+                    int top = rates.Max();
+                    if (top > m.Hz + 1) plan.Add(new object[] { m.Device, m.NativeW, m.NativeH, top, m.Number });
+                }
+                if (plan.Count == 0) { monAutoFailed = null; return; }
+                string key = string.Join("|", plan.Select(p => p[0] + ":" + p[3]).ToArray());
+                if (key == monAutoFailed || GameNet.OpenGame() != null) return;
+                int r;
+                try { r = Displays.SetModes(plan); } catch { r = -1; }
+                if (r != 0) { monAutoFailed = key; return; }
+                SetStatus("Auto: " + string.Join(", ", plan.Select(p => "display " + p[4] + " back to " + p[3] + " Hz").ToArray()) + ".");
+                ShowMonitorInfo();
+            }
+            catch { }
+        }
+
         void SetRefreshRate(int hz)
         {
             var m = MonPicked();
             if (m == null || hz == m.Hz) return;
+            // Picking a slower rate by hand: Auto would put it straight back, so it goes off.
+            if (Store.MonAuto && m.Rates.Count > 0 && hz < m.Rates.Max())
+            {
+                try { Store.MonAuto = false; } catch { }
+                if (monAuto != null) { monFilling = true; monAuto.Checked = false; monFilling = false; }
+            }
             string dev = m.Device; int w = m.NativeW, h = m.NativeH;
             TryDisplayChange(hz + " Hz", () => Displays.SetMode(dev, w, h, hz));
         }
@@ -15342,6 +15925,13 @@ namespace MouseSettingsApp
             ShowMonitorInfo();
             var m = MonPicked();
             var scr = m != null ? m.Screen : Screen.FromControl(this);
+            if (which == 6)
+            {
+                var mt = new MotionTest(scr.Bounds, m != null ? m.Hz : 60, scr.DeviceName);
+                mt.Show(this);
+                mt.Activate();
+                return;
+            }
 
             var names = new List<string>();
             var steps = new List<Action<Graphics, Rectangle>>();
@@ -16540,6 +17130,7 @@ namespace MouseSettingsApp
             UpdateRateButtons(0);
             SetStatus("Setting your mouse to " + dpi + " DPI...");
             int now = 0, hz = 0;
+            bool saved = false;
             string error = null;
             RunInBackground(() =>
             {
@@ -16547,7 +17138,9 @@ namespace MouseSettingsApp
                 {
                     try
                     {
-                        logi.SetDpi(dpi);
+                        var lm = logi as LogiMouse;
+                        saved = lm != null && lm.CanSaveOnboard;
+                        if (saved) lm.SaveOnboard(0, dpi); else logi.SetDpi(dpi);
                         Thread.Sleep(150);
                         now = logi.GetDpi();
                         hz = logi.GetRate();
@@ -16566,9 +17159,10 @@ namespace MouseSettingsApp
                     try { Store.MouseDpi = dpi; } catch { }
                     measuredDpi = dpi;
                     dpiValue.Text = dpi + " DPI (set here)";
-                    UpdateOnboardButton(false);
+                    UpdateOnboardButton(saved);
                     UpdateDpiInfo();
-                    SetStatus("Your mouse is now at " + dpi + " DPI. (\"Back to onboard memory\" undoes it.)");
+                    SetStatus(saved ? "Your mouse is now at " + dpi + " DPI, saved on the mouse itself (it keeps it when switched off)."
+                        : "Your mouse is now at " + dpi + " DPI. (\"Back to onboard memory\" undoes it.)");
                 }
                 else SetStatus("The mouse is still at " + (now > 0 ? now + " DPI" : "an unknown DPI") + ". It may be asleep: move it and try again.");
             });
@@ -16581,6 +17175,7 @@ namespace MouseSettingsApp
             UpdateRateButtons(0);
             SetStatus("Setting the polling rate to " + hz + " Hz...");
             int now = 0;
+            bool saved = false;
             string error = null;
             RunInBackground(() =>
             {
@@ -16588,7 +17183,9 @@ namespace MouseSettingsApp
                 {
                     try
                     {
-                        logi.SetRate(hz);
+                        var lm = logi as LogiMouse;
+                        saved = lm != null && lm.CanSaveOnboard;
+                        if (saved) lm.SaveOnboard(hz, 0); else logi.SetRate(hz);
                         Thread.Sleep(200);
                         now = logi.GetRate();
                     }
@@ -16606,8 +17203,11 @@ namespace MouseSettingsApp
                 if (now == hz)
                 {
                     try { Store.PollRate = hz; } catch { }
-                    UpdateOnboardButton(false);
-                    SetStatus("Polling rate is now " + hz + " Hz. Move the mouse over the box below to check it. (\"Back to onboard memory\" undoes it.)");
+                    UpdateOnboardButton(saved);
+                    SetStatus(saved ? "Polling rate is now " + hz + " Hz, saved on the mouse itself. Move the mouse over the box below to check it."
+                        : "Polling rate is now " + hz + " Hz. Move the mouse over the box below to check it. (\"Back to onboard memory\" undoes it.)");
+                    // A mouse that was switched off lost its DPI too: put that back now, not 30 seconds later.
+                    if (Store.MouseDpi > 0 && logi != null && logi.HasDpi) CheckSavedPollRate();
                 }
                 else SetStatus("The mouse is still at " + (now > 0 ? now + " Hz" : "an unknown rate") + ". It may be asleep: move it and try again.");
             });
@@ -21749,6 +22349,7 @@ namespace MouseSettingsApp
             exiting = true;
             Close();
         }
+        public void QuitFromOutside() { QuitApp(); }
 
         void OnFormClosing(object sender, FormClosingEventArgs e)
         {
@@ -21783,9 +22384,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.68";
+        public const string Version = "1.8.79";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "No more Windows admin prompts: Stop admin prompts on the App page moves GearDeck to Program Files (only admins can change it there) and starts it as admin through a Windows task, so changing settings doesn't ask each time. Windows asks once to set it up, and you can turn it off again.\n\nWith Smart App Control on, GearDeck no longer tries to start GearDeck.exe (Windows blocks it), so no more \"Part of this app has been blocked\" notifications.\n\nWhen Windows (Smart App Control) won't start GearDeck.exe, GearDeck now works fully inside PowerShell: no Terminal window, it opens without the long wait, and testing network settings works too.\n\nNetwork: a Lag test tab. It checks your ping at rest and while your connection is busy (bufferbloat), grades it, and says how to fix it on your router. If uploads make your ping jump, one click keeps this PC's uploads under your line speed.\n\nNetwork adapters: a cable health check (errors mean a bad cable), and Windows is kept from switching an adapter off to save power. Wi-Fi Throughput Booster now off (it holds up other traffic) and 5 GHz preferred; transmit buffers back to the driver's size so game packets don't wait behind uploads; receive coalescing off where the driver offers it; jumbo packets kept off on cable; a note when a cable adapter connects slower than it can.\n\nInput delay: your mouse, keyboard and controller each say if they're in the best USB port, one wired straight to the CPU. The labels update by themselves when you move a cable.\n\nDualSense Edge: stick curves, stick deadzones and trigger ranges for each profile on the Buttons tab, like Sony's PlayStation Accessories app. GameSir G7 Pro 8K and K2 8K: turbo, toggle, macros on all 4 back buttons, hair triggers and curves; lights on the G7 Pro 8K.\n\nMore GameSir settings for the Tarantula CE, at the bottom of the tabs they belong to: turbo, toggle and macros on Buttons; hair triggers, response curves, stick path and left stick as d-pad on Sticks; switching profiles and gyro on Settings; the controller lights on Lights.\n\nSmall fixes: the user count checks less often, and the Lights tabs read every lighting device fully.\n\nLive user count: GearDeck adds 1 to an anonymous count every few minutes (no name, id or settings), and the maker sees how many use it now, today and in all. Turn it off with Count me on the App tab.\n\nPublishing makes the GearDeck.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "Mouse: on newer Logitech mice (PRO X 2, Superlight 2) the DPI and polling rate you pick are now saved in the mouse itself, so they stay when it's switched off or used on another PC. Fixed: after the mouse was switched off, GearDeck put the polling rate back but left the DPI wrong for up to a minute. Monitor menu: an ASUS monitor's own settings now show ASUS's names (Trace Free, Crosshair, Shadow Boost, Blue light filter, ELMB and more) instead of \"Monitor-only E0\". Fixed: the HDR switch couldn't turn HDR off on displays where Windows' Automatic color management is on (GearDeck took that for HDR). It now reads and switches HDR on its own.\n\nMonitor: a new Auto switch next to Best settings keeps every display at its fastest refresh rate by itself, for example when a driver update or a game leaves it at 60 Hz (never while a game is open; picking a slower rate by hand turns it off). The sidebar now follows GearDeck when you move it to another display.\n\nMonitor tests: a Stuck pixel fixer (a fast flashing square you drag onto a stuck pixel) and a new Motion & overdrive test. Boxes glide across gray bands one step per screen refresh, so you can see smearing (turn overdrive up) or halos (turn it down), and it counts skipped frames.\n\nMonitor: the HDR box says how bright your monitor gets in HDR (from the monitor itself) and whether games look better with HDR on or off. Best settings now turns HDR off by itself on monitors too dim for it, and warns when the cable or port keeps the monitor below its top refresh rate.\n\nMonitor: a Connection box shows the cable (DisplayPort, HDMI, USB-C), the color depth and format, and which graphics chip the display is plugged into. It warns when a display is plugged into the motherboard instead of the graphics card, or when colors are squeezed (4:2:2 / 4:2:0), which makes text soft. The top line shows the monitor's variable refresh range (FreeSync / G-SYNC Compatible) and the FPS cap that keeps games inside it.\n\nNo more Windows admin prompts: Stop admin prompts on the App page moves GearDeck to Program Files (only admins can change it there) and starts it as admin through a Windows task, so changing settings doesn't ask each time. Windows asks once to set it up, and you can turn it off again.\n\nWith Smart App Control on, GearDeck no longer tries to start GearDeck.exe (Windows blocks it), so no more \"Part of this app has been blocked\" notifications.\n\nWhen Windows (Smart App Control) won't start GearDeck.exe, GearDeck now works fully inside PowerShell: no Terminal window, it opens without the long wait, and testing network settings works too.\n\nNetwork: a Lag test tab. It checks your ping at rest and while your connection is busy (bufferbloat), grades it, and says how to fix it on your router. If uploads make your ping jump, one click keeps this PC's uploads under your line speed.\n\nNetwork adapters: a cable health check (errors mean a bad cable), and Windows is kept from switching an adapter off to save power. Wi-Fi Throughput Booster now off (it holds up other traffic) and 5 GHz preferred; transmit buffers back to the driver's size so game packets don't wait behind uploads; receive coalescing off where the driver offers it; jumbo packets kept off on cable; a note when a cable adapter connects slower than it can.\n\nInput delay: your mouse, keyboard and controller each say if they're in the best USB port, one wired straight to the CPU. The labels update by themselves when you move a cable.\n\nDualSense Edge: stick curves, stick deadzones and trigger ranges for each profile on the Buttons tab, like Sony's PlayStation Accessories app. GameSir G7 Pro 8K and K2 8K: turbo, toggle, macros on all 4 back buttons, hair triggers and curves; lights on the G7 Pro 8K.\n\nMore GameSir settings for the Tarantula CE, at the bottom of the tabs they belong to: turbo, toggle and macros on Buttons; hair triggers, response curves, stick path and left stick as d-pad on Sticks; switching profiles and gyro on Settings; the controller lights on Lights.\n\nSmall fixes: the user count checks less often, and the Lights tabs read every lighting device fully.\n\nLive user count: GearDeck adds 1 to an anonymous count every few minutes (no name, id or settings), and the maker sees how many use it now, today and in all. Turn it off with Count me on the App tab.\n\nPublishing makes the GearDeck.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -22044,7 +22645,33 @@ namespace MouseSettingsApp
             catch { return false; }
         }
 
-        const string ShowEventName = "MouseSettingsApp_Show";
+        const string ShowEventName = "MouseSettingsApp_Show", QuitEventName = "MouseSettingsApp_Quit";
+
+        // Started as admin, Windows only lets admin programs open what GearDeck makes. These also let this user's normal
+        // programs in: a second GearDeck then finds this one (and brings its window up) instead of failing.
+        static System.Security.Principal.SecurityIdentifier Me { get { return System.Security.Principal.WindowsIdentity.GetCurrent().User; } }
+        static Mutex SharedMutex(string name, out bool created)
+        {
+            try
+            {
+                var sec = new System.Security.AccessControl.MutexSecurity();
+                sec.AddAccessRule(new System.Security.AccessControl.MutexAccessRule(Me, System.Security.AccessControl.MutexRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+                return new Mutex(true, name, out created, sec);
+            }
+            catch (UnauthorizedAccessException) { created = false; return new Mutex(false); }   // an admin copy made it: it's running
+            catch { return new Mutex(true, name, out created); }
+        }
+        static EventWaitHandle SharedEvent(string name)
+        {
+            try
+            {
+                var sec = new System.Security.AccessControl.EventWaitHandleSecurity();
+                sec.AddAccessRule(new System.Security.AccessControl.EventWaitHandleAccessRule(Me, System.Security.AccessControl.EventWaitHandleRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+                bool made;
+                return new EventWaitHandle(false, EventResetMode.AutoReset, name, out made, sec);
+            }
+            catch { return new EventWaitHandle(false, EventResetMode.AutoReset, name); }
+        }
 
         // Anything that slips through is written to errors.txt (newest last, kept small) instead of crashing.
         public static void LogError(Exception ex)
@@ -22071,10 +22698,15 @@ namespace MouseSettingsApp
                 if (a.StartsWith("--admin-setup=", StringComparison.Ordinal)) { Environment.Exit(AdminStart.RunSetup(a.Substring(14))); return; }
             }
             bool fromTask = args.Any(a => a.Equals(AdminStart.FromTaskArg, StringComparison.OrdinalIgnoreCase));
-            // "Start as admin" is on but this copy was started plainly (an old shortcut or pin): let GearDeck's task start it.
+            // "Start as admin" is on but the installed copy was started plainly (an old shortcut or pin): let GearDeck's
+            // task start it. A copy in another folder (the maker's test copy) just runs.
+            string startDir = args.Where(a => a.StartsWith("--appdir=", StringComparison.OrdinalIgnoreCase)).Select(a => a.Substring(9)).FirstOrDefault();
+            bool installedCopy = startDir == null
+                || string.Equals(Path.GetFullPath(startDir).TrimEnd('\\'), Store.AdminDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Path.GetFullPath(startDir).TrimEnd('\\'), Store.UserInstallDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
             try
             {
-                if (!fromTask && Store.AdminMode && !AdminStart.IsAdmin)
+                if (!fromTask && installedCopy && Store.AdminMode && !AdminStart.IsAdmin)
                 {
                     bool tray = args.Any(a => a.TrimStart('-', '/').Equals("tray", StringComparison.OrdinalIgnoreCase));
                     if (AdminStart.RunTask(tray && AdminStart.LogonEnabled() ? AdminStart.TaskName : AdminStart.OpenTaskName)) return;
@@ -22102,7 +22734,7 @@ namespace MouseSettingsApp
             }
 
             bool created;
-            using (var mutex = new Mutex(true, "MouseSettingsApp_SingleInstance", out created))
+            using (var mutex = SharedMutex("MouseSettingsApp_SingleInstance", out created))
             {
                 if (!created)
                 {
@@ -22138,7 +22770,7 @@ namespace MouseSettingsApp
                 catch { }
                 var form = new MainForm(hidden);
 
-                var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+                var showEvent = SharedEvent(ShowEventName);
                 var listener = new Thread(() =>
                 {
                     while (true)
@@ -22149,6 +22781,15 @@ namespace MouseSettingsApp
                 });
                 listener.IsBackground = true;
                 listener.Start();
+                // Another program (like the maker's test tools) asks GearDeck to close.
+                var quitEvent = SharedEvent(QuitEventName);
+                var quitter = new Thread(() =>
+                {
+                    quitEvent.WaitOne();
+                    try { form.BeginInvoke(new Action(form.QuitFromOutside)); } catch { }
+                });
+                quitter.IsBackground = true;
+                quitter.Start();
 
                 Application.Run(form);
                 mutex.ReleaseMutex();
