@@ -1300,6 +1300,12 @@ namespace MouseSettingsApp
             if (!ok) throw new TimeoutException("The keyboard didn't accept " + hz + " Hz.");
         }
 
+        // Lights (OpenRazer's commands), saved in the keyboard.
+        public bool SetLight(int effect, Color c, int bright)
+        {
+            return RazerLight.Set((cl, id, size, args) => Ask(cl, id, size, args), new byte[] { 0x05 }, true, effect, c, bright);
+        }
+
         public void Dispose() { if (h != null) h.Dispose(); }
     }
 
@@ -2601,6 +2607,1499 @@ namespace MouseSettingsApp
         }
     }
 
+    // Apps tab: while gaming, background apps run in Windows' efficiency mode (like Task Manager's) at a lower priority,
+    // so the game gets the CPU. Normal use puts them back. Only the apps' running processes are touched, nothing is saved in them.
+    static class AppTune
+    {
+        public class App
+        {
+            public string Key, Name, Why;
+            public string[] Exes, Names, Paths;   // Names: as in Windows' installed programs list
+            public bool Default, Launcher;   // Launcher: starts games, so efficiency mode only (a game started from it would take a lower priority)
+        }
+
+        public static readonly App[] Apps =
+        {
+            new App { Key = "opera", Name = "Opera GX / Opera", Exes = new[] { "opera" }, Default = true, Why = "Less CPU, plus gaming settings: no hardware acceleration or preloading, GX Control RAM and CPU limits.",
+                      Names = new[] { "Opera GX Stable", "Opera Stable" }, Paths = new[] { @"%LOCALAPPDATA%\Programs\Opera GX\opera.exe", @"%LOCALAPPDATA%\Programs\Opera\opera.exe" } },
+            new App { Key = "chrome", Name = "Google Chrome", Exes = new[] { "chrome" }, Default = true, Why = "Less CPU, plus gaming settings: no hardware acceleration, preloading or running once closed.",
+                      Names = new[] { "Google Chrome" }, Paths = new[] { @"%ProgramFiles%\Google\Chrome\Application\chrome.exe", @"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe" } },
+            new App { Key = "edge", Name = "Microsoft Edge", Exes = new[] { "msedge" }, Default = true, Why = "Less CPU, plus gaming settings: no hardware acceleration, preloading or running once closed.",
+                      Names = new[] { "Microsoft Edge" }, Paths = new[] { @"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" } },
+            new App { Key = "firefox", Name = "Firefox", Exes = new[] { "firefox" }, Default = true, Why = "Browser tabs keep running in the background.",
+                      Names = new[] { "Mozilla Firefox" }, Paths = new[] { @"%ProgramFiles%\Mozilla Firefox\firefox.exe" } },
+            new App { Key = "brave", Name = "Brave", Exes = new[] { "brave" }, Default = true, Why = "Less CPU, plus gaming settings: no hardware acceleration, preloading or running once closed.",
+                      Names = new[] { "Brave" }, Paths = new[] { @"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe", @"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe" } },
+            new App { Key = "vivaldi", Name = "Vivaldi", Exes = new[] { "vivaldi" }, Default = true, Why = "Less CPU, plus gaming settings: no hardware acceleration, preloading or running once closed.",
+                      Names = new[] { "Vivaldi" }, Paths = new[] { @"%LOCALAPPDATA%\Vivaldi\Application\vivaldi.exe", @"%ProgramFiles%\Vivaldi\Application\vivaldi.exe" } },            new App { Key = "steam", Name = "Steam", Exes = new[] { "steam", "steamwebhelper" }, Default = true, Launcher = true, Why = "Its store and friends windows use less CPU. Your game isn't slowed.",
+                      Names = new[] { "Steam" }, Paths = new[] { @"%ProgramFiles(x86)%\Steam\steam.exe" } },
+            new App { Key = "epic", Name = "Epic Games Launcher", Exes = new[] { "EpicGamesLauncher", "EpicWebHelper" }, Default = true, Launcher = true, Why = "Uses less CPU in the background. Your game isn't slowed.",
+                      Names = new[] { "Epic Games Launcher" }, Paths = new[] { @"%ProgramFiles(x86)%\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe", @"%ProgramFiles%\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe" } },
+            new App { Key = "battlenet", Name = "Battle.net", Exes = new[] { "Battle.net" }, Default = true, Launcher = true, Why = "Uses less CPU in the background. Your game isn't slowed.",
+                      Names = new[] { "Battle.net" }, Paths = new[] { @"%ProgramFiles(x86)%\Battle.net\Battle.net.exe" } },
+            new App { Key = "ea", Name = "EA app", Exes = new[] { "EADesktop", "EABackgroundService" }, Default = true, Launcher = true, Why = "Uses less CPU in the background. Your game isn't slowed.",
+                      Names = new[] { "EA app" }, Paths = new[] { @"%ProgramFiles%\Electronic Arts\EA Desktop\EA Desktop\EADesktop.exe" } },
+            new App { Key = "ubisoft", Name = "Ubisoft Connect", Exes = new[] { "upc", "UplayWebCore" }, Default = true, Launcher = true, Why = "Uses less CPU in the background. Your game isn't slowed.",
+                      Names = new[] { "Ubisoft Connect" }, Paths = new[] { @"%ProgramFiles(x86)%\Ubisoft\Ubisoft Game Launcher\upc.exe" } },
+            new App { Key = "riot", Name = "Riot Client", Exes = new[] { "RiotClientServices", "Riot Client" }, Default = true, Launcher = true, Why = "Uses less CPU in the background. Your game isn't slowed.",
+                      Names = new[] { "Riot Client" }, Paths = new[] { @"C:\Riot Games\Riot Client\RiotClientServices.exe" } },
+            new App { Key = "rockstar", Name = "Rockstar Games Launcher", Exes = new[] { "Launcher", "RockstarService" }, Default = true, Launcher = true, Why = "Uses less CPU in the background. Your game isn't slowed.",
+                      Names = new[] { "Rockstar Games Launcher" }, Paths = new[] { @"%ProgramFiles%\Rockstar Games\Launcher\Launcher.exe" } },
+            new App { Key = "xbox", Name = "Xbox app", Exes = new[] { "XboxPcApp", "XboxPcAppFT" }, Default = true, Launcher = true, Why = "Uses less CPU in the background. Your game isn't slowed.",
+                      Names = new string[0], Paths = new[] { @"%LOCALAPPDATA%\Packages\Microsoft.GamingApp_8wekyb3d8bbwe" } },
+            new App { Key = "minecraft", Name = "Minecraft Launcher", Exes = new[] { "MinecraftLauncher" }, Default = true, Launcher = true, Why = "Uses less CPU in the background. Your game isn't slowed.",
+                      Names = new[] { "Minecraft Launcher" }, Paths = new[] { @"%LOCALAPPDATA%\Packages\Microsoft.4297127D64EC6_8wekyb3d8bbwe", @"%ProgramFiles(x86)%\Minecraft Launcher\MinecraftLauncher.exe" } },
+            new App { Key = "gog", Name = "GOG GALAXY", Exes = new[] { "GalaxyClient", "GalaxyClient Helper" }, Default = true, Launcher = true, Why = "Uses less CPU in the background. Your game isn't slowed.",
+                      Names = new[] { "GOG GALAXY" }, Paths = new[] { @"%ProgramFiles(x86)%\GOG Galaxy\GalaxyClient.exe" } },            new App { Key = "discord", Name = "Discord", Exes = new[] { "Discord", "DiscordPTB", "DiscordCanary" }, Default = false, Launcher = true, Why = "Off to start with: in a call, a slowed Discord can make your voice crackle.",
+                      Names = new[] { "Discord", "Discord PTB", "Discord Canary" }, Paths = new[] { @"%LOCALAPPDATA%\Discord\Update.exe", @"%LOCALAPPDATA%\DiscordPTB\Update.exe", @"%LOCALAPPDATA%\DiscordCanary\Update.exe" } },
+        };
+
+        // The names in Windows' list of installed programs (Settings > Apps), read once per check.
+        public static List<string> InstalledNames()
+        {
+            var list = new List<string>();
+            var places = new[] { new { Hive = Registry.LocalMachine, Key = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" },
+                                 new { Hive = Registry.LocalMachine, Key = @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" },
+                                 new { Hive = Registry.CurrentUser, Key = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" } };
+            foreach (var pl in places)
+            {
+                try
+                {
+                    using (var k = pl.Hive.OpenSubKey(pl.Key))
+                    {
+                        if (k == null) continue;
+                        foreach (var sub in k.GetSubKeyNames())
+                        {
+                            try { using (var s = k.OpenSubKey(sub)) { var n = s == null ? null : s.GetValue("DisplayName") as string; if (!string.IsNullOrEmpty(n)) list.Add(n.Trim()); } }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return list;
+        }
+
+        // On this PC: in the installed programs list (the name, or the name and a version number), in its usual folder, or open now.
+        public static bool Installed(App a, List<string> names)
+        {
+            foreach (var want in a.Names)
+                foreach (var n in names)
+                    if (string.Equals(n, want, StringComparison.OrdinalIgnoreCase)
+                        || (n.Length > want.Length + 1 && n.StartsWith(want + " ", StringComparison.OrdinalIgnoreCase) && char.IsDigit(n[want.Length + 1])))
+                        return true;
+            foreach (var p in a.Paths) { try { string x = Environment.ExpandEnvironmentVariables(p); if (File.Exists(x) || Directory.Exists(x)) return true; } catch { } }
+            return Count(a) > 0;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct PowerThrottling { public uint Version, ControlMask, StateMask; }
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessInformation(IntPtr h, int infoClass, ref PowerThrottling info, int size);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetPriorityClass(IntPtr h, uint cls);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern uint GetPriorityClass(IntPtr h);
+        const uint SetInfo = 0x0200, QueryLimited = 0x1000, BelowNormal = 0x4000, Normal = 0x20;
+
+        public static int Count(App a)
+        {
+            int n = 0;
+            foreach (var e in a.Exes) { var ps = Process.GetProcessesByName(e); n += ps.Length; foreach (var p in ps) p.Dispose(); }
+            return n;
+        }
+
+        // Slows an app's processes down (gaming) or gives them back to Windows (normal). Returns how many it changed.
+        public static int Apply(App a, bool gaming)
+        {
+           int done = 0;
+            foreach (var e in a.Exes)
+                foreach (var p in Process.GetProcessesByName(e))
+                {
+                    IntPtr h = IntPtr.Zero;
+                    try
+                    {
+                        h = OpenProcess(SetInfo | QueryLimited, false, p.Id);
+                        if (h == IntPtr.Zero) continue;
+                        uint cls = GetPriorityClass(h);
+                        // Efficiency mode on (gaming) or back to Windows' choice (normal)
+                        var t = new PowerThrottling { Version = 1, ControlMask = gaming ? 1u : 0u, StateMask = gaming ? 1u : 0u };
+                        bool ok = SetProcessInformation(h, 4, ref t, Marshal.SizeOf(typeof(PowerThrottling)));
+                        // only from normal to below normal and back, so a priority the user set stays
+                        if (gaming && cls == Normal && !a.Launcher) ok |= SetPriorityClass(h, BelowNormal);
+                        else if (!gaming && cls == BelowNormal) ok |= SetPriorityClass(h, Normal);
+                        if (ok) done++;
+                    }
+                    catch { }
+                    finally { if (h != IntPtr.Zero) CloseHandle(h); p.Dispose(); }
+                }
+            return done;
+        }
+
+        // Whether the app's processes are slowed down now (any of them below normal).
+        public static bool Slowed(App a)
+        {
+            foreach (var e in a.Exes)
+                foreach (var p in Process.GetProcessesByName(e))
+                {
+                    IntPtr h = IntPtr.Zero;
+                    try { h = OpenProcess(QueryLimited, false, p.Id); if (h != IntPtr.Zero && GetPriorityClass(h) == BelowNormal) return true; }
+                    catch { }
+                    finally { if (h != IntPtr.Zero) CloseHandle(h); p.Dispose(); }
+                }
+            return false;
+        }
+    }
+
+    // Browser settings for gaming: the same settings as on the browser's Settings page, written into its own settings
+    // files. A browser rewrites those files while it's open, so GearDeck only changes them while it's closed (it never closes it).
+    static class BrowserTune
+    {
+        public class Brw { public string Key, Name; public string[] Exes, Roots; public bool Opera; }
+
+        public static readonly Brw[] All =
+        {
+            new Brw { Key = "opera", Name = "Opera GX", Exes = new[] { "opera" }, Opera = true,
+                      Roots = new[] { @"%APPDATA%\Opera Software\Opera GX Stable", @"%APPDATA%\Opera Software\Opera Stable" } },
+            new Brw { Key = "chrome", Name = "Chrome", Exes = new[] { "chrome" }, Roots = new[] { @"%LOCALAPPDATA%\Google\Chrome\User Data" } },
+            new Brw { Key = "edge", Name = "Edge", Exes = new[] { "msedge" }, Roots = new[] { @"%LOCALAPPDATA%\Microsoft\Edge\User Data" } },
+            new Brw { Key = "vivaldi", Name = "Vivaldi", Exes = new[] { "vivaldi" }, Roots = new[] { @"%LOCALAPPDATA%\Vivaldi\User Data" } },
+            new Brw { Key = "brave", Name = "Brave", Exes = new[] { "brave" }, Roots = new[] { @"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data" } },
+        };
+
+        public const int RamLimitMb = 4096;
+
+        // One setting: which file (Local State or the profile's Preferences), where in it, and its value for gaming and normal use.
+        class Setting { public bool Local; public string[] Path; public string Gaming, Normal; public bool OperaOnly; }
+        static readonly Setting[] Settings =
+        {
+            // System > Use hardware acceleration: the graphics card stays with the game
+            new Setting { Local = true, Path = new[] { "hardware_acceleration_mode", "enabled" }, Gaming = "false", Normal = "true" },
+            // System > Continue running background apps when closed
+            new Setting { Local = true, Path = new[] { "background_mode", "enabled" }, Gaming = "false", Normal = "false" },
+            // Privacy > Preload pages: no pages loading in the background (2 = never, 0 = standard)
+            new Setting { Path = new[] { "net", "network_prediction_options" }, Gaming = "2", Normal = "0" },
+            // GX Control: RAM and CPU limiters
+            new Setting { OperaOnly = true, Path = new[] { "gx", "limiters", "ram", "enabled" }, Gaming = "true", Normal = "false" },
+            new Setting { OperaOnly = true, Path = new[] { "gx", "limiters", "cpu", "enabled" }, Gaming = "true", Normal = "false" },
+        };
+
+        static IEnumerable<string> Roots(Brw b)
+        {
+            return b.Roots.Select(Environment.ExpandEnvironmentVariables).Where(r => File.Exists(System.IO.Path.Combine(r, "Local State")));
+        }
+        static string PrefsFile(string root)
+        {
+            string p = System.IO.Path.Combine(root, "Default", "Preferences");
+            return File.Exists(p) ? p : System.IO.Path.Combine(root, "Preferences");
+        }
+
+        public static bool Installed(Brw b) { return Roots(b).Any(); }
+
+        public static bool Running(Brw b)
+        {
+            foreach (var e in b.Exes) { var ps = Process.GetProcessesByName(e); bool any = ps.Length > 0; foreach (var p in ps) p.Dispose(); if (any) return true; }
+            return false;
+        }
+
+        // Whether every gaming setting is in place now.
+        public static bool IsGaming(Brw b)
+        {
+            bool any = false;
+            foreach (var root in Roots(b))
+            {
+                any = true;
+                string ls = File.ReadAllText(System.IO.Path.Combine(root, "Local State"));
+                string pf = PrefsFile(root);
+                string pr = File.Exists(pf) ? File.ReadAllText(pf) : "{}";
+                foreach (var s in Settings)
+                {
+                    if (s.OperaOnly && !b.Opera) continue;
+                    if (Json.Get(s.Local ? ls : pr, s.Path) != s.Gaming) return false;
+                }
+                if (b.Opera)
+                {
+                    int lim;
+                    if (!int.TryParse(Json.Get(pr, new[] { "gx", "limiters", "ram", "limit" }), out lim) || lim > RamLimitMb) return false;
+                }
+            }
+            return any;
+        }
+
+        // Writes the gaming or normal settings. Only while the browser is closed: returns false if it's open (try again later).
+        // The first time, a copy of each file is kept next to it as *.geardeck.bak.
+        public static bool Apply(Brw b, bool gaming)
+        {
+            if (Running(b)) return false;
+            foreach (var root in Roots(b))
+            {
+                string lsFile = System.IO.Path.Combine(root, "Local State"), pf = PrefsFile(root);
+                string ls = File.ReadAllText(lsFile), pr = File.Exists(pf) ? File.ReadAllText(pf) : null;
+                string ls0 = ls, pr0 = pr;
+                foreach (var s in Settings)
+                {
+                    if (s.OperaOnly && !b.Opera) continue;
+                    if (s.Local) ls = Json.Set(ls, s.Path, gaming ? s.Gaming : s.Normal);
+                    else if (pr != null) pr = Json.Set(pr, s.Path, gaming ? s.Gaming : s.Normal);
+                }
+                if (b.Opera && gaming && pr != null)
+                {
+                    int lim;
+                    string cur = Json.Get(pr, new[] { "gx", "limiters", "ram", "limit" });
+                    if (!int.TryParse(cur, out lim) || lim > RamLimitMb) pr = Json.Set(pr, new[] { "gx", "limiters", "ram", "limit" }, RamLimitMb.ToString());
+                }
+                if (ls != ls0) Write(lsFile, ls);
+                if (pr != null && pr != pr0) Write(pf, pr);
+            }
+            return true;
+        }
+
+        static void Write(string file, string text)
+        {
+            if (!File.Exists(file + ".geardeck.bak")) File.Copy(file, file + ".geardeck.bak");
+            string tmp = file + ".geardeck.tmp";
+            File.WriteAllText(tmp, text, new UTF8Encoding(false));
+            File.Copy(tmp, file, true);
+            File.Delete(tmp);
+        }
+    }
+
+    // Reads and changes one value in a JSON text by its path, leaving the rest of the text exactly as it was.
+    static class Json
+    {
+        static int Ws(string s, int i) { while (i < s.Length && char.IsWhiteSpace(s[i])) i++; return i; }
+
+        static int SkipString(string s, int i)   // i at the opening quote; returns the index after the closing one
+        {
+            for (i++; i < s.Length; i++) { if (s[i] == '\\') i++; else if (s[i] == '"') return i + 1; }
+            return s.Length;
+        }
+
+        static int SkipValue(string s, int i)
+        {
+            i = Ws(s, i);
+            if (i >= s.Length) return i;
+            if (s[i] == '"') return SkipString(s, i);
+            if (s[i] == '{' || s[i] == '[')
+            {
+                int depth = 0;
+                for (; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    if (c == '"') { i = SkipString(s, i) - 1; continue; }
+                    if (c == '{' || c == '[') depth++;
+                    else if (c == '}' || c == ']') { depth--; if (depth == 0) return i + 1; }
+                }
+                return s.Length;
+            }
+            while (i < s.Length && s[i] != ',' && s[i] != '}' && s[i] != ']' && !char.IsWhiteSpace(s[i])) i++;
+            return i;
+        }
+
+        // In the object starting at obj ('{'), finds key: the value's start and end. False if it isn't there.
+        static bool Find(string s, int obj, string key, out int vs, out int ve)
+        {
+            vs = ve = -1;
+            int i = Ws(s, obj + 1);
+            while (i < s.Length && s[i] != '}')
+            {
+                if (s[i] != '"') return false;
+                int ke = SkipString(s, i);
+                string k = s.Substring(i + 1, ke - i - 2);
+                i = Ws(s, ke);
+                if (i >= s.Length || s[i] != ':') return false;
+                int v = Ws(s, i + 1), e = SkipValue(s, v);
+                if (k == key) { vs = v; ve = e; return true; }
+                i = Ws(s, e);
+                if (i < s.Length && s[i] == ',') i = Ws(s, i + 1);
+            }
+            return false;
+        }
+
+        public static string Get(string s, string[] path)
+        {
+            int obj = Ws(s, 0);
+            for (int p = 0; p < path.Length; p++)
+            {
+                if (obj >= s.Length || s[obj] != '{') return null;
+                int vs, ve;
+                if (!Find(s, obj, path[p], out vs, out ve)) return null;
+                if (p == path.Length - 1) return s.Substring(vs, ve - vs).Trim().Trim('"');
+                obj = vs;
+            }
+            return null;
+        }
+
+        public static string Set(string s, string[] path, string literal)
+        {
+            int obj = Ws(s, 0);
+            if (obj >= s.Length || s[obj] != '{') return s;
+            for (int p = 0; p < path.Length; p++)
+            {
+                int vs, ve;
+                if (Find(s, obj, path[p], out vs, out ve))
+                {
+                    if (p == path.Length - 1) return s.Substring(0, vs) + literal + s.Substring(ve);
+                    if (s[vs] == '{') { obj = vs; continue; }
+                    return s.Substring(0, vs) + Nest(path, p + 1, literal) + s.Substring(ve);   // not an object: replaced
+                }
+                // missing: add it as the object's first member
+                int first = Ws(s, obj + 1);
+                string member = "\"" + path[p] + "\":" + Nest(path, p + 1, literal);
+                return s.Substring(0, obj + 1) + member + (s[first] == '}' ? "" : ",") + s.Substring(obj + 1);
+            }
+            return s;
+        }
+
+        static string Nest(string[] path, int from, string literal)
+        {
+            string v = literal;
+            for (int i = path.Length - 1; i >= from; i--) v = "{\"" + path[i] + "\":" + v + "}";
+            return v;
+        }
+    }
+    // DNS tab: times real lookups to the big public DNS services and the current one from this PC, and sets the fastest.
+    static class DnsTune
+    {
+        public class Provider { public string Name, Note; public string[] V4, V6; public bool Current; }
+
+        public static readonly Provider[] Public =
+        {
+            new Provider { Name = "Cloudflare", V4 = new[] { "1.1.1.1", "1.0.0.1" }, V6 = new[] { "2606:4700:4700::1111", "2606:4700:4700::1001" }, Note = "Fast and private: it doesn't keep what you look up." },
+            new Provider { Name = "Google", V4 = new[] { "8.8.8.8", "8.8.4.4" }, V6 = new[] { "2001:4860:4860::8888", "2001:4860:4860::8844" }, Note = "Fast everywhere and very reliable." },
+            new Provider { Name = "Quad9", V4 = new[] { "9.9.9.9", "149.112.112.112" }, V6 = new[] { "2620:fe::fe", "2620:fe::9" }, Note = "Also blocks known harmful sites." },
+            new Provider { Name = "OpenDNS", V4 = new[] { "208.67.222.222", "208.67.220.220" }, V6 = new[] { "2620:119:35::35", "2620:119:53::53" }, Note = "Cisco's DNS, reliable." },
+        };
+
+        // Sites games and gamers look up all the time.
+        static readonly string[] Sites = { "google.com", "discord.com", "twitch.tv", "steampowered.com", "riotgames.com", "battle.net", "ea.com", "youtube.com", "xboxlive.com", "epicgames.com" };
+
+        public class Result { public Provider P; public int Ms = -1, Failed; }
+
+        public class Adapter { public string Alias, Kind; public string[] Dns; public bool Manual, Ipv6; public string Guid; }
+
+        // The connected adapter (the one with a gateway, cable first) and its DNS now.
+        public static Adapter Active()
+        {
+            var nics = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up
+                         && n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback
+                         && n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Tunnel
+                         && n.GetIPProperties().GatewayAddresses.Any(g => !g.Address.Equals(System.Net.IPAddress.Any) && !g.Address.Equals(System.Net.IPAddress.IPv6Any)))
+                .OrderBy(n => n.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211 ? 1 : 0)
+                .ToList();
+            var nic = nics.FirstOrDefault();
+            if (nic == null) return null;
+            var ip = nic.GetIPProperties();
+            var a = new Adapter
+            {
+                Alias = nic.Name, Guid = nic.Id,
+                Kind = nic.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211 ? "Wi-Fi" : "Ethernet",
+                Dns = ip.DnsAddresses.Where(d => !d.IsIPv6LinkLocal && !d.IsIPv6SiteLocal).Select(d => d.ToString()).Where(d => !d.StartsWith("fec0:", StringComparison.OrdinalIgnoreCase)).ToArray(),
+                // real IPv6 internet: a global address (not link-local, private fc/fd, or Teredo 2001:0::/32)
+                Ipv6 = ip.UnicastAddresses.Any(u => u.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !u.Address.IsIPv6LinkLocal
+                        && !u.Address.IsIPv6SiteLocal && !u.Address.IsIPv6Teredo && (u.Address.GetAddressBytes()[0] & 0xE0) == 0x20)
+            };
+            // typed in (not from the router): the adapter's NameServer is filled in
+            try
+            {
+                foreach (var tcp in new[] { "Tcpip", "Tcpip6" })
+                    using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + tcp + @"\Parameters\Interfaces\" + nic.Id))
+                        if (k != null && !string.IsNullOrWhiteSpace(k.GetValue("NameServer") as string)) a.Manual = true;
+            }
+            catch { }
+            return a;
+        }
+
+        // One A lookup over UDP: milliseconds, or -1 if no answer.
+        static int Ask(System.Net.IPAddress server, string name, int timeout)
+        {
+            var q = new List<byte>();
+            ushort id = (ushort)new Random(Guid.NewGuid().GetHashCode()).Next(1, 65535);
+            q.AddRange(new byte[] { (byte)(id >> 8), (byte)id, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 });
+            foreach (var label in name.Split('.')) { q.Add((byte)label.Length); q.AddRange(Encoding.ASCII.GetBytes(label)); }
+            q.AddRange(new byte[] { 0, 0, 1, 0, 1 });
+            using (var s = new System.Net.Sockets.Socket(server.AddressFamily, System.Net.Sockets.SocketType.Dgram, System.Net.Sockets.ProtocolType.Udp))
+            {
+                s.ReceiveTimeout = timeout;
+                var sw = Stopwatch.StartNew();
+                s.SendTo(q.ToArray(), new System.Net.IPEndPoint(server, 53));
+                var buf = new byte[1500];
+                while (sw.ElapsedMilliseconds < timeout)
+                {
+                    int n;
+                    try { n = s.Receive(buf); } catch { return -1; }
+                    if (n >= 12 && buf[0] == (byte)(id >> 8) && buf[1] == (byte)id && (buf[3] & 0x0F) == 0) return (int)sw.ElapsedMilliseconds;
+                }
+            }
+            return -1;
+        }
+
+        // Times every service from this PC: each site once to warm it, then three rounds; the median counts.
+        public static List<Result> Test(Adapter a)
+        {
+            var list = Public.Select(p => new Provider { Name = p.Name, Note = p.Note, V4 = p.V4, V6 = p.V6 }).ToList();
+            var cur = a == null ? null : a.Dns.Where(d => !Public.Any(p => p.V4.Contains(d) || p.V6.Contains(d))).ToArray();
+            if (cur != null && cur.Length > 0)
+                list.Insert(0, new Provider { Name = a.Manual ? "Your DNS now" : "Your router / internet provider", Current = true, Note = "What this PC uses now (" + string.Join(", ", cur.Take(2)) + ").",
+                    V4 = cur.Where(d => !d.Contains(":")).ToArray(), V6 = cur.Where(d => d.Contains(":")).ToArray() });
+            foreach (var p in list) if (a != null && a.Dns.Any(d => p.V4.Contains(d) || p.V6.Contains(d))) p.Current = true;
+            var results = new List<Result>();
+            foreach (var p in list)
+            {
+                var r = new Result { P = p };
+                string first = p.V4.FirstOrDefault() ?? p.V6.FirstOrDefault();
+                System.Net.IPAddress ip;
+                if (first == null || !System.Net.IPAddress.TryParse(first, out ip)) { results.Add(r); continue; }
+                foreach (var site in Sites) Ask(ip, site, 1500);   // warm up (the service may not have it yet)
+                var times = new List<int>();
+                for (int round = 0; round < 3; round++)
+                    foreach (var site in Sites)
+                    {
+                        int ms = Ask(ip, site, 1500);
+                        if (ms < 0) r.Failed++; else times.Add(ms);
+                    }
+                if (times.Count > 0) { times.Sort(); r.Ms = times[times.Count / 2]; }
+                results.Add(r);
+            }
+            return results;
+        }
+
+        // The fastest that answered everything (a service that dropped lookups loses); near-ties go to the current one, then the list order.
+        public static Result Best(List<Result> rs)
+        {
+            var ok = rs.Where(r => r.Ms >= 0 && r.Failed <= 1).ToList();
+            if (ok.Count == 0) return null;
+            int min = ok.Min(r => r.Ms);
+            return ok.Where(r => r.Ms <= min + 2).OrderBy(r => r.P.Current ? 0 : 1).ThenBy(r => rs.IndexOf(r)).First();
+        }
+
+        static readonly Regex SafeAlias = new Regex(@"^[\w\-. ()#]{1,80}$");
+
+        // Sets the adapter's DNS (servers null = back to automatic), with Windows' OK.
+        public static string Set(Adapter a, string[] servers)
+        {
+            if (a == null || !SafeAlias.IsMatch(a.Alias)) return "GearDeck can't change this adapter (unusual name).";
+            System.Net.IPAddress tmp;
+            if (servers != null && servers.Any(s => !System.Net.IPAddress.TryParse(s, out tmp))) return "That DNS address doesn't look right.";
+            string script = "$ErrorActionPreference='Stop'; "
+                + (servers == null ? "Set-DnsClientServerAddress -InterfaceAlias '" + a.Alias + "' -ResetServerAddresses; "
+                                   : "Set-DnsClientServerAddress -InterfaceAlias '" + a.Alias + "' -ServerAddresses @(" + string.Join(",", servers.Select(s => "'" + s + "'")) + "); ")
+                + "Clear-DnsClientCache";
+            string psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            string conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
+            bool headless = File.Exists(conhost) && Environment.OSVersion.Version.Build >= 17763;
+            try
+            {
+                var psi = headless ? new ProcessStartInfo(conhost, "--headless \"" + Store.PowerShellExe + "\" " + psArgs)
+                                   : new ProcessStartInfo(Store.PowerShellExe, psArgs);
+                psi.Verb = "runas"; psi.UseShellExecute = true; psi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (var p = Process.Start(psi))
+                    if (!p.WaitForExit(60000)) return "Windows took too long. Click Test again in a minute.";
+            }
+            catch (System.ComponentModel.Win32Exception) { return "Cancelled. Windows needs your OK to change the DNS."; }
+            return null;
+        }
+
+        // The servers to set for a service on this adapter (IPv6 ones only when the internet has IPv6).
+        public static string[] Servers(Provider p, Adapter a)
+        {
+            return p.V4.Concat(a != null && a.Ipv6 ? p.V6 : new string[0]).ToArray();
+        }
+    }
+
+    // Lights tabs: GearDeck drives the lights of mice, keyboards and controllers itself, without Windows'
+    // Dynamic Lighting settings or a brand's app. Each brand its own way:
+    //  - any device that speaks the standard HID "LampArray" lighting protocol (most new Razer, ASUS, SteelSeries,
+    //    Corsair, HyperX...): GearDeck plays the effect itself while it runs
+    //  - Razer: OpenRazer's light commands, saved in the device
+    //  - Logitech G: HID++ "color LED effects" (0x8070), saved in the device
+    //  - GravaStar keyboards: their own light settings, saved in the keyboard
+    //  - PlayStation controllers (USB): the light bar, played by GearDeck
+    static class Rgb
+    {
+        public const int Off = 0, Solid = 1, Breathe = 2, Rainbow = 3, Wave = 4;
+        public static readonly string[] Names = { "Off", "Solid", "Breathing", "Rainbow", "Wave" };
+        public static readonly object KbLock = new object();   // the same lock the GravaStar keyboard pages use
+
+        public class Look
+        {
+            public int Effect = Solid, Bright = 100, Speed = 5;
+            public Color Color = Color.FromArgb(0, 120, 255);
+            public override string ToString() { return Effect + "," + (Color.ToArgb() & 0xFFFFFF).ToString("x6") + "," + Bright + "," + Speed; }
+            public Look Copy() { return new Look { Effect = Effect, Bright = Bright, Speed = Speed, Color = Color }; }
+            public static Look Parse(string s)
+            {
+                if (string.IsNullOrEmpty(s)) return null;
+                var p = s.Split(',');
+                var l = new Look();
+                int v;
+                if (p.Length > 0 && int.TryParse(p[0], out v)) l.Effect = Math.Max(0, Math.Min(4, v));
+                if (p.Length > 1 && int.TryParse(p[1], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out v))
+                    l.Color = Color.FromArgb(255, (v >> 16) & 255, (v >> 8) & 255, v & 255);
+                if (p.Length > 2 && int.TryParse(p[2], out v)) l.Bright = Math.Max(1, Math.Min(100, v));
+                if (p.Length > 3 && int.TryParse(p[3], out v)) l.Speed = Math.Max(1, Math.Min(10, v));
+                return l;
+            }
+        }
+
+        // One breath / one trip round the colors, in seconds (speed 1 = slow, 10 = fast).
+        public static double BreathSec(Look l) { return 6.5 - 0.55 * l.Speed; }
+        public static double CycleSec(Look l) { return 13.1 - 1.11 * l.Speed; }
+
+        public static Color Scale(Color c, double k)
+        {
+            k = Math.Max(0, Math.Min(1, k));
+            return Color.FromArgb((int)(c.R * k), (int)(c.G * k), (int)(c.B * k));
+        }
+
+        public static Color Hue(double h)
+        {
+            h -= Math.Floor(h);
+            double x = h * 6;
+            int i = (int)x;
+            double f = x - i;
+            int up = (int)(255 * f), down = 255 - up;
+            switch (i % 6)
+            {
+                case 0: return Color.FromArgb(255, up, 0);
+                case 1: return Color.FromArgb(down, 255, 0);
+                case 2: return Color.FromArgb(0, 255, up);
+                case 3: return Color.FromArgb(0, down, 255);
+                case 4: return Color.FromArgb(up, 0, 255);
+                default: return Color.FromArgb(255, 0, down);
+            }
+        }
+
+        // The color at time t (seconds) for a light at position pos (0..1 across the device).
+        public static Color At(Look l, double t, double pos)
+        {
+            double k = l.Bright / 100.0;
+            Color c = l.Color;
+            switch (l.Effect)
+            {
+                case Off: return Color.Black;
+                case Breathe: k *= 0.04 + 0.96 * (0.5 - 0.5 * Math.Cos(2 * Math.PI * t / BreathSec(l))); break;
+                case Rainbow: c = Hue(t / CycleSec(l)); break;
+                case Wave: c = Hue(t / CycleSec(l) - pos); break;
+            }
+            return Scale(c, k);
+        }
+
+        public abstract class Dev : IDisposable
+        {
+            public string Key, Name, Id, Path, Note;
+            public int Kind;                 // 0 mouse, 1 keyboard, 2 controller
+            public bool Live;                // GearDeck plays the effect (else the device keeps it itself)
+            public volatile bool Dead, Dirty;
+            public bool[] Effects = { true, true, true, true, true };
+            public bool HasSpeed = true;
+            public virtual bool Apply(Look l) { return Frame(l, 0); }
+            public virtual bool Frame(Look l, double t) { return true; }
+            public virtual void Dispose() { }
+        }
+
+        static string KindWord(int kind) { return kind == 0 ? "mouse" : kind == 1 ? "keyboard" : "controller"; }
+        public static string SavedNote(int kind) { return "Saved in the " + KindWord(kind) + ", so it stays when GearDeck is closed."; }
+
+        // Every lit device found. quick: only the ones GearDeck plays (LampArray, PlayStation); skip: paths already open.
+        public static List<Dev> Find(bool quick, ICollection<string> skip)
+        {
+            var found = new List<Dev>();
+            List<string> paths;
+            try { paths = Hid.Paths(); } catch { return found; }
+            foreach (var p in paths)
+            {
+                if (skip.Contains(p)) continue;
+                try { var d = LampDev.Probe(p); if (d != null) found.Add(d); } catch { }
+            }
+            try
+            {
+                PsPad.Kind k;
+                string pp = PsPad.FindPath(out k);
+                if (pp != null && !skip.Contains(pp))
+                {
+                    var pad = PsPad.Open();
+                    if (pad != null && pad.Usb) found.Add(new PsLightDev(pad));
+                    else if (pad != null) pad.Dispose();
+                }
+            }
+            catch { }
+            if (quick) return found;
+
+            var lower = paths.Select(p => p.ToLowerInvariant()).ToList();
+            // Razer
+            try
+            {
+                var mousePath = lower.FirstOrDefault(p => { var m = Regex.Match(p, "vid_1532&pid_([0-9a-f]{4})"); return m.Success && RazerMouse.IsModel(m.Groups[1].Value); });
+                if (mousePath != null)
+                    using (var m = RazerMouse.Open(mousePath))
+                        if (m != null)
+                        {
+                            string pid = HidppPort.Pid(mousePath);
+                            found.Add(new RazerLightDev(false) { Name = m.ToString(), Key = "razer." + pid, Id = "1532:" + pid, MousePath = mousePath });
+                        }
+            }
+            catch { }
+            try
+            {
+                string kbPid = lower.Select(p => Regex.Match(p, "vid_1532&pid_([0-9a-f]{4})")).Where(m => m.Success && RazerKeyboard.Names.ContainsKey(m.Groups[1].Value)).Select(m => m.Groups[1].Value).FirstOrDefault();
+                if (kbPid != null)
+                    using (var k = RazerKeyboard.Open())
+                        if (k != null) found.Add(new RazerLightDev(true) { Name = k.Name, Key = "razer." + kbPid, Id = "1532:" + kbPid });
+            }
+            catch { }
+            // GravaStar keyboards
+            try
+            {
+                if (lower.Any(p => GravaKeyboard.Ids.Any(id => p.Contains(id))))
+                    lock (KbLock)
+                        using (var k = GravaKeyboard.Open())
+                            if (k != null && k.GetLighting() != null) found.Add(new GravaLightDev());
+            }
+            catch { }
+            // Logitech G
+            try { LogiLightDev.FindAll(found); } catch { }
+
+            // A device that has its own way in doesn't also show as a LampArray device.
+            var native = new HashSet<string>(found.Where(d => !d.Live && d.Id != null).Select(d => d.Id.Substring(0, Math.Min(9, d.Id.Length))));
+            found.RemoveAll(d => { if (!(d is LampDev) || d.Id == null || !native.Contains(d.Id)) return false; d.Dispose(); return true; });
+            return found;
+        }
+    }
+
+    // The standard HID lighting protocol (usage page 0x59, "LampArray"): GearDeck takes the lights over
+    // (autonomous mode off) and sends colors for ranges of lamps.
+    class LampDev : Rgb.Dev
+    {
+        [DllImport("hid.dll")] static extern int HidP_GetValueCaps(int type, byte[] caps, ref ushort len, IntPtr pp);
+        [DllImport("hid.dll")] static extern int HidP_InitializeReportForID(int type, byte id, IntPtr pp, byte[] report, int len);
+        [DllImport("hid.dll")] static extern int HidP_SetUsageValue(int type, ushort page, ushort link, ushort usage, uint value, IntPtr pp, byte[] report, int len);
+        [DllImport("hid.dll")] static extern int HidP_GetUsageValue(int type, ushort page, ushort link, ushort usage, out uint value, IntPtr pp, byte[] report, int len);
+        [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_SetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
+        [DllImport("hid.dll", SetLastError = true)] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] b, int len);
+        const int Feature = 2;
+        const ushort Page = 0x59;
+
+        Microsoft.Win32.SafeHandles.SafeFileHandle h;
+        IntPtr pp;
+        int featLen, lamps;
+        // report id and link collection of each report GearDeck uses, from the device's own description
+        byte attrId, ctlId, rangeId;
+        ushort attrLink, ctlLink, rangeLink;
+        bool hasAttr, hasCtl, hasRange;
+        uint maxR = 255, maxG = 255, maxB = 255, maxI = 1;
+        readonly object gate = new object();
+        bool taken;
+
+        public static LampDev Probe(string path)
+        {
+            Hid.HIDP_CAPS c;
+            try { if (!Hid.GetCaps(path, out c) || c.UsagePage != Page || c.Usage != 1) return null; } catch { return null; }
+            var d = new LampDev { Path = path, featLen = c.FeatureReportByteLength, Live = true };
+            d.h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            if (d.h.IsInvalid || !Hid.HidD_GetPreparsedData(d.h, out d.pp)) { d.Dispose(); return null; }
+            ushort n = 128;
+            var vc = new byte[72 * 128];
+            if (HidP_GetValueCaps(Feature, vc, ref n, d.pp) != 0x00110000) { d.Dispose(); return null; }
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 72;
+                if (BitConverter.ToUInt16(vc, o) != Page) continue;
+                byte id = vc[o + 2];
+                ushort link = BitConverter.ToUInt16(vc, o + 6), linkUsage = BitConverter.ToUInt16(vc, o + 8);
+                bool range = vc[o + 12] != 0;
+                ushort usage = BitConverter.ToUInt16(vc, o + 56);
+                uint max = (uint)BitConverter.ToInt32(vc, o + 44);
+                if (linkUsage == 0x02) { d.attrId = id; d.attrLink = link; d.hasAttr = true; }
+                if (linkUsage == 0x70) { d.ctlId = id; d.ctlLink = link; d.hasCtl = true; }
+                if (linkUsage == 0x60)
+                {
+                    d.rangeId = id; d.rangeLink = link; d.hasRange = true;
+                    if (!range && max > 0)
+                    {
+                        if (usage == 0x51) d.maxR = max;
+                        if (usage == 0x52) d.maxG = max;
+                        if (usage == 0x53) d.maxB = max;
+                        if (usage == 0x54) d.maxI = max;
+                    }
+                }
+            }
+            if (!d.hasAttr || !d.hasRange) { d.Dispose(); return null; }
+            var r = new byte[d.featLen];
+            r[0] = d.attrId;
+            uint count = 0, kind = 0;
+            if (!HidD_GetFeature(d.h, r, r.Length)) { d.Dispose(); return null; }
+            HidP_GetUsageValue(Feature, Page, d.attrLink, 0x03, out count, d.pp, r, r.Length);
+            HidP_GetUsageValue(Feature, Page, d.attrLink, 0x07, out kind, d.pp, r, r.Length);
+            d.lamps = (int)Math.Min(count, 1024);
+            // LampArrayKind: 1 keyboard, 2 mouse, 3 game controller (the rest isn't for these tabs)
+            d.Kind = kind == 1 ? 1 : kind == 2 ? 0 : kind == 3 ? 2 : -1;
+            if (d.lamps <= 0 || d.Kind < 0) { d.Dispose(); return null; }
+            var sb = new StringBuilder(256);
+            string product = Native.HidD_GetProductString(d.h, sb, 512) ? sb.ToString().Trim() : "";
+            string vid = HidppPort.Vid(path) ?? "", pid = HidppPort.Pid(path) ?? "";
+            d.Name = product.Length > 0 ? product : "Lighting device " + vid + ":" + pid;
+            d.Id = vid + ":" + pid;
+            d.Key = "lamp." + vid + pid + "." + d.Kind;
+            d.Note = "GearDeck plays this itself while it's running (" + d.lamps + " lights), no brand app needed.";
+            return d;
+        }
+
+        bool SetRange(int from, int to, Color c, bool last)
+        {
+            var b = new byte[featLen];
+            if (HidP_InitializeReportForID(Feature, rangeId, pp, b, b.Length) != 0x00110000) return false;
+            HidP_SetUsageValue(Feature, Page, rangeLink, 0x55, last ? 1u : 0u, pp, b, b.Length);
+            HidP_SetUsageValue(Feature, Page, rangeLink, 0x61, (uint)from, pp, b, b.Length);
+            HidP_SetUsageValue(Feature, Page, rangeLink, 0x62, (uint)to, pp, b, b.Length);
+            HidP_SetUsageValue(Feature, Page, rangeLink, 0x51, (uint)(c.R * maxR / 255), pp, b, b.Length);
+            HidP_SetUsageValue(Feature, Page, rangeLink, 0x52, (uint)(c.G * maxG / 255), pp, b, b.Length);
+            HidP_SetUsageValue(Feature, Page, rangeLink, 0x53, (uint)(c.B * maxB / 255), pp, b, b.Length);
+            HidP_SetUsageValue(Feature, Page, rangeLink, 0x54, maxI, pp, b, b.Length);
+            return HidD_SetFeature(h, b, b.Length);
+        }
+
+        public override bool Frame(Rgb.Look l, double t)
+        {
+            lock (gate)
+            {
+                if (h == null || h.IsInvalid) return false;
+                if (!taken && hasCtl)
+                {
+                    // autonomous mode off: the device shows what GearDeck sends
+                    var b = new byte[featLen];
+                    if (HidP_InitializeReportForID(Feature, ctlId, pp, b, b.Length) == 0x00110000)
+                    {
+                        HidP_SetUsageValue(Feature, Page, ctlLink, 0x71, 0, pp, b, b.Length);
+                        HidD_SetFeature(h, b, b.Length);
+                    }
+                }
+                taken = true;
+                if (l.Effect != Rgb.Wave) return SetRange(0, lamps - 1, Rgb.At(l, t, 0), true);
+                int parts = Math.Min(lamps, 16);
+                for (int i = 0; i < parts; i++)
+                {
+                    int from = i * lamps / parts, to = (i + 1) * lamps / parts - 1;
+                    if (!SetRange(from, to, Rgb.At(l, t, i / (double)parts), i == parts - 1)) return false;
+                }
+                return true;
+            }
+        }
+
+        public override void Dispose()
+        {
+            lock (gate)
+            {
+                if (pp != IntPtr.Zero) { try { Hid.HidD_FreePreparsedData(pp); } catch { } pp = IntPtr.Zero; }
+                if (h != null) { try { h.Dispose(); } catch { } h = null; }
+            }
+        }
+    }
+
+    // Razer mice and keyboards (saved in the device).
+    class RazerLightDev : Rgb.Dev
+    {
+        readonly bool keyboard;
+        public string MousePath;
+        public RazerLightDev(bool kb)
+        {
+            keyboard = kb;
+            Kind = kb ? 1 : 0;
+            HasSpeed = false;
+            Note = Rgb.SavedNote(Kind) + " Close Razer Synapse if it changes them back.";
+        }
+        public override bool Apply(Rgb.Look l)
+        {
+            if (keyboard) using (var k = RazerKeyboard.Open()) return k != null && k.SetLight(l.Effect, l.Color, l.Bright);
+            using (var m = RazerMouse.Open(MousePath)) return m != null && m.SetLight(l.Effect, l.Color, l.Bright);
+        }
+    }
+
+    // OpenRazer's light commands: the "extended matrix" (class 0x0F) of newer devices, else the older one (class 0x03).
+    // Effects: 0 off, 1 static, 2 breathing, 3 spectrum (rainbow), 4 wave.
+    static class RazerLight
+    {
+        public static bool Set(Func<byte, byte, byte, byte[], byte[]> ask, byte[] leds, bool older, int effect, Color c, int bright)
+        {
+            byte level = (byte)Math.Max(0, Math.Min(255, bright * 255 / 100));
+            bool ok = false;
+            foreach (var led in leds)
+            {
+                byte[] a;
+                switch (effect)
+                {
+                    case 1: a = new byte[] { 1, led, 1, 0, 0, 1, c.R, c.G, c.B }; break;
+                    case 2: a = new byte[] { 1, led, 2, 1, 0, 1, c.R, c.G, c.B }; break;
+                    case 3: a = new byte[] { 1, led, 3, 0, 0, 0 }; break;
+                    case 4: a = new byte[] { 1, led, 4, 1, 0x28, 0 }; break;
+                    default: a = new byte[] { 1, led, 0, 0, 0, 0 }; break;
+                }
+                if (ask(0x0F, 0x02, (byte)a.Length, a) == null) continue;
+                ok = true;
+                if (effect != 0) ask(0x0F, 0x04, 3, new byte[] { 1, led, level });
+            }
+            if (ok || !older) return ok;
+            byte[] o;
+            switch (effect)
+            {
+                case 1: o = new byte[] { 6, c.R, c.G, c.B }; break;
+                case 2: o = new byte[] { 3, 1, c.R, c.G, c.B, 0, 0, 0 }; break;
+                case 3: o = new byte[] { 4 }; break;
+                case 4: o = new byte[] { 1, 1 }; break;
+                default: o = new byte[] { 0 }; break;
+            }
+            if (ask(0x03, 0x0A, (byte)o.Length, o) == null) return false;
+            if (effect != 0) foreach (var led in leds) ask(0x03, 0x03, 3, new byte[] { 1, led, level });
+            return true;
+        }
+    }
+
+    // GravaStar keyboards: their own effects, mapped to GearDeck's (saved in the keyboard).
+    class GravaLightDev : Rgb.Dev
+    {
+        public GravaLightDev()
+        {
+            Kind = 1; Name = "GravaStar keyboard"; Key = "grava"; Id = "grava";
+            Effects[Rgb.Breathe] = false;
+            Note = Rgb.SavedNote(1) + " More GravaStar effects are on the GravaStar tab.";
+        }
+        public override bool Apply(Rgb.Look l)
+        {
+            lock (Rgb.KbLock)
+                using (var k = GravaKeyboard.Open())
+                {
+                    if (k == null) return false;
+                    var d = k.GetLighting();
+                    if (d == null || d.Length < 43) return false;
+                    // keyboard effects: 12 always on, 13 rainbow, 15 waves; brightness and speed 0..4
+                    d[41] = (byte)(l.Effect == Rgb.Rainbow ? 13 : l.Effect == Rgb.Wave ? 15 : 12);
+                    d[40] = (byte)(l.Effect == Rgb.Off ? 0 : Math.Max(1, (int)Math.Round(l.Bright / 25.0)));
+                    d[42] = (byte)Math.Round((l.Speed - 1) * 4 / 9.0);
+                    d[38] = 0;
+                    d[2] = l.Color.B; d[3] = l.Color.G; d[4] = l.Color.R; d[5] = 255;
+                    d[39] = (byte)(1 | (d[39] & 2) | (d[39] & 16));
+                    return k.SetLighting(d);
+                }
+        }
+    }
+
+    // PlayStation controllers by USB: GearDeck plays the light bar (only the light bar, so game rumble isn't touched).
+    class PsLightDev : Rgb.Dev
+    {
+        readonly PsPad pad;
+        public PsLightDev(PsPad p)
+        {
+            pad = p; Path = p.Path; Live = true; Kind = 2; Name = p.Name; Key = "ps"; Id = "054c";
+            Effects[Rgb.Wave] = false;
+            Note = "GearDeck plays this on the light bar while it's running (USB cable).";
+        }
+        public override bool Frame(Rgb.Look l, double t) { return pad.SendLight(Rgb.At(l, t, 0)); }
+        public override void Dispose() { try { pad.Dispose(); } catch { } }
+    }
+
+    // Logitech G mice and keyboards with HID++ "color LED effects" (feature 0x8070), as Solaar uses it.
+    class LogiLightDev : Rgb.Dev
+    {
+        string portPath;
+        byte dev, feat;
+        // each zone: zone number, then the index of the off, static, breathing (0x0A) and cycle (3) effects (-1 = not there)
+        readonly List<int[]> zones = new List<int[]>();
+
+        static byte FeatureAt(HidppPort port, byte dev, ushort f)
+        {
+            var r = port.Request(dev, 0, 0, new[] { (byte)(f >> 8), (byte)f }, 600);
+            return r == null ? (byte)0 : r[4];
+        }
+
+        public static void FindAll(List<Rgb.Dev> into)
+        {
+            var ports = HidppPort.OpenAll();
+            try
+            {
+                foreach (var port in ports)
+                    foreach (byte dev in new byte[] { 1, 2, 3, 4, 5, 6, 0xFF })
+                    {
+                        try
+                        {
+                            if (port.Request(dev, 0, 1, new byte[] { 0, 0, 0x5A }, dev == 1 ? 800 : 300) == null) continue;
+                            byte f = FeatureAt(port, dev, 0x8070);
+                            if (f == 0) continue;
+                            var d = new LogiLightDev { portPath = port.Path, dev = dev, feat = f, HasSpeed = true };
+                            var info = port.Request(dev, f, 0, null, 600);
+                            int n = info == null ? 0 : Math.Min(8, (int)info[4]);
+                            for (int z = 0; z < n; z++)
+                            {
+                                var zi = port.Request(dev, f, 1, new[] { (byte)z }, 600);
+                                if (zi == null) continue;
+                                var e = new[] { (int)zi[4], -1, -1, -1, -1 };
+                                int ne = Math.Min(16, (int)zi[7]);
+                                for (int i = 0; i < ne; i++)
+                                {
+                                    var ei = port.Request(dev, f, 2, new[] { (byte)z, (byte)i }, 600);
+                                    if (ei == null) continue;
+                                    int id = ei[6] << 8 | ei[7];
+                                    int slot = id == 0 ? 1 : id == 1 ? 2 : id == 0x0A ? 3 : id == 3 ? 4 : 0;
+                                    if (slot > 0 && e[slot] < 0) e[slot] = i;
+                                }
+                                d.zones.Add(e);
+                            }
+                            if (d.zones.Count == 0) continue;
+                            int type = -1;
+                            byte nf = FeatureAt(port, dev, 0x0005);
+                            if (nf != 0) { var t = port.Request(dev, nf, 2, null, 400); if (t != null) type = t[4]; }
+                            d.Kind = type == 0 || type == 2 ? 1 : type == 3 || type == 4 || type == 5 ? 0 : -1;
+                            if (d.Kind < 0) continue;
+                            string name = LogiMouse.ReadName(port, dev) ?? (d.Kind == 0 ? "mouse" : "keyboard");
+                            d.Name = name.StartsWith("Logitech", StringComparison.OrdinalIgnoreCase) ? name : "Logitech " + name;
+                            d.Key = "logi." + Regex.Replace(name, "[^A-Za-z0-9]", "");
+                            d.Id = "046d:" + (HidppPort.Pid(port.Path) ?? "") + ":" + dev;
+                            d.Effects[Rgb.Off] = d.zones.Any(x => x[1] >= 0);
+                            d.Effects[Rgb.Solid] = d.zones.Any(x => x[2] >= 0);
+                            d.Effects[Rgb.Breathe] = d.zones.Any(x => x[3] >= 0);
+                            d.Effects[Rgb.Rainbow] = d.zones.Any(x => x[4] >= 0);
+                            d.Effects[Rgb.Wave] = false;
+                            d.Note = Rgb.SavedNote(d.Kind) + " Close G HUB if it changes them back.";
+                            into.Add(d);
+                        }
+                        catch { }
+                    }
+            }
+            finally { foreach (var p in ports) p.Dispose(); }
+        }
+
+        public override bool Apply(Rgb.Look l)
+        {
+            var ports = HidppPort.OpenAll();
+            try
+            {
+                var port = ports.FirstOrDefault(p => p.Path == portPath);
+                if (port == null) return false;
+                // With its onboard profile on, the device shows the profile's lights: switch to software mode first.
+                try
+                {
+                    byte ob = FeatureAt(port, dev, 0x8100);
+                    if (ob != 0) { var m = port.Request(dev, ob, 2, null, 600); if (m != null && m[4] == 1) port.Request(dev, ob, 1, new byte[] { 2 }, 600); }
+                }
+                catch { }
+                bool ok = false;
+                byte intensity = (byte)Math.Max(1, Math.Min(100, l.Bright));
+                foreach (var z in zones)
+                {
+                    var p = new byte[10];
+                    int slot;
+                    if (l.Effect == Rgb.Solid)
+                    {
+                        var c = Rgb.Scale(l.Color, l.Bright / 100.0);
+                        slot = 2; p[0] = c.R; p[1] = c.G; p[2] = c.B;
+                    }
+                    else if (l.Effect == Rgb.Breathe)
+                    {
+                        int ms = (int)(Rgb.BreathSec(l) * 1000);
+                        slot = 3; p[0] = l.Color.R; p[1] = l.Color.G; p[2] = l.Color.B; p[3] = (byte)(ms >> 8); p[4] = (byte)ms; p[6] = intensity;
+                    }
+                    else if (l.Effect == Rgb.Rainbow)
+                    {
+                        int ms = (int)(Rgb.CycleSec(l) * 1000);
+                        slot = 4; p[5] = (byte)(ms >> 8); p[6] = (byte)ms; p[7] = intensity;
+                    }
+                    else slot = 1;
+                    if (z[slot] < 0) continue;
+                    var args = new byte[13];
+                    args[0] = (byte)z[0]; args[1] = (byte)z[slot];
+                    Array.Copy(p, 0, args, 2, 10);
+                    args[12] = 1;
+                    try { if (port.Request(dev, feat, 3, args, 1000) != null) ok = true; } catch { }
+                }
+                return ok;
+            }
+            catch { return false; }
+            finally { foreach (var p in ports) p.Dispose(); }
+        }
+    }
+
+    // Streaming tab: what this PC can encode with, how fast the internet is, and the best OBS settings for both.
+    static class StreamTune
+    {
+        public class Gpu { public string Name, Vendor; public long Memory; public bool Av1, Integrated; }
+
+        public class Specs
+        {
+            public Gpu Gpu;              // the best graphics card for encoding (null: none found)
+            public string Cpu;
+            public int Threads, RamGb, ScreenW, ScreenH;
+        }
+
+        // ---------------- the PC
+
+        public static Specs ReadSpecs()
+        {
+            var s = new Specs { Threads = Environment.ProcessorCount };
+            try { using (var k = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0")) s.Cpu = ((k.GetValue("ProcessorNameString") as string) ?? "").Trim(); } catch { }
+            try
+            {
+                var m = new MemStatus { Length = (uint)Marshal.SizeOf(typeof(MemStatus)) };
+                if (GlobalMemoryStatusEx(ref m)) s.RamGb = (int)Math.Ceiling(m.TotalPhys / 1073741824.0 - 0.05);   // Windows reserves a little, so 31.1 is a 32 GB PC
+            }
+            catch { }
+            var b = Screen.PrimaryScreen.Bounds;
+            s.ScreenW = b.Width; s.ScreenH = b.Height;
+            s.Gpu = Gpus().OrderByDescending(Rank).FirstOrDefault();
+            return s;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MemStatus { public uint Length, Load; public ulong TotalPhys, AvailPhys, TotalPage, AvailPage, TotalVirtual, AvailVirtual, AvailExtended; }
+        [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref MemStatus m);
+
+        static int Rank(Gpu g)
+        {
+            int r = g.Vendor == "NVIDIA" ? 40 : g.Vendor == "AMD" ? 30 : g.Vendor == "Intel" ? 20 : 0;
+            if (g.Integrated) r -= 25;
+            if (g.Av1) r += 5;
+            return r;
+        }
+
+        public static List<Gpu> Gpus()
+        {
+            var list = new List<Gpu>();
+            try
+            {
+                using (var cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (cls == null) return list;
+                    foreach (var sub in cls.GetSubKeyNames())
+                    {
+                        if (!Regex.IsMatch(sub, @"^\d{4}$")) continue;
+                        try
+                        {
+                            using (var k = cls.OpenSubKey(sub))
+                            {
+                                string name = k == null ? null : k.GetValue("DriverDesc") as string;
+                                if (string.IsNullOrEmpty(name) || Regex.IsMatch(name, "Basic Display|Basic Render|Virtual|Parsec|Remote|Mirage|Indirect", RegexOptions.IgnoreCase)) continue;
+                                var g = new Gpu { Name = name.Trim() };
+                                object mem = k.GetValue("HardwareInformation.qwMemorySize");
+                                if (mem is long) g.Memory = (long)mem;
+                                else if (mem is byte[] && ((byte[])mem).Length >= 8) g.Memory = BitConverter.ToInt64((byte[])mem, 0);
+                                string n = name.ToUpperInvariant();
+                                if (n.Contains("NVIDIA") || n.Contains("GEFORCE") || n.Contains("QUADRO")) g.Vendor = "NVIDIA";
+                                else if (n.Contains("AMD") || n.Contains("RADEON")) g.Vendor = "AMD";
+                                else if (n.Contains("INTEL")) g.Vendor = "Intel";
+                                else continue;
+                                // integrated: AMD's "Radeon(TM) Graphics" / Vega in a Ryzen, Intel UHD / Iris
+                                g.Integrated = (g.Vendor == "AMD" && !Regex.IsMatch(n, @"\bRX\b|\bPRO\b|VII|FURY")) || (g.Vendor == "Intel" && !n.Contains("ARC"));
+                                // AV1 encoding: RTX 40 / 50, Radeon RX 7000 / 9000, Intel Arc
+                                g.Av1 = (g.Vendor == "NVIDIA" && Regex.IsMatch(n, @"RTX\s*(PRO\s*)?[45]\d{3}|RTX\s*[2-9]000\s*ADA|RTX\s*PRO"))
+                                     || (g.Vendor == "AMD" && Regex.IsMatch(n, @"RX\s*[79]\d{3}"))
+                                     || (g.Vendor == "Intel" && n.Contains("ARC"));
+                                list.Add(g);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        // ---------------- the internet (Cloudflare's public speed test; nothing about the PC is sent)
+
+        public class Speed { public int UpKbps, DownKbps, PingMs; }
+
+        const string SpeedHost = "https://speed.cloudflare.com/";
+
+        static System.Net.HttpWebRequest Req(string url, string method)
+        {
+            var r = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            r.Method = method;
+            r.UserAgent = "GearDeck";
+            r.Timeout = 15000;
+            r.ReadWriteTimeout = 15000;
+            r.Proxy = null;
+            return r;
+        }
+
+        public static Speed Test(Action<string> progress)
+        {
+            try { System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072; } catch { }   // TLS 1.2
+            System.Net.ServicePointManager.DefaultConnectionLimit = Math.Max(System.Net.ServicePointManager.DefaultConnectionLimit, 16);
+            var sp = new Speed();
+
+            progress("Checking ping...");
+            int best = int.MaxValue;
+            for (int i = 0; i < 6; i++)
+            {
+                try
+                {
+                    var sw = Stopwatch.StartNew();
+                    using (var resp = Req(SpeedHost + "__down?bytes=0", "GET").GetResponse()) { }
+                    if (i > 0) best = Math.Min(best, (int)sw.ElapsedMilliseconds);   // the first one also sets up the connection
+                }
+                catch { }
+            }
+            sp.PingMs = best == int.MaxValue ? 0 : best;
+
+            progress("Testing download...");
+            Interlocked.Exchange(ref downSize, 25000000);
+            Interlocked.Exchange(ref downTotal, 0);
+            sp.DownKbps = Run(8000, 4, () =>
+            {
+                long got = 0;
+                try
+                {
+                    var r = Req(SpeedHost + "__down?bytes=" + Interlocked.CompareExchange(ref downSize, 0, 0), "GET");
+                    using (var resp = r.GetResponse())
+                    using (var st = resp.GetResponseStream())
+                    {
+                        var buf = new byte[65536]; int n;
+                        while ((n = st.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            got += n;
+                            // 200 MB is plenty to know the speed (and keeps the test server happy)
+                            if (Interlocked.Add(ref downTotal, n) > 200000000) Interlocked.Exchange(ref stopAt, Environment.TickCount);
+                            if (Interlocked.Read(ref stopAt) <= Environment.TickCount) break;
+                        }
+                    }
+                }
+                catch (System.Net.WebException ex)
+                {
+                    // the test server refuses big downloads after many tests: carry on with small ones
+                    var hr = ex.Response as System.Net.HttpWebResponse;
+                    if (hr != null && (int)hr.StatusCode == 429) Interlocked.Exchange(ref downSize, 1000000);
+                    if (got == 0) throw;
+                }
+                catch { if (got == 0) throw; }   // what arrived before a dropped connection still counts
+                return got;
+            });
+
+            progress("Testing upload...");
+            var payload = new byte[2 * 1024 * 1024];
+            new Random().NextBytes(payload);
+            sp.UpKbps = Run(10000, 4, () =>
+            {
+                var r = Req(SpeedHost + "__up", "POST");
+                r.ContentType = "application/octet-stream";
+                r.AllowWriteStreamBuffering = false;
+                r.ContentLength = payload.Length;
+                long sent = 0;
+                using (var st = r.GetRequestStream())
+                {
+                    for (int o = 0; o < payload.Length; o += 65536)
+                    {
+                        int n = Math.Min(65536, payload.Length - o);
+                        st.Write(payload, o, n); sent += n;
+                    }
+                }
+                using (r.GetResponse()) { }
+                return sent;
+            });
+            return sp;
+        }
+
+        static long stopAt, downTotal;
+        static int downSize = 25000000;
+
+        // Runs the transfer on several connections for ms milliseconds; the speed in kbit/s, leaving out the first second (ramp-up).
+        static int Run(int ms, int conns, Func<long> once)
+        {
+            long total = 0, warm = 0;
+            int start = Environment.TickCount;
+            Interlocked.Exchange(ref stopAt, start + ms);
+            var threads = new List<Thread>();
+            for (int c = 0; c < conns; c++)
+            {
+                var th = new Thread(() =>
+                {
+                    while (Environment.TickCount - start < ms && Interlocked.Read(ref stopAt) > Environment.TickCount)
+                    {
+                        long b = 0;
+                        try { b = once(); } catch { Thread.Sleep(1000); }   // refused (busy server): wait a moment
+                        Interlocked.Add(ref total, b);
+                        if (Environment.TickCount - start < 1000) Interlocked.Add(ref warm, b);
+                    }
+                }) { IsBackground = true };
+                threads.Add(th); th.Start();
+            }
+            foreach (var th in threads) th.Join(ms + 20000);
+            double secs = Math.Max(0.5, (Environment.TickCount - start - 1000) / 1000.0);
+            long bytes = Math.Max(0, Interlocked.Read(ref total) - Interlocked.Read(ref warm));
+            return (int)(bytes * 8 / secs / 1000);
+        }
+
+        // ---------------- the best settings
+
+        public class Plan
+        {
+            public string Encoder, EncoderName, Preset;
+            public int Width, Height, Fps, Bitrate, Audio = 160, Keyint = 2;
+            public bool Multitrack;      // Twitch Enhanced Broadcasting
+            public List<string> Notes = new List<string>();
+        }
+
+        public static readonly string[] Platforms = { "Twitch", "YouTube", "Kick" };
+
+        public static Plan Best(Specs s, Speed sp, string platform)
+        {
+            var p = new Plan();
+            var g = s.Gpu;
+            bool youtube = platform == "YouTube";
+            bool av1 = youtube && g != null && g.Av1;   // YouTube takes AV1 from OBS; Twitch and Kick want H.264
+            if (g != null && g.Vendor == "NVIDIA") { p.Encoder = av1 ? "obs_nvenc_av1_tex" : "obs_nvenc_h264_tex"; p.EncoderName = "NVIDIA NVENC " + (av1 ? "AV1" : "H.264"); p.Preset = "p5"; }
+            else if (g != null && g.Vendor == "AMD" && !g.Integrated) { p.Encoder = av1 ? "av1_texture_amf" : "h264_texture_amf"; p.EncoderName = "AMD AMF " + (av1 ? "AV1" : "H.264"); p.Preset = "quality"; }
+            else if (g != null && g.Vendor == "Intel") { p.Encoder = av1 ? "obs_qsv11_av1" : "obs_qsv11_v2"; p.EncoderName = "Intel QuickSync " + (av1 ? "AV1" : "H.264"); p.Preset = "quality"; }
+            else { p.Encoder = "obs_x264"; p.EncoderName = "x264 (processor)"; p.Preset = s.Threads >= 16 ? "faster" : "veryfast"; }
+            bool cpuOnly = p.Encoder == "obs_x264";
+
+            // what the platform takes, and what the upload can carry with room to spare (75%, minus the audio)
+            int cap = platform == "Twitch" ? 6000 : platform == "Kick" ? 8000 : av1 ? 12000 : 9000;
+            int room = sp == null || sp.UpKbps <= 0 ? cap : sp.UpKbps * 3 / 4 - p.Audio;
+            int br = Math.Max(800, Math.Min(cap, room));
+            if (cpuOnly && s.Threads <= 8) br = Math.Min(br, 4500);   // a processor this size can't encode 1080p60 while gaming
+            // AV1 / HEVC look as good with about 30% less, so the steps come sooner
+            double eff = av1 ? 1.35 : 1.0;
+            double q = br * eff;
+            if (youtube && av1 && q >= 11000 && s.ScreenH >= 1440) { p.Width = 2560; p.Height = 1440; p.Fps = 60; }
+            else if (q >= 5800) { p.Width = 1920; p.Height = 1080; p.Fps = 60; }
+            else if (q >= 4500) { p.Width = 1664; p.Height = 936; p.Fps = 60; }
+            else if (q >= 3000) { p.Width = 1280; p.Height = 720; p.Fps = 60; }
+            else if (q >= 2000) { p.Width = 1280; p.Height = 720; p.Fps = 30; }
+            else { p.Width = 854; p.Height = 480; p.Fps = 30; }
+            if (cpuOnly && s.Threads <= 8 && p.Height > 720) { p.Width = 1280; p.Height = 720; }
+            // never bigger than the screen
+            if (s.ScreenH > 0 && p.Height > s.ScreenH) { p.Height = s.ScreenH; p.Width = s.ScreenW; }
+            p.Bitrate = br;
+            // Twitch Enhanced Broadcasting: Twitch sends viewers several qualities; needs an NVIDIA card and spare upload
+            p.Multitrack = platform == "Twitch" && g != null && g.Vendor == "NVIDIA" && !g.Integrated && sp != null && sp.UpKbps >= 15000;
+            return p;
+        }
+
+        // ---------------- which streaming app
+
+        public class App { public string Name; public string[] Exes, Names, Paths, Data; public bool Obs; }
+
+        public static readonly App[] Apps =
+        {
+            new App { Name = "OBS Studio", Obs = true, Exes = new[] { "obs64", "obs32" }, Names = new[] { "OBS Studio" },
+                      Paths = new[] { @"%ProgramFiles%\obs-studio\bin\64bit\obs64.exe" }, Data = new[] { @"%APPDATA%\obs-studio" } },
+            new App { Name = "Streamlabs Desktop", Exes = new[] { "Streamlabs Desktop", "Streamlabs OBS" }, Names = new[] { "Streamlabs Desktop", "Streamlabs OBS" },
+                      Paths = new[] { @"%ProgramFiles%\Streamlabs OBS\Streamlabs OBS.exe", @"%ProgramFiles%\Streamlabs Desktop\Streamlabs Desktop.exe" }, Data = new[] { @"%APPDATA%\slobs-client" } },
+            new App { Name = "XSplit Broadcaster", Exes = new[] { "XSplit.Core", "XSplit Broadcaster" }, Names = new[] { "XSplit Broadcaster" },
+                      Paths = new[] { @"%ProgramFiles%\XSplit\Broadcaster\XSplit.Core.exe" }, Data = new[] { @"%LOCALAPPDATA%\XSplit" } },
+            new App { Name = "PRISM Live Studio", Exes = new[] { "PRISMLiveStudio" }, Names = new[] { "PRISM Live Studio" },
+                      Paths = new[] { @"%ProgramFiles%\PRISMLiveStudio\bin\64bit\PRISMLiveStudio.exe" }, Data = new[] { @"%APPDATA%\PRISMLiveStudio" } },
+            new App { Name = "Meld Studio", Exes = new[] { "Meld Studio", "meld-studio" }, Names = new[] { "Meld Studio" },
+                      Paths = new[] { @"%LOCALAPPDATA%\Programs\Meld Studio\Meld Studio.exe" }, Data = new[] { @"%APPDATA%\Meld Studio" } },
+            new App { Name = "TikTok LIVE Studio", Exes = new[] { "TikTok LIVE Studio" }, Names = new[] { "TikTok LIVE Studio" },
+                      Paths = new[] { @"%LOCALAPPDATA%\Programs\TikTok LIVE Studio\TikTok LIVE Studio.exe" }, Data = new[] { @"%APPDATA%\TikTok LIVE Studio" } },
+        };
+
+        static bool Running(App a)
+        {
+            foreach (var e in a.Exes) { var ps = Process.GetProcessesByName(e); bool any = ps.Length > 0; foreach (var p in ps) p.Dispose(); if (any) return true; }
+            return false;
+        }
+
+        // When its settings last changed (a sign of when it was last used).
+        static DateTime LastUsed(App a)
+        {
+            var t = DateTime.MinValue;
+            foreach (var d in a.Data)
+            {
+                try
+                {
+                    string dir = Environment.ExpandEnvironmentVariables(d);
+                    if (!Directory.Exists(dir)) continue;
+                    var w = Directory.GetLastWriteTimeUtc(dir);
+                    foreach (var f in Directory.GetFileSystemEntries(dir)) { var x = File.GetLastWriteTimeUtc(f); if (x > w) w = x; }
+                    if (w > t) t = w;
+                }
+                catch { }
+            }
+            return t;
+        }
+
+        // The streaming apps on this PC, the one in use first: open now, then the most recently used.
+        public static List<App> Found(out App inUse, out bool open)
+        {
+            List<string> names;
+            try { names = AppTune.InstalledNames(); } catch { names = new List<string>(); }
+            var found = new List<App>();
+            foreach (var a in Apps)
+            {
+                bool have = Running(a);
+                if (!have)
+                    foreach (var want in a.Names)
+                        if (names.Any(n => string.Equals(n, want, StringComparison.OrdinalIgnoreCase) || (n.StartsWith(want + " ", StringComparison.OrdinalIgnoreCase) && n.Length > want.Length + 1 && char.IsDigit(n[want.Length + 1])))) { have = true; break; }
+                if (!have) have = a.Paths.Any(p => File.Exists(Environment.ExpandEnvironmentVariables(p)));
+                if (have) found.Add(a);
+            }
+            var run = found.FirstOrDefault(Running);
+            open = run != null;
+            inUse = run ?? found.OrderByDescending(LastUsed).FirstOrDefault();
+            var first = inUse;
+            return found.OrderBy(a => a == first ? 0 : 1).ToList();
+        }
+
+        // ---------------- OBS
+
+        public static string ObsDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "obs-studio"); } }
+
+        public static bool ObsRunning()
+        {
+            var ps = Process.GetProcessesByName("obs64"); bool any = ps.Length > 0; foreach (var p in ps) p.Dispose(); return any;
+        }
+
+        // The folder of the profile OBS uses now (user.ini in OBS 31+, global.ini before).
+        public static string ProfileDir()
+        {
+            foreach (var ini in new[] { "user.ini", "global.ini" })
+            {
+                string f = Path.Combine(ObsDir, ini);
+                if (!File.Exists(f)) continue;
+                string dir = Ini.Get(File.ReadAllText(f), "Basic", "ProfileDir");
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    string full = Path.Combine(ObsDir, "basic", "profiles", dir);
+                    if (Directory.Exists(full)) return full;
+                }
+            }
+            string profiles = Path.Combine(ObsDir, "basic", "profiles");
+            return Directory.Exists(profiles) ? Directory.GetDirectories(profiles).FirstOrDefault() : null;
+        }
+
+        // Where OBS streams to now: "Twitch", "YouTube", "Kick" or another name (null: not set).
+        public static string Service(string dir)
+        {
+            try
+            {
+                string json = File.ReadAllText(Path.Combine(dir, "service.json"));
+                string svc = Json.Get(json, new[] { "settings", "service" });
+                if (svc == null) return null;
+                if (svc.StartsWith("YouTube", StringComparison.OrdinalIgnoreCase)) return "YouTube";
+                if (svc.StartsWith("Twitch", StringComparison.OrdinalIgnoreCase)) return "Twitch";
+                if (svc.StartsWith("Kick", StringComparison.OrdinalIgnoreCase)) return "Kick";
+                return svc;
+            }
+            catch { return null; }
+        }
+
+        // OBS's settings now, by name, for the "now" column.
+        public static Dictionary<string, string> Current(string dir)
+        {
+            var d = new Dictionary<string, string>();
+            string basic = File.ReadAllText(Path.Combine(dir, "basic.ini"));
+            string enc = File.Exists(Path.Combine(dir, "streamEncoder.json")) ? File.ReadAllText(Path.Combine(dir, "streamEncoder.json")) : "{}";
+            bool adv = Ini.Get(basic, "Output", "Mode") == "Advanced";
+            d["mode"] = adv ? "Advanced" : "Simple";
+            d["encoder"] = adv ? Ini.Get(basic, "AdvOut", "Encoder") : Ini.Get(basic, "SimpleOutput", "StreamEncoder");
+            d["bitrate"] = adv ? Json.Get(enc, new[] { "bitrate" }) : Ini.Get(basic, "SimpleOutput", "VBitrate");
+            d["rate"] = adv ? Json.Get(enc, new[] { "rate_control" }) : "CBR";
+            d["keyint"] = adv ? Json.Get(enc, new[] { "keyint_sec" }) : "2";
+            d["preset"] = adv ? (Json.Get(enc, new[] { "preset2" }) ?? Json.Get(enc, new[] { "preset" })) : null;
+            d["audio"] = adv ? Ini.Get(basic, "AdvOut", "Track1Bitrate") : Ini.Get(basic, "SimpleOutput", "ABitrate");
+            d["outw"] = Ini.Get(basic, "Video", "OutputCX"); d["outh"] = Ini.Get(basic, "Video", "OutputCY");
+            d["basew"] = Ini.Get(basic, "Video", "BaseCX"); d["baseh"] = Ini.Get(basic, "Video", "BaseCY");
+            string fpsType = Ini.Get(basic, "Video", "FPSType");
+            d["fps"] = fpsType == null || fpsType == "0" ? Ini.Get(basic, "Video", "FPSCommon") : fpsType == "1" ? Ini.Get(basic, "Video", "FPSInt") : null;
+            d["scale"] = Ini.Get(basic, "Video", "ScaleType");
+            d["multitrack"] = Ini.Get(basic, "Stream1", "EnableMultitrackVideo");
+            return d;
+        }
+
+        // Puts the plan into OBS's profile. Only while OBS is closed (OBS saves its own copy when it closes).
+        // The first time, a copy of each file is kept as *.geardeck.bak.
+        public static string Apply(string dir, Plan p, Specs s)
+        {
+            if (ObsRunning()) return "Close OBS first: it saves over its settings when it closes.";
+            string basicFile = Path.Combine(dir, "basic.ini"), encFile = Path.Combine(dir, "streamEncoder.json");
+            string basic = File.ReadAllText(basicFile);
+            basic = Ini.Set(basic, "Output", "Mode", "Advanced");
+            basic = Ini.Set(basic, "AdvOut", "Encoder", p.Encoder);
+            basic = Ini.Set(basic, "AdvOut", "Track1Bitrate", p.Audio.ToString());
+            basic = Ini.Set(basic, "AdvOut", "UseRescale", "false");
+            basic = Ini.Set(basic, "AdvOut", "ApplyServiceSettings", "true");
+            // the canvas stays: every scene is laid out for it (only set when OBS has none yet)
+            if (s.ScreenW > 0 && Ini.Get(basic, "Video", "BaseCX") == null) { basic = Ini.Set(basic, "Video", "BaseCX", s.ScreenW.ToString()); basic = Ini.Set(basic, "Video", "BaseCY", s.ScreenH.ToString()); }
+            basic = Ini.Set(basic, "Video", "OutputCX", p.Width.ToString());
+            basic = Ini.Set(basic, "Video", "OutputCY", p.Height.ToString());
+            basic = Ini.Set(basic, "Video", "FPSType", "0");
+            basic = Ini.Set(basic, "Video", "FPSCommon", p.Fps.ToString());
+            basic = Ini.Set(basic, "Video", "ScaleType", "lanczos");
+            basic = Ini.Set(basic, "Stream1", "EnableMultitrackVideo", p.Multitrack ? "true" : "false");
+            var enc = new StringBuilder("{\"rate_control\":\"CBR\",\"bitrate\":" + p.Bitrate + ",\"keyint_sec\":" + p.Keyint);
+            if (p.Encoder.StartsWith("obs_nvenc")) enc.Append(",\"preset2\":\"" + p.Preset + "\",\"tune\":\"hq\",\"multipass\":\"qres\",\"bf\":2");
+            else enc.Append(",\"preset\":\"" + p.Preset + "\"");
+            if (p.Encoder.Contains("h264") || p.Encoder == "obs_x264" || p.Encoder == "obs_qsv11_v2") enc.Append(",\"profile\":\"high\"");
+            enc.Append("}");
+            Backup(basicFile); Backup(encFile);
+            File.WriteAllText(basicFile, basic, new UTF8Encoding(false));
+            File.WriteAllText(encFile, enc.ToString(), new UTF8Encoding(false));
+            return null;
+        }
+
+        // Puts back the files as they were before GearDeck first changed them.
+        public static void Undo(string dir)
+        {
+            foreach (var name in new[] { "basic.ini", "streamEncoder.json" })
+            {
+                string f = Path.Combine(dir, name);
+                if (File.Exists(f + ".geardeck.bak")) { File.Copy(f + ".geardeck.bak", f, true); File.Delete(f + ".geardeck.bak"); }
+            }
+        }
+
+        static void Backup(string f)
+        {
+            if (File.Exists(f) && !File.Exists(f + ".geardeck.bak")) File.Copy(f, f + ".geardeck.bak");
+        }
+    }
+
+    // Reads and changes one key in an INI text, leaving the rest as it was.
+    static class Ini
+    {
+        public static string Get(string text, string section, string key)
+        {
+            string cur = null;
+            foreach (var raw in text.Split('\n'))
+            {
+                string l = raw.TrimEnd('\r').Trim();
+                if (l.StartsWith("[") && l.EndsWith("]")) { cur = l.Substring(1, l.Length - 2); continue; }
+                if (cur != section) continue;
+                int eq = l.IndexOf('=');
+                if (eq > 0 && l.Substring(0, eq) == key) return l.Substring(eq + 1);
+            }
+            return null;
+        }
+
+        public static string Set(string text, string section, string key, string value)
+        {
+            string nl = text.Contains("\r\n") ? "\r\n" : "\n";
+            var lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+            string cur = null;
+            int sectionEnd = -1;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                string l = lines[i].Trim();
+                if (l.StartsWith("[") && l.EndsWith("]"))
+                {
+                    if (cur == section) break;
+                    cur = l.Substring(1, l.Length - 2);
+                    if (cur == section) sectionEnd = i + 1;
+                    continue;
+                }
+                if (cur != section) continue;
+                int eq = l.IndexOf('=');
+                if (eq > 0 && l.Substring(0, eq) == key) { lines[i] = key + "=" + value; return string.Join(nl, lines); }
+                if (l.Length > 0) sectionEnd = i + 1;
+            }
+            if (sectionEnd >= 0) lines.Insert(sectionEnd, key + "=" + value);
+            else
+            {
+                while (lines.Count > 0 && lines[lines.Count - 1].Trim().Length == 0) lines.RemoveAt(lines.Count - 1);
+                lines.Add(""); lines.Add("[" + section + "]"); lines.Add(key + "=" + value); lines.Add("");
+            }
+            return string.Join(nl, lines);
+        }
+    }
+
     // Game network profiles: a Windows QoS policy per game marks its traffic high priority (DSCP 46, "expedited").
     // Windows keeps the policies, so they work from the moment the PC starts, with or without GearDeck open.
     static class GameNet
@@ -2614,7 +4113,7 @@ namespace MouseSettingsApp
         const string Steam = @"%ProgramFiles(x86)%\Steam\steamapps\common\";
         public static readonly Game[] Games =
         {
-            new Game { Key = "cod", Name = "Call of Duty (Modern Warfare 4, Warzone)", Exes = new[] { "cod.exe" },
+            new Game { Key = "cod", Name = "Call of Duty (Modern Warfare 4, Warzone)", Exes = new[] { "cod.exe", "cod25-cod.exe" },
                        Paths = new[] { @"%ProgramFiles(x86)%\Call of Duty\_retail_\cod.exe", Steam + @"Call of Duty HQ\cod.exe" } },
             new Game { Key = "bf6", Name = "Battlefield 6", Exes = new[] { "bf6.exe" }, Paths = new[] { Steam + @"Battlefield 6\bf6.exe", @"%ProgramFiles%\EA Games\Battlefield 6\bf6.exe" } },
             new Game { Key = "valorant", Name = "VALORANT", Exes = new[] { "VALORANT-Win64-Shipping.exe" }, Paths = new[] { @"C:\Riot Games\VALORANT" } },
@@ -3639,6 +5138,12 @@ namespace MouseSettingsApp
             if (!ok) throw new TimeoutException("The mouse didn't take it. If Razer Synapse is open, close it and try again.");
         }
 
+        // Lights (OpenRazer's commands) on the scroll wheel, logo, back light and side strips, saved in the mouse.
+        public bool SetLight(int effect, Color c, int bright)
+        {
+            return RazerLight.Set((cl, id, size, args) => Ask(cl, id, size, args), new byte[] { 0x01, 0x04, 0x05, 0x10, 0x11 }, false, effect, c, bright);
+        }
+
         public override string ToString() { return string.IsNullOrEmpty(name) ? "Razer mouse" : (name.StartsWith("Razer", StringComparison.OrdinalIgnoreCase) ? name : "Razer " + name); }
         public void Dispose() { if (h != null) h.Dispose(); }
     }
@@ -4260,7 +5765,7 @@ namespace MouseSettingsApp
             return r == null ? (byte)0 : r[4];
         }
 
-        static string ReadName(HidppPort port, byte dev)
+        internal static string ReadName(HidppPort port, byte dev)
         {
             try
             {
@@ -4789,6 +6294,27 @@ namespace MouseSettingsApp
                 b[4] = RumbleR; b[5] = RumbleL;
                 if (LightSet) { b[6] = Light.R; b[7] = Light.G; b[8] = Light.B; }
             }
+            try
+            {
+                uint written;
+                if (WriteFile(hCmd, b, (uint)caps.OutputReportByteLength, out written, IntPtr.Zero)) return true;
+            }
+            catch { }
+            return HidD_SetOutputReport(hCmd, b, caps.OutputReportByteLength);
+        }
+
+        // Only the light bar (no rumble or trigger fields), for GearDeck's light effects.
+        public bool SendLight(Color c)
+        {
+            if (!Usb) return false;
+            var b = new byte[Math.Max(caps.OutputReportByteLength, (ushort)(IsDualSense ? 48 : 32))];
+            if (IsDualSense)
+            {
+                b[0] = 0x02; b[2] = 0x04;
+                b[45] = c.R; b[46] = c.G; b[47] = c.B;
+                if (!fadeReleased) { b[39] |= 0x02; b[42] = 0x02; fadeReleased = true; }
+            }
+            else { b[0] = 0x05; b[1] = 0x02; b[2] = 0x04; b[6] = c.R; b[7] = c.G; b[8] = c.B; }
             try
             {
                 uint written;
@@ -5991,8 +7517,52 @@ namespace MouseSettingsApp
         // (0 = the last page used, 1-6 = Mouse, Keyboard, Controller, Monitor, Network, Input delay).
         public static bool NavRight { get { return GetInt("navright") == 1; } set { SetInt("navright", value ? 1 : 0); } }
         public static bool NavCompact { get { return GetInt("navcompact") == 1; } set { SetInt("navcompact", value ? 1 : 0); } }
-        public static int NavHidden { get { return GetInt("navhide") & 63; } set { SetInt("navhide", value & 63); } }
-        public static int StartGroup { get { int v = GetInt("startgroup"); return v >= 0 && v <= 6 ? v : 0; } set { SetInt("startgroup", value); } }
+        public static int NavHidden { get { return GetInt("navhide") & 127; } set { SetInt("navhide", value & 127); } }
+        // Apps tab: 0 = normal use, 1 = gaming, 2 = gaming only while a game is open. AppPicks: the apps to slow down ("" = the usual ones).
+        // Browsers GearDeck has switched to gaming settings (keys, comma separated), so Normal use only undoes its own changes.
+        public static string BrowserDone
+        {
+            get { string v; return ReadOptions().TryGetValue("brwdone", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["brwdone"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
+        // Streaming tab: the last internet test (kbit/s, ms, when) and the streaming site picked.
+        public static int StreamUp { get { return GetInt("netup"); } set { SetInt("netup", value); } }
+        public static int StreamDown { get { return GetInt("netdown"); } set { SetInt("netdown", value); } }
+        // DNS tab: the DNS from before GearDeck first changed it ("auto" = from the router; empty = not changed).
+        // Lights tabs: the look kept for each lit device ("rgb.<device>" = effect,color,brightness,speed).
+        public static string RgbLook(string key) { string v; return ReadOptions().TryGetValue("rgb." + key, out v) ? v.Trim() : null; }
+        public static void SetRgbLook(string key, string value)
+        {
+            var d = ReadOptions(); d["rgb." + key] = value; Directory.CreateDirectory(DataDir);
+            File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray());
+        }
+        public static bool HasRgbLooks() { return ReadOptions().Keys.Any(k => k.StartsWith("rgb.")); }
+        public static string DnsOld
+        {
+            get { string v; return ReadOptions().TryGetValue("dnsold", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["dnsold"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
+        public static int StreamTestDay { get { return GetInt("netday"); } set { SetInt("netday", value); } }
+        // GearDeck puts the best streaming settings in OBS by itself (off after Undo).
+        public static bool StreamAuto { get { return GetInt("streamnoauto") == 0; } set { SetInt("streamnoauto", value ? 0 : 1); } }
+        public static int StreamPing { get { return GetInt("netping"); } set { SetInt("netping", value); } }
+        public static string StreamWhen
+        {
+            get { string v; return ReadOptions().TryGetValue("nettime", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["nettime"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
+        public static string StreamPlatform
+        {
+            get { string v; return ReadOptions().TryGetValue("streamsite", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["streamsite"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
+        public static int AppMode { get { int v = GetInt("appmode"); return v >= 0 && v <= 2 ? v : 0; } set { SetInt("appmode", value); } }
+        public static string AppPicks
+        {
+            get { string v; return ReadOptions().TryGetValue("apppicks", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["apppicks"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
+        public static int StartGroup { get { int v = GetInt("startgroup"); return v >= 0 && v <= 7 ? v : 0; } set { SetInt("startgroup", value); } }
         // Input delay check switched on (it only listens while it's on).
         public static bool DelayCheck { get { return GetInt("delaycheck") == 1; } set { SetInt("delaycheck", value ? 1 : 0); } }
 
@@ -9313,7 +10883,7 @@ namespace MouseSettingsApp
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27, PageDelay = 28, PageOpt = 29, PageGames = 30;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27, PageDelay = 28, PageOpt = 29, PageGames = 30, PageApps = 32, PageStream = 33, PageDns = 34, PageMouseRgb = 35, PageKbRgb = 36, PagePadRgb = 37;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -9391,7 +10961,7 @@ namespace MouseSettingsApp
             StartUpdateTimer();
             int lastPage = Store.LastPage - 1, startGroup = Store.StartGroup;
             ApplyNavLayout(false);
-            navButtons[4].Sub = "Network adapters";
+            navButtons[4].Sub = "Network adapters"; navButtons[6].Sub = AppModeText();
             LoadNetwork();       // fills in the Network entry in the sidebar
             if (startGroup > 0) SelectPage(PageForGroup(startGroup - 1));
             else SelectPage(lastPage >= 0 && lastPage < pages.Length && PageAvailable(lastPage) ? lastPage : FirstShownPage());
@@ -9460,8 +11030,8 @@ namespace MouseSettingsApp
             nav.Controls.Add(logo);
             navTitle = new Label { Text = "GearDeck", Font = new Font("Segoe UI", 13F, FontStyle.Bold), ForeColor = Ui.SidebarTitle, Location = new Point(54, 22), Size = new Size(150, 30), BackColor = Ui.Sidebar };
             nav.Controls.Add(navTitle);
-            string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "Input delay", "App" };
-            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE839", "\uE916", "\uE713" };
+            string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "Input delay", "Apps", "App" };
+            string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE839", "\uE916", "\uE71D", "\uE713" };
             navButtons = new NavButton[names.Length];
             for (int i = 0; i < names.Length; i++)
             {
@@ -9475,10 +11045,10 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27, 30 }, new[] { 28, 29 }, new[] { 13, 26 } };   // pages 11 and 12 were Profiles and Auto switch
-        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters", "Input delay", "Optimization", "Game profiles" };
-        readonly int[] groupLast = { 0, 6, 16, 23, 27, 28, 13 };
-        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839", "\uE916", "\uE945", "\uE7FC" };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 35, 10 }, new[] { 6, 20, 7, 8, 36, 9 }, new[] { 16, 22, 19, 37, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27, 34, 30 }, new[] { 28, 29 }, new[] { 32, 33 }, new[] { 13, 26 } };   // page 31 was Discord (now a row on Apps)   // pages 11 and 12 were Profiles and Auto switch
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "GravaStar", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters", "Input delay", "Optimization", "Game profiles", "Discord", "Apps", "Streaming", "DNS", "Lights", "Lights", "Lights" };
+        readonly int[] groupLast = { 0, 6, 16, 23, 27, 28, 32, 13 };
+        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839", "\uE916", "\uE945", "\uE7FC", "\uE720", "\uE71D", "\uE714", "\uE774", "\uEA80", "\uEA80", "\uEA80" };
         Panel tabBar;
         int curPage = -1;
         Devices devs;
@@ -9633,7 +11203,7 @@ namespace MouseSettingsApp
         void BuildPages()
         {
             BuildTabBar();
-            pages = new Panel[31];
+            pages = new Panel[38];
             for (int i = 0; i < pages.Length; i++)
             {
                 pages[i] = new Panel { Bounds = new Rectangle(238, 56, 662, 582), Visible = false, BackColor = Ui.Page };
@@ -9666,6 +11236,12 @@ namespace MouseSettingsApp
             BuildDelayPage(pages[PageDelay]);
             BuildOptPage(pages[PageOpt]);
             BuildGamesPage(pages[PageGames]);
+            BuildAppsPage(pages[PageApps]);
+            BuildStreamPage(pages[PageStream]);
+            BuildDnsPage(pages[PageDns]);
+            BuildRgbPage(pages[PageMouseRgb], 0);
+            BuildRgbPage(pages[PageKbRgb], 1);
+            BuildRgbPage(pages[PagePadRgb], 2);
             BuildMonitorPage(pages[PageMon]);
             BuildMonitorTestPage(pages[PageMonTest]);
             BuildMonitorOsdPage(pages[PageMonOsd]);
@@ -13210,7 +14786,7 @@ namespace MouseSettingsApp
             return code > 0 ? "#" + code : "";
         }
 
-        readonly object kbLock = new object();
+        readonly object kbLock = Rgb.KbLock;
         int[,] kbKeys;                    // key codes by [row, col]
         int travelMinUm = 100, travelMaxUm = 3500;
 
@@ -13484,7 +15060,7 @@ namespace MouseSettingsApp
 
         void BuildLightsPage(Panel p)
         {
-            AddTitle(p, "Keyboard lights");
+            AddTitle(p, "GravaStar lights");
             lightInfo = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 22), UseMnemonic = false };
             p.Controls.Add(lightInfo);
             effectBtns = new Button[LightEffects.Length];
@@ -14943,6 +16519,1025 @@ namespace MouseSettingsApp
         bool gnFilling, gnBusy, gnChecking;
         System.Windows.Forms.Timer gnTimer;
 
+        // ---------------- Lights tabs (Mouse, Keyboard, Controller): GearDeck drives every light it can reach itself
+
+        class RgbUi
+        {
+            public int Kind;
+            public Label Info, How;
+            public Button[] Devs = new Button[4], Fx = new Button[5];
+            public SliderRow Bright, Speed;
+            public ColorDot[] Dots = new ColorDot[8];
+            public Button Pick, All, Again;
+            public string Sel;
+            public bool Loading;
+        }
+        readonly RgbUi[] rgbUi = new RgbUi[3];
+        readonly object rgbGate = new object();
+        List<Rgb.Dev> rgbDevs = new List<Rgb.Dev>();
+        readonly Dictionary<string, Rgb.Look> rgbLooks = new Dictionary<string, Rgb.Look>();
+        readonly HashSet<Rgb.Dev> rgbPending = new HashSet<Rgb.Dev>();
+        System.Windows.Forms.Timer rgbSendTimer;
+        Thread rgbThread;
+        bool rgbScanning, rgbScanned, rgbSending;
+        DateTime rgbLastScan = DateTime.MinValue, rgbLastQuick = DateTime.MinValue;
+        static readonly Color[] RgbPresets =
+        {
+            Color.FromArgb(255, 0, 0), Color.FromArgb(255, 100, 0), Color.FromArgb(255, 210, 0), Color.FromArgb(0, 255, 60),
+            Color.FromArgb(0, 220, 255), Color.FromArgb(0, 80, 255), Color.FromArgb(170, 0, 255), Color.FromArgb(255, 255, 255)
+        };
+        static readonly string[] RgbKindWords = { "mouse", "keyboard", "controller" };
+
+        void BuildRgbPage(Panel p, int kind)
+        {
+            var u = new RgbUi { Kind = kind };
+            rgbUi[kind] = u;
+            AddTitle(p, kind == 0 ? "Mouse lights" : kind == 1 ? "Keyboard lights" : "Controller lights");
+            u.Info = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true };
+            p.Controls.Add(u.Info);
+            for (int i = 0; i < 4; i++)
+            {
+                int idx = i;
+                var b = Ui.MakeButton("", new Rectangle(i * 162, 64, 154, 40), false);
+                b.Font = Ui.Small; b.AutoEllipsis = true; b.Visible = false; b.UseMnemonic = false;
+                b.Click += delegate { RgbSelect(u, idx); };
+                u.Devs[i] = b;
+                p.Controls.Add(b);
+            }
+            u.How = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 110), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true };
+            p.Controls.Add(u.How);
+            for (int i = 0; i < 5; i++)
+            {
+                int idx = i;
+                var b = Ui.MakeButton(Rgb.Names[i], new Rectangle(i * 130, 138, 122, 40), false);
+                b.Font = Ui.Small;
+                b.Click += delegate { RgbChange(u, l => l.Effect = idx); };
+                u.Fx[i] = b;
+                p.Controls.Add(b);
+            }
+            u.Bright = new SliderRow("Brightness", "Dim", "Brightest", 1, 10, v => (v * 10) + "%") { Location = new Point(0, 192) };
+            u.Speed = new SliderRow("Speed", "Slow", "Fast", 1, 10, v => v.ToString()) { Location = new Point(0, 288) };
+            u.Bright.Changed += delegate { if (!u.Loading) RgbChange(u, l => l.Bright = u.Bright.Value * 10); };
+            u.Speed.Changed += delegate { if (!u.Loading) RgbChange(u, l => l.Speed = u.Speed.Value); };
+            p.Controls.Add(u.Bright); p.Controls.Add(u.Speed);
+            p.Controls.Add(new Label { Text = "Color", Font = Ui.Bold, Location = new Point(0, 388), Size = new Size(300, 26) });
+            for (int i = 0; i < 8; i++)
+            {
+                int idx = i;
+                var d = new ColorDot { Bounds = new Rectangle(i * 46, 416, 42, 42), Dot = RgbPresets[i] };
+                d.Click += delegate { if (d.Enabled) RgbChange(u, l => l.Color = RgbPresets[idx]); };
+                u.Dots[i] = d;
+                p.Controls.Add(d);
+            }
+            u.Pick = Ui.MakeButton("Pick a color...", new Rectangle(378, 416, 190, 42), false);
+            u.Pick.Click += delegate { RgbPickColor(u); };
+            u.All = Ui.MakeButton("Same on every " + RgbKindWords[kind], new Rectangle(0, 474, 270, 44), false);
+            u.All.Click += delegate { RgbCopyToAll(u); };
+            u.Again = Ui.MakeButton("Look again", new Rectangle(278, 474, 150, 44), false);
+            u.Again.Click += delegate { RgbScan(false); };
+            p.Controls.AddRange(new Control[] { u.Pick, u.All, u.Again });
+            if (rgbSendTimer == null)
+            {
+                rgbSendTimer = new System.Windows.Forms.Timer { Interval = 300 };
+                rgbSendTimer.Tick += delegate { rgbSendTimer.Stop(); RgbSendNative(); };
+            }
+            RgbShow(u);
+        }
+
+        List<Rgb.Dev> RgbOfKind(int kind) { lock (rgbGate) return rgbDevs.Where(d => d.Kind == kind && !d.Dead).ToList(); }
+
+        Rgb.Look RgbLook(string key)
+        {
+            lock (rgbGate)
+            {
+                Rgb.Look l;
+                if (rgbLooks.TryGetValue(key, out l)) return l;
+            }
+            Rgb.Look saved = null;
+            try { saved = Rgb.Look.Parse(Store.RgbLook(key)); } catch { }
+            lock (rgbGate) rgbLooks[key] = saved;
+            return saved;
+        }
+
+        void RgbOpened(int kind)
+        {
+            RgbShow(rgbUi[kind]);
+            if (!rgbScanned || (DateTime.Now - rgbLastScan).TotalSeconds > 60) RgbScan(false);
+        }
+
+        void RgbSelect(RgbUi u, int idx)
+        {
+            var devs = RgbOfKind(u.Kind);
+            if (idx < devs.Count) u.Sel = devs[idx].Key;
+            RgbShow(u);
+        }
+
+        static void RgbMark(Button b, bool on)
+        {
+            b.BackColor = on ? Ui.Accent : Ui.ButtonBg;
+            b.ForeColor = on ? Color.White : Ui.ButtonText;
+            b.FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
+        }
+
+        void RgbShow(RgbUi u)
+        {
+            if (u == null) return;
+            var devs = RgbOfKind(u.Kind);
+            if (u.Sel == null || !devs.Any(d => d.Key == u.Sel)) u.Sel = devs.Count > 0 ? devs[0].Key : null;
+            var dev = devs.FirstOrDefault(d => d.Key == u.Sel);
+            for (int i = 0; i < 4; i++)
+            {
+                var b = u.Devs[i];
+                b.Visible = i < devs.Count;
+                if (!b.Visible) continue;
+                b.Text = devs[i].Name;
+                RgbMark(b, devs[i] == dev);
+            }
+            string word = RgbKindWords[u.Kind];
+            bool on = dev != null;
+            foreach (var b in u.Fx) b.Enabled = on;
+            u.Bright.Enabled = u.Speed.Enabled = u.Pick.Enabled = u.All.Enabled = on;
+            foreach (var d in u.Dots) d.Enabled = on;
+            u.All.Enabled = on && devs.Count > 1;
+            if (!on)
+            {
+                u.Info.Text = rgbScanning ? "Looking for lights..." : rgbScanned ? "No " + word + " with lights GearDeck can drive was found." : "";
+                u.How.Text = "Works with Razer, Logitech G" + (u.Kind == 1 ? ", GravaStar" : "") + (u.Kind == 2 ? ", PlayStation (USB)" : "") +
+                             " and any " + word + " that has the standard Windows lighting protocol.";
+                foreach (var b in u.Fx) RgbMark(b, false);
+                return;
+            }
+            u.Info.Text = devs.Count == 1 ? dev.Name : devs.Count + " " + (u.Kind == 0 ? "mice" : word + "s") + " with lights. Pick one:";
+            u.How.Text = dev.Note;
+            var l = RgbLook(dev.Key) ?? new Rgb.Look();
+            u.Loading = true;
+            for (int i = 0; i < 5; i++)
+            {
+                u.Fx[i].Enabled = dev.Effects[i];
+                RgbMark(u.Fx[i], RgbLook(dev.Key) != null && l.Effect == i);
+            }
+            u.Bright.Value = Math.Max(1, Math.Min(10, (int)Math.Round(l.Bright / 10.0)));
+            u.Speed.Value = l.Speed;
+            u.Bright.Enabled = l.Effect != Rgb.Off;
+            u.Speed.Enabled = dev.HasSpeed && l.Effect >= Rgb.Breathe;
+            bool color = l.Effect == Rgb.Solid || l.Effect == Rgb.Breathe;
+            u.Pick.Enabled = color;
+            for (int i = 0; i < 8; i++)
+            {
+                u.Dots[i].Enabled = color;
+                u.Dots[i].Selected = color && (RgbPresets[i].ToArgb() & 0xFFFFFF) == (l.Color.ToArgb() & 0xFFFFFF);
+                u.Dots[i].Invalidate();
+            }
+            u.Loading = false;
+        }
+
+        // A change from the page: saved right away, then sent (played by GearDeck, or sent to the device).
+        void RgbChange(RgbUi u, Action<Rgb.Look> change)
+        {
+            var dev = RgbOfKind(u.Kind).FirstOrDefault(d => d.Key == u.Sel);
+            if (dev == null) return;
+            var l = (RgbLook(dev.Key) ?? new Rgb.Look()).Copy();
+            change(l);
+            if (!dev.Effects[l.Effect]) return;
+            RgbSave(dev, l);
+            RgbShow(u);
+        }
+
+        void RgbSave(Rgb.Dev dev, Rgb.Look l)
+        {
+            lock (rgbGate) rgbLooks[dev.Key] = l;
+            try { Store.SetRgbLook(dev.Key, l.ToString()); } catch { }
+            RgbPush(dev);
+        }
+
+        void RgbPush(Rgb.Dev dev)
+        {
+            if (dev.Live) { dev.Dirty = true; RgbStartEngine(); return; }
+            lock (rgbGate) rgbPending.Add(dev);
+            if (rgbSendTimer != null) { rgbSendTimer.Stop(); rgbSendTimer.Start(); }
+        }
+
+        // Devices that keep their own lights: send the saved look (in the background, one batch at a time).
+        void RgbSendNative()
+        {
+            if (rgbSending) { rgbSendTimer.Start(); return; }
+            List<Rgb.Dev> todo;
+            lock (rgbGate) { todo = rgbPending.ToList(); rgbPending.Clear(); }
+            if (todo.Count == 0) return;
+            rgbSending = true;
+            var looks = todo.Select(d => RgbLook(d.Key)).ToList();
+            var failed = new List<string>();
+            RunInBackground(() =>
+            {
+                for (int i = 0; i < todo.Count; i++)
+                {
+                    if (looks[i] == null) continue;
+                    bool ok = false;
+                    try { ok = todo[i].Apply(looks[i]); } catch { }
+                    if (!ok) failed.Add(todo[i].Name);
+                }
+            }, () =>
+            {
+                rgbSending = false;
+                SetStatus(failed.Count == 0 ? (todo.Count == 1 ? todo[0].Name + " lights set." : "Lights set.")
+                                            : string.Join(", ", failed) + " didn't take the light change. Close the brand's app if it's open, then try again.");
+            });
+        }
+
+        void RgbPickColor(RgbUi u)
+        {
+            var dev = RgbOfKind(u.Kind).FirstOrDefault(d => d.Key == u.Sel);
+            if (dev == null) return;
+            var l = RgbLook(dev.Key) ?? new Rgb.Look();
+            using (var dlg = new ColorDialog { Color = l.Color, FullOpen = true })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                var c = Color.FromArgb(255, dlg.Color.R, dlg.Color.G, dlg.Color.B);
+                RgbChange(u, x => x.Color = c);
+            }
+        }
+
+        void RgbCopyToAll(RgbUi u)
+        {
+            var devs = RgbOfKind(u.Kind);
+            var src = devs.FirstOrDefault(d => d.Key == u.Sel);
+            if (src == null) return;
+            var l = RgbLook(src.Key) ?? new Rgb.Look();
+            foreach (var d in devs)
+            {
+                if (d == src) continue;
+                var c = l.Copy();
+                if (!d.Effects[c.Effect]) c.Effect = d.Effects[Rgb.Rainbow] && c.Effect == Rgb.Wave ? Rgb.Rainbow : Rgb.Solid;
+                RgbSave(d, c);
+            }
+            SetStatus("Same lights on every " + RgbKindWords[u.Kind] + ".");
+        }
+
+        // Finds lit devices in the background. quick: only the ones GearDeck plays (it keeps those open).
+        void RgbScan(bool quick)
+        {
+            if (rgbScanning) return;
+            rgbScanning = true;
+            List<string> held;
+            lock (rgbGate) held = rgbDevs.Where(d => d.Live && !d.Dead && d.Path != null).Select(d => d.Path).ToList();
+            foreach (var u in rgbUi) if (u != null && RgbOfKind(u.Kind).Count == 0) RgbShow(u);
+            List<Rgb.Dev> found = null;
+            RunInBackground(() => { try { found = Rgb.Find(quick, held); } catch { } }, () =>
+            {
+                rgbScanning = false;
+                if (!quick) { rgbScanned = true; rgbLastScan = DateTime.Now; }
+                found = found ?? new List<Rgb.Dev>();
+                HashSet<string> before;
+                lock (rgbGate)
+                {
+                    before = new HashSet<string>(rgbDevs.Where(d => !d.Dead).Select(d => d.Key));
+                    var keep = rgbDevs.Where(d => !d.Dead && (d.Live || quick)).ToList();
+                    foreach (var d in rgbDevs.Where(d => d.Dead)) { try { d.Dispose(); } catch { } }
+                    foreach (var d in found)
+                        if (keep.Any(k => k.Key == d.Key)) { try { d.Dispose(); } catch { } }
+                        else keep.Add(d);
+                    rgbDevs = keep;
+                }
+                // a device that just showed up gets its saved lights back
+                foreach (var d in found)
+                    if (!before.Contains(d.Key) && RgbLook(d.Key) != null) RgbPush(d);
+                foreach (var u in rgbUi) RgbShow(u);
+            });
+        }
+
+        void RgbStartEngine()
+        {
+            if (rgbThread != null) return;
+            rgbThread = new Thread(RgbLoop) { IsBackground = true, Name = "Lights" };
+            rgbThread.Start();
+        }
+
+        // Plays the effects of the devices GearDeck drives itself: animated ones about 25 times a second,
+        // still ones again every few seconds (so they stay right if something else changes them).
+        void RgbLoop()
+        {
+            var clock = Stopwatch.StartNew();
+            var last = new Dictionary<Rgb.Dev, long>();
+            while (!exiting)
+            {
+                try
+                {
+                    List<Rgb.Dev> live;
+                    lock (rgbGate) live = rgbDevs.Where(d => d.Live && !d.Dead).ToList();
+                    long now = clock.ElapsedMilliseconds;
+                    foreach (var d in live)
+                    {
+                        var l = RgbLook(d.Key);
+                        if (l == null) continue;
+                        long at;
+                        bool sentBefore = last.TryGetValue(d, out at);
+                        if (l.Effect < Rgb.Breathe && !d.Dirty && sentBefore && now - at < 3000) continue;
+                        d.Dirty = false;
+                        bool ok = false;
+                        try { ok = d.Frame(l, now / 1000.0); } catch { }
+                        if (!ok) { d.Dead = true; last.Remove(d); continue; }
+                        last[d] = now;
+                    }
+                    foreach (var gone in last.Keys.Where(k => k.Dead).ToList()) last.Remove(gone);
+                }
+                catch { }
+                Thread.Sleep(40);
+            }
+        }
+
+        // Every 10 s: once at start (only if lights were set before), then a quick look for devices GearDeck plays.
+        void RgbTick()
+        {
+            if (rgbScanning) return;
+            bool any;
+            lock (rgbGate) any = rgbLooks.Values.Any(v => v != null);
+            if (!rgbScanned)
+            {
+                if (Store.HasRgbLooks()) RgbScan(false);
+                return;
+            }
+            bool dead;
+            lock (rgbGate) dead = rgbDevs.Any(d => d.Dead);
+            if (any && (dead || (DateTime.Now - rgbLastQuick).TotalSeconds > 30)) { rgbLastQuick = DateTime.Now; RgbScan(true); }
+        }
+
+        // ---------------- DNS tab: the fastest DNS from this PC, set with one click
+
+        Label dnsNow, dnsNote;
+        Panel dnsList;
+        Button dnsTestBtn, dnsUseBtn, dnsBackBtn;
+        DnsTune.Adapter dnsAdapter;
+        List<DnsTune.Result> dnsResults;
+        DnsTune.Result dnsBest;
+        bool dnsBusy, dnsTested;
+
+        void BuildDnsPage(Panel p)
+        {
+            AddTitle(p, "DNS");
+            p.Controls.Add(new Label
+            {
+                Text = "DNS turns names like twitch.tv into addresses. GearDeck times the big DNS services from your PC and connection and sets the fastest.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 40), Size = new Size(650, 36), UseMnemonic = false
+            });
+            dnsNow = new Label { Font = Ui.Small, Location = new Point(0, 80), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true };
+            p.Controls.Add(dnsNow);
+            dnsList = new Panel { Location = new Point(0, 112), Size = new Size(662, 372), AutoScroll = true, BackColor = Ui.Page };
+            p.Controls.Add(dnsList);
+            int by = 492;
+            dnsUseBtn = Ui.MakeButton("Use the fastest", new Rectangle(0, by, 220, 44), true);
+            dnsUseBtn.Click += delegate { UseBestDns(); };
+            dnsTestBtn = Ui.MakeButton("Test again", new Rectangle(228, by, 140, 44), false);
+            dnsTestBtn.Click += delegate { TestDns(); };
+            dnsBackBtn = Ui.MakeButton("Put back my old DNS", new Rectangle(376, by, 200, 44), false);
+            dnsBackBtn.Click += delegate { DnsBack(); };
+            p.Controls.AddRange(new Control[] { dnsUseBtn, dnsTestBtn, dnsBackBtn });
+            dnsNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, by + 52), Size = new Size(650, 36), UseMnemonic = false };
+            p.Controls.Add(dnsNote);
+            dnsUseBtn.Enabled = dnsBackBtn.Enabled = false;
+        }
+
+        // The test runs by itself the first time the tab opens (a few seconds, nothing is changed).
+        void RefreshDns() { if (!dnsTested) TestDns(); }
+
+        void TestDns()
+        {
+            if (dnsBusy) return;
+            dnsBusy = true;
+            dnsTested = true;
+            dnsTestBtn.Enabled = dnsUseBtn.Enabled = dnsBackBtn.Enabled = false;
+            dnsNote.Text = "Timing DNS lookups from your PC (a few seconds)...";
+            DnsTune.Adapter a = null;
+            List<DnsTune.Result> rs = null;
+            RunInBackground(() =>
+            {
+                try { a = DnsTune.Active(); } catch { }
+                try { rs = DnsTune.Test(a); } catch { }
+            }, () =>
+            {
+                dnsBusy = false;
+                dnsTestBtn.Enabled = true;
+                dnsAdapter = a; dnsResults = rs;
+                ShowDns();
+            });
+        }
+
+        void ShowDns()
+        {
+            var a = dnsAdapter;
+            var rs = dnsResults ?? new List<DnsTune.Result>();
+            dnsBest = DnsTune.Best(rs);
+            string old = Store.DnsOld;
+            dnsNow.Text = a == null ? "No connected network adapter found."
+                : "Now: " + (a.Manual ? string.Join(", ", a.Dns.Take(2)) + " (set by hand)" : "automatic, from your router" + (a.Dns.Length > 0 ? " (" + a.Dns[0] + ")" : ""))
+                  + "  ·  " + a.Kind + " (" + a.Alias + ")" + (a.Ipv6 ? "  ·  IPv6 internet" : "");
+            HoldDrawing(dnsList);
+            try
+            {
+                foreach (Control c in dnsList.Controls.Cast<Control>().ToList())
+                {
+                    dnsList.Controls.Remove(c);
+                    zoomBase.Remove(c); zoomFont.Remove(c); zoomHooked.Remove(c);
+                    c.Dispose();
+                }
+                var ctl = new List<Control>();
+                var order = rs.OrderBy(r => r.Ms < 0 ? int.MaxValue : r.Ms).ToList();
+                for (int i = 0; i < order.Count; i++)
+                {
+                    var r = order[i];
+                    int y = 4 + i * 58;
+                    bool best = r == dnsBest;
+                    ctl.Add(new Label { Text = r.P.Name + (r.P.Current ? "  (now)" : ""), Font = Ui.Bold, ForeColor = best ? Ui.Accent : Ui.Text, Location = new Point(0, y), Size = new Size(380, 24), UseMnemonic = false, AutoEllipsis = true });
+                    string ms = r.Ms < 0 ? "no answer" : r.Ms + " ms" + (r.Failed > 0 ? "  (" + r.Failed + " dropped)" : "") + (best ? "  ✓ fastest" : "");
+                    ctl.Add(new Label { Text = ms, Font = Ui.Small, ForeColor = best ? Ui.Green : r.Ms < 0 || r.Failed > 1 ? DiscOrange : Ui.Muted, Location = new Point(390, y + 2), Size = new Size(250, 22), TextAlign = ContentAlignment.TopRight, UseMnemonic = false });
+                    ctl.Add(new Label { Text = r.P.Note, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, y + 26), Size = new Size(630, 22), UseMnemonic = false, AutoEllipsis = true });
+                }
+                dnsList.Controls.AddRange(ctl.ToArray());
+            }
+            finally { DrawNow(dnsList); }
+
+            bool already = dnsBest != null && dnsBest.P.Current;
+            dnsUseBtn.Text = dnsBest == null ? "Use the fastest" : already ? "Fastest already ✓" : "Use " + dnsBest.P.Name;
+            dnsUseBtn.Enabled = a != null && dnsBest != null && !already && !dnsBusy;
+            dnsBackBtn.Enabled = a != null && !string.IsNullOrEmpty(old) && !dnsBusy;
+            int faster = 0;
+            var cur = rs.FirstOrDefault(r => r.P.Current);
+            if (dnsBest != null && cur != null && cur.Ms > 0) faster = cur.Ms - dnsBest.Ms;
+            dnsNote.Text = rs.Count == 0 ? "Couldn't reach any DNS service. Check your connection, then Test again."
+                : dnsBest == null ? "No DNS service answered every lookup. Test again in a moment."
+                : already ? "Your DNS is already the fastest from this PC."
+                : "Switching to " + dnsBest.P.Name + " makes every new lookup " + (faster > 0 ? "about " + faster + " ms faster" : "faster") + ". Windows asks for your OK once.";
+        }
+
+        void UseBestDns()
+        {
+            if (dnsBusy || dnsBest == null || dnsAdapter == null) return;
+            var a = dnsAdapter;
+            var servers = DnsTune.Servers(dnsBest.P, a);
+            string name = dnsBest.P.Name;
+            // remember what was there before GearDeck's first change, for Put back
+            try { if (string.IsNullOrEmpty(Store.DnsOld)) Store.DnsOld = a.Manual ? string.Join(",", a.Dns) : "auto"; } catch { }
+            dnsBusy = true;
+            dnsUseBtn.Enabled = dnsTestBtn.Enabled = dnsBackBtn.Enabled = false;
+            dnsNote.Text = "Setting " + name + "... Windows will ask for your OK.";
+            string err = null;
+            RunInBackground(() => { err = DnsTune.Set(a, servers); }, () =>
+            {
+                dnsBusy = false;
+                SetStatus(err ?? "Your DNS is now " + name + " (" + string.Join(", ", servers.Take(2)) + ").");
+                TestDns();
+            });
+        }
+
+        void DnsBack()
+        {
+            if (dnsBusy || dnsAdapter == null) return;
+            string old = Store.DnsOld;
+            if (string.IsNullOrEmpty(old)) return;
+            var a = dnsAdapter;
+            string[] servers = old == "auto" ? null : old.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+            dnsBusy = true;
+            dnsUseBtn.Enabled = dnsTestBtn.Enabled = dnsBackBtn.Enabled = false;
+            dnsNote.Text = "Putting your old DNS back... Windows will ask for your OK.";
+            string err = null;
+            RunInBackground(() => { err = DnsTune.Set(a, servers); }, () =>
+            {
+                dnsBusy = false;
+                if (err == null) { try { Store.DnsOld = ""; } catch { } }
+                SetStatus(err ?? (servers == null ? "Your DNS is automatic again (from your router)." : "Your old DNS is back."));
+                TestDns();
+            });
+        }
+        // ---------------- Streaming tab: the best OBS settings for this PC and this internet
+
+        Label stPc, stNet, stNote, stState;
+        Button[] stPlatBtns;
+        Panel stList;
+        Button stTestBtn, stApplyBtn;
+        StreamTune.Specs stSpecs;
+        StreamTune.Plan stPlan;
+        string stObsDir, stService;
+        bool stBusy, stAppOpen, stPending, stApplied;
+        StreamTune.App stApp;
+        List<StreamTune.App> stApps = new List<StreamTune.App>();
+
+        string StreamPlatform
+        {
+            get
+            {
+                string s = Store.StreamPlatform;
+                if (StreamTune.Platforms.Contains(s)) return s;
+                return StreamTune.Platforms.Contains(stService) ? stService : "Twitch";
+            }
+        }
+
+        StreamTune.Speed SavedSpeed()
+        {
+            int up = Store.StreamUp;
+            return up > 0 ? new StreamTune.Speed { UpKbps = up, DownKbps = Store.StreamDown, PingMs = Store.StreamPing } : null;
+        }
+
+        void BuildStreamPage(Panel p)
+        {
+            AddTitle(p, "Streaming");
+            p.Controls.Add(new Label
+            {
+                Text = "The best streaming settings for this PC and your internet. GearDeck sets them in OBS for you.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 40), Size = new Size(650, 22), UseMnemonic = false
+            });
+            stPc = new Label { Font = Ui.Small, Location = new Point(0, 66), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true };
+            stNet = new Label { Font = Ui.Small, Location = new Point(0, 90), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true };
+            p.Controls.AddRange(new Control[] { stPc, stNet });
+            stPlatBtns = new Button[StreamTune.Platforms.Length];
+            for (int i = 0; i < stPlatBtns.Length; i++)
+            {
+                string pl = StreamTune.Platforms[i];
+                var b = Ui.MakeButton(pl, new Rectangle(i * 128, 120, 120, 40), false);
+                b.Click += delegate { try { Store.StreamPlatform = pl; } catch { } ShowStream(); };
+                stPlatBtns[i] = b; p.Controls.Add(b);
+            }
+            stState = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(400, 130), Size = new Size(250, 22), TextAlign = ContentAlignment.TopRight, UseMnemonic = false, AutoEllipsis = true };
+            p.Controls.Add(stState);
+            stList = new Panel { Location = new Point(0, 168), Size = new Size(662, 316), AutoScroll = true, BackColor = Ui.Page };
+            p.Controls.Add(stList);
+            int by = 492;
+            stTestBtn = Ui.MakeButton("Test my internet", new Rectangle(0, by, 180, 44), true);
+            stTestBtn.Click += delegate { TestStreamSpeed(); };
+            stApplyBtn = Ui.MakeButton("Undo my OBS changes", new Rectangle(188, by, 220, 44), false);
+            stApplyBtn.Click += delegate { ToggleStreamAuto(); };
+            p.Controls.AddRange(new Control[] { stTestBtn, stApplyBtn });
+            stNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, by + 52), Size = new Size(650, 36), UseMnemonic = false };
+            p.Controls.Add(stNote);
+        }
+
+        // Reads the PC and OBS again, then shows the plan.
+        void RefreshStream() { RefreshStream(true); }
+
+        void RefreshStream(bool mayTest)
+        {
+            if (stList == null || stBusy) return;
+            stBusy = true;
+            StreamTune.Specs specs = null;
+            string dir = null, svc = null;
+            StreamTune.App app = null;
+            bool open = false;
+            var apps = new List<StreamTune.App>();
+            RunInBackground(() =>
+            {
+                try { apps = StreamTune.Found(out app, out open); } catch { }
+                try { specs = StreamTune.ReadSpecs(); } catch { }
+                try { dir = StreamTune.ProfileDir(); if (dir != null) svc = StreamTune.Service(dir); } catch { }
+            }, () =>
+            {
+                stBusy = false;
+                if (specs != null) stSpecs = specs;
+                stApp = app; stApps = apps; stAppOpen = open;
+                bool obs = app != null && app.Obs;
+                stObsDir = obs ? dir : null; stService = obs ? svc : null;
+                ShowStream();
+                // the internet test runs by itself the first time, then once a week
+                int day = Store.StreamTestDay, today = int.Parse(DateTime.Now.ToString("yyyyMMdd"));
+                if (mayTest && (SavedSpeed() == null || day == 0) ||
+                    mayTest && (DateTime.Now - DateTime.ParseExact(day.ToString(), "yyyyMMdd", null)).TotalDays >= 7) TestStreamSpeed();
+            });
+        }
+
+        static string EncoderText(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return "not set";
+            string i = id.ToLowerInvariant();
+            string codec = i.Contains("av1") ? "AV1" : i.Contains("hevc") ? "HEVC" : "H.264";
+            if (i.Contains("nvenc")) return "NVIDIA NVENC " + codec;
+            if (i.Contains("amf") || i == "amd") return "AMD AMF " + codec;
+            if (i.Contains("qsv")) return "Intel QuickSync " + codec;
+            if (i.Contains("x264")) return "x264 (processor)";
+            return id;
+        }
+
+        void ShowStream()
+        {
+            if (stSpecs == null) { stPc.Text = "Reading your PC..."; return; }
+            var s = stSpecs;
+            var sp = SavedSpeed();
+            string platform = StreamPlatform;
+            for (int i = 0; i < stPlatBtns.Length; i++) StyleChoice(stPlatBtns[i], StreamTune.Platforms[i] == platform);
+            var g = s.Gpu;
+            stPc.Text = "PC: " + (g != null ? g.Name + (g.Av1 ? " (AV1)" : "") : "no graphics card encoder") + "  ·  " + (string.IsNullOrEmpty(s.Cpu) ? s.Threads + " threads" : s.Cpu + ", " + s.Threads + " threads")
+                + (s.RamGb > 0 ? "  ·  " + s.RamGb + " GB" : "") + "  ·  " + s.ScreenW + "x" + s.ScreenH;
+            stNet.Text = sp == null ? "Internet: not tested yet. Click Test my internet for settings that fit your upload."
+                : "Internet: upload " + Mbps(sp.UpKbps) + ", download " + (sp.DownKbps > 0 ? Mbps(sp.DownKbps) : "couldn't test") + (sp.PingMs > 0 ? ", ping " + sp.PingMs + " ms" : "") + "  (tested " + Store.StreamWhen + ")";
+            stNet.ForeColor = sp == null ? DiscOrange : Ui.Text;
+            Dictionary<string, string> now = null;
+            try { if (stObsDir != null) now = StreamTune.Current(stObsDir); } catch { }
+            // the stream is never bigger than OBS's canvas (the size its scenes are laid out for)
+            var fit = s;
+            int cw, ch;
+            if (now != null && now.ContainsKey("basew") && int.TryParse(now["basew"], out cw) && int.TryParse(now["baseh"], out ch) && cw > 0 && ch > 0)
+                fit = new StreamTune.Specs { Gpu = s.Gpu, Cpu = s.Cpu, Threads = s.Threads, RamGb = s.RamGb, ScreenW = cw, ScreenH = ch };
+            var plan = StreamTune.Best(fit, sp, platform);
+            stPlan = plan;
+            Func<string, string> n = k => now != null && now.ContainsKey(k) ? now[k] : null;
+            var rows = new List<string[]>();   // name, best, now, ok ("1"/"0"/""), why
+            Action<string, string, string, bool, string> add = (name, best, cur, ok, why) => rows.Add(new[] { name, best, now == null ? null : cur ?? "not set", now == null ? "" : ok ? "1" : "0", why });
+            bool gpuEnc = plan.Encoder != "obs_x264";
+            add("Encoder", plan.EncoderName, EncoderText(n("encoder")), now != null && EncoderText(n("encoder")) == plan.EncoderName,
+                gpuEnc ? "Your graphics card's own encoder: streaming costs your game almost no FPS." : "No graphics card encoder found, so your processor does it. Close what you don't need while streaming.");
+            string res = plan.Width + "x" + plan.Height, curRes = n("outw") != null ? n("outw") + "x" + n("outh") : null;
+            add("Stream resolution", res, curRes, curRes == res,
+                sp == null ? "Test your internet so this fits your upload." : "The sharpest picture " + Mbps(plan.Bitrate) + " can carry without looking blocky.");
+            add("Frame rate", plan.Fps + " fps", n("fps") != null ? n("fps") + " fps" : null, n("fps") == plan.Fps.ToString(),
+                plan.Fps == 60 ? "Smooth for fast games." : "Your upload is better spent on a sharp picture at 30.");
+            add("Bitrate", plan.Bitrate + " kbps", n("bitrate") != null ? n("bitrate") + " kbps" : null, n("bitrate") == plan.Bitrate.ToString(),
+                (platform == "Twitch" ? "Twitch takes up to 6000. " : platform == "Kick" ? "Kick takes up to 8000. " : "")
+                + (sp == null ? "Test your internet to check your upload can carry it." : "Leaves a quarter of your upload free for your game and voice."));
+            add("Rate control", "CBR", n("rate"), n("rate") == "CBR", "A steady bitrate, which streaming sites need.");
+            add("Keyframe interval", "2 s", n("keyint") != null ? n("keyint") + " s" : null, n("keyint") == "2", "What Twitch, YouTube and Kick ask for.");
+            if (plan.Encoder.StartsWith("obs_nvenc"))
+                add("Preset", "P5: Slow (good quality)", n("preset") != null ? n("preset").ToUpperInvariant() : null, n("preset") == "p5", "Good quality that still doesn't cost your game FPS.");
+            else if (!gpuEnc)
+                add("CPU usage preset", plan.Preset, n("preset"), n("preset") == plan.Preset, "As much quality as your processor can manage while you play.");
+            add("Audio bitrate", plan.Audio + " kbps", n("audio") != null ? n("audio") + " kbps" : null, n("audio") == plan.Audio.ToString(), "Clear sound for very little upload.");
+            string canvas = fit.ScreenW + "x" + fit.ScreenH, curCanvas = n("basew") != null ? n("basew") + "x" + n("baseh") : null;
+            add("Canvas (base) resolution", canvas, curCanvas, curCanvas == null || curCanvas == canvas,
+                curCanvas != null && curCanvas != s.ScreenW + "x" + s.ScreenH ? "Kept as it is: your scenes are laid out for it." : "Your screen size, so games are captured whole.");
+            add("Downscale filter", "Lanczos", n("scale") == null ? null : n("scale") == "lanczos" ? "Lanczos" : char.ToUpper(n("scale")[0]) + n("scale").Substring(1), n("scale") == "lanczos" || res == canvas,
+                "The sharpest way to shrink your screen to the stream size.");
+            if (platform == "Twitch")
+                add("Enhanced Broadcasting", plan.Multitrack ? "On" : "Off", n("multitrack") == "true" ? "On" : "Off", (n("multitrack") == "true") == plan.Multitrack,
+                    plan.Multitrack ? "Twitch gives viewers several qualities, made by your graphics card." : "Needs an NVIDIA card and about 15 Mbps upload" + (sp == null ? " (test your internet)." : ". Without it the settings above are used."));
+
+            HoldDrawing(stList);
+            try
+            {
+                foreach (Control c in stList.Controls.Cast<Control>().ToList())
+                {
+                    stList.Controls.Remove(c);
+                    zoomBase.Remove(c); zoomFont.Remove(c); zoomHooked.Remove(c);
+                    c.Dispose();
+                }
+                stList.AutoScrollPosition = Point.Empty;
+                var ctl = new List<Control>();
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    var r = rows[i];
+                    int y = 4 + i * 58;
+                    bool ok = r[3] == "1";
+                    ctl.Add(new Label { Text = r[0], Font = Ui.Bold, Location = new Point(0, y), Size = new Size(250, 24), UseMnemonic = false, AutoEllipsis = true });
+                    ctl.Add(new Label { Text = r[1], Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(250, y), Size = new Size(220, 24), UseMnemonic = false, AutoEllipsis = true });
+                    string cur = r[2] == null ? "" : ok ? "✓ already set" : "now: " + r[2];
+                    ctl.Add(new Label { Text = cur, Font = Ui.Small, ForeColor = ok ? Ui.Green : DiscOrange, Location = new Point(470, y + 2), Size = new Size(170, 22), TextAlign = ContentAlignment.TopRight, UseMnemonic = false, AutoEllipsis = true });
+                    ctl.Add(new Label { Text = r[4], Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, y + 26), Size = new Size(630, 22), UseMnemonic = false, AutoEllipsis = true });
+                }
+                stList.Controls.AddRange(ctl.ToArray());
+            }
+            finally { DrawNow(stList); }
+
+            int change = rows.Count(r => r[3] == "0");
+            bool obs = stObsDir != null;
+            bool sameSite = stService == null || stService == platform;
+            bool auto = Store.StreamAuto;
+            stApplyBtn.Text = auto ? "Undo my OBS changes" : "Change OBS for me";
+            stApplyBtn.Enabled = obs && (auto ? File.Exists(Path.Combine(stObsDir, "basic.ini.geardeck.bak")) : true);
+            // GearDeck changes OBS by itself: right away if OBS is closed, otherwise as soon as it closes
+            stPending = false;
+            if (obs && sameSite && change > 0 && auto && sp != null && !stBusy)
+            {
+                if (!StreamTune.ObsRunning() && !stApplied)
+                {
+                    stApplied = true;   // once per check, so a setting OBS won't keep can't loop
+                    if (ApplyStream()) return;
+                }
+                else stPending = true;
+            }
+            stState.Text = stApp == null ? "No streaming app found" : stApp.Name + (stAppOpen ? " (open)" : "") + (obs ? "  ·  " + (stService ?? "no site yet") : "");
+            string others = stApps.Count > 1 ? " Also on this PC: " + string.Join(", ", stApps.Skip(1).Select(a => a.Name)) + "." : "";
+            stNote.Text = stApp == null ? "No streaming app found (OBS, Streamlabs, XSplit, PRISM, Meld, TikTok LIVE Studio). These settings work in any of them."
+                : !stApp.Obs ? "GearDeck can only change OBS by itself. In " + stApp.Name + ", set these under Settings (Output and Video)." + others
+                : !obs ? "Open OBS once so it makes its settings, then come back." + others
+                : !sameSite ? "OBS is set to stream to " + stService + ". Pick " + stService + " above, or change the service in OBS first."
+                : change == 0 ? "OBS already has the best settings."
+                : !auto ? change + " setting" + (change == 1 ? "" : "s") + " differ from the best (in orange). Click Change OBS for me to have GearDeck set them." + others
+                : sp == null ? "Testing your internet first, then GearDeck sets OBS for you." + others
+                : stPending ? "GearDeck sets these in OBS as soon as you close it (OBS saves over its settings when it closes)." + others
+                : change + " setting" + (change == 1 ? "" : "s") + " OBS didn't keep." + others;
+            if (change == 0 && obs) stNote.Text = (auto ? "OBS has the best settings. GearDeck keeps them up to date when your internet changes." : "OBS already has the best settings.") + others;
+        }
+
+        static readonly Color DiscOrange = Color.FromArgb(232, 150, 60);
+
+        static string Mbps(int kbps) { return kbps >= 1000 ? (kbps / 1000.0).ToString(kbps >= 10000 ? "0" : "0.0") + " Mbps" : kbps + " kbps"; }
+
+        void TestStreamSpeed()
+        {
+            if (stBusy) return;
+            stBusy = true;
+            stTestBtn.Enabled = stApplyBtn.Enabled = false;
+            stNote.Text = "Testing your internet (about 20 seconds)...";
+            StreamTune.Speed sp = null;
+            RunInBackground(() =>
+            {
+                sp = StreamTune.Test(msg => { try { BeginInvoke((Action)(() => stNote.Text = msg)); } catch { } });
+            }, () =>
+            {
+                stBusy = false;
+                stTestBtn.Enabled = true;
+                if (sp == null || sp.UpKbps <= 0) { stNote.Text = "The test couldn't reach the internet. Check your connection and try again."; ShowStream(); return; }
+                try { Store.StreamUp = sp.UpKbps; Store.StreamDown = sp.DownKbps; Store.StreamPing = sp.PingMs; Store.StreamWhen = DateTime.Now.ToString("MMM d, h:mm tt"); Store.StreamTestDay = int.Parse(DateTime.Now.ToString("yyyyMMdd")); } catch { }
+                stApplied = false;
+                ShowStream();
+                SetStatus("Upload " + Mbps(sp.UpKbps) + (sp.DownKbps > 0 ? ", download " + Mbps(sp.DownKbps) : "") + ". The settings below fit it.");
+            });
+        }
+
+        // Returns true if OBS was changed (the page is shown again).
+        bool ApplyStream()
+        {
+            if (stPlan == null || stObsDir == null || stSpecs == null) return false;
+            string err;
+            try { err = StreamTune.Apply(stObsDir, stPlan, stSpecs); } catch (Exception ex) { err = "Couldn't change OBS's settings: " + ex.Message; }
+            if (err != null) { SetStatus(err); return false; }
+            SetStatus("GearDeck put the best streaming settings in OBS (" + stPlan.Width + "x" + stPlan.Height + " " + stPlan.Fps + " fps, " + stPlan.Bitrate + " kbps).");
+            ShowStream();
+            return true;
+        }
+
+        // Undo: OBS's own settings back from GearDeck's copy, and no more changes. Clicked again: GearDeck sets OBS again.
+        void ToggleStreamAuto()
+        {
+            if (Store.StreamAuto)
+            {
+                if (StreamTune.ObsRunning()) { SetStatus("Close OBS first, then Undo: OBS saves over its settings when it closes."); return; }
+                string err = null;
+                try { StreamTune.Undo(stObsDir); } catch (Exception ex) { err = ex.Message; }
+                if (err != null) { SetStatus("Couldn't put OBS back: " + err); return; }
+                try { Store.StreamAuto = false; } catch { }
+                SetStatus("OBS has your old settings back. GearDeck won't change it until you click Change OBS for me.");
+            }
+            else
+            {
+                try { Store.StreamAuto = true; } catch { }
+                stApplied = false;
+                SetStatus("GearDeck sets OBS for you again.");
+            }
+            ShowStream();
+        }
+
+        // Called every 10 seconds: once OBS closes, the waiting settings go in.
+        void StreamTick()
+        {
+            if (stBusy || !Store.StreamAuto) return;
+            // after GearDeck starts, with a test already done: set OBS without opening the tab (no new test)
+            if (stSpecs == null && Store.StreamUp > 0) { RefreshStream(false); return; }
+            if (stPending && !StreamTune.ObsRunning()) { stApplied = false; RefreshStream(curPage == PageStream); }
+        }
+        // ---------------- Apps tab: Normal use / Gaming / Auto for the apps running next to your game
+
+        Button[] appModeBtns;
+        CheckBox[] appSwitches;
+        Label[] appStates, appDescs;
+        readonly Dictionary<string, string> brwText = new Dictionary<string, string>();
+        Label appState, appNote;
+        Button appCheckBtn;
+        System.Windows.Forms.Timer appTimer;
+        bool appGamingNow, appBusy;
+        string appGame;
+
+        static string AppModeText()
+        {
+            int m = 0;
+            try { m = Store.AppMode; } catch { }
+            return m == 1 ? "Gaming mode" : m == 2 ? "Auto: gaming while you play" : "Normal use";
+        }
+
+        HashSet<string> AppPicked()
+        {
+            string s = "";
+            try { s = Store.AppPicks; } catch { }
+            if (s.Length == 0) return new HashSet<string>(AppTune.Apps.Where(a => a.Default).Select(a => a.Key));
+            return new HashSet<string>(s.Split(',').Where(k => k.Length > 0));
+        }
+
+        void BuildAppsPage(Panel p)
+        {
+            AddTitle(p, "Apps");
+            p.Controls.Add(new Label
+            {
+                Text = "Gaming: apps switched on use less CPU, browsers get gaming settings. Normal use undoes it.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 40), Size = new Size(650, 36), UseMnemonic = false
+            });
+            string[] names = { "Normal use", "Gaming", "Auto: Gaming while you play" };
+            int[] xs = { 0, 158, 316 }, ws = { 150, 150, 250 };
+            appModeBtns = new Button[3];
+            for (int i = 0; i < 3; i++)
+            {
+                int m = i;
+                var b = Ui.MakeButton(names[i], new Rectangle(xs[i], 84, ws[i], 42), false);
+                b.Click += delegate { SetAppMode(m); };
+                appModeBtns[i] = b; p.Controls.Add(b);
+            }
+            appState = new Label { Font = Ui.Small, Location = new Point(0, 134), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true };
+            p.Controls.Add(appState);
+
+            var list = new Panel { Location = new Point(0, 162), Size = new Size(662, 322), AutoScroll = true, BackColor = Ui.Page };
+            p.Controls.Add(list);
+            var picked = AppPicked();
+            var apps = AppTune.Apps;
+            appSwitches = new CheckBox[apps.Length];
+            appStates = new Label[apps.Length];
+            appDescs = new Label[apps.Length];
+            int y = 4;
+            for (int i = 0; i < apps.Length; i++)
+            {
+                var a = apps[i];
+                var sw = MakeToggle(list, a.Name, a.Why, y);
+                sw.Size = new Size(470, 28);
+                appDescs[i] = (Label)list.Controls[list.Controls.Count - 1];
+                appDescs[i].Width = 580;   // so nothing scrolls sideways
+                sw.Checked = picked.Contains(a.Key);
+                sw.CheckedChanged += delegate { AppPicksChanged(); };
+                var st = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(470, y + 4), Size = new Size(170, 22), TextAlign = ContentAlignment.MiddleRight, UseMnemonic = false };
+                sw.Visible = appDescs[i].Visible = st.Visible = false;   // shown once GearDeck has checked it's on this PC
+                list.Controls.Add(st);
+                appSwitches[i] = sw; appStates[i] = st;
+                y += 58;
+            }
+            int by = 492;
+            appCheckBtn = Ui.MakeButton("Check again", new Rectangle(0, by, 150, 44), true);
+            appCheckBtn.Click += delegate { RefreshApps(); };
+            p.Controls.Add(appCheckBtn);
+            appNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, by + 52), Size = new Size(650, 36), UseMnemonic = false };
+            p.Controls.Add(appNote);
+
+            // Keeps the mode going: apps opened later get slowed down too, and Auto follows your games.
+            // The first tick comes 2 seconds after start, once the window is there (a background job's result needs it).
+            appTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+            appTimer.Tick += delegate { appTimer.Interval = 10000; AppTick(false); StreamTick(); RgbTick(); };
+            appTimer.Start();
+            ShowAppMode();
+        }
+
+        void SetAppMode(int m)
+        {
+            try { Store.AppMode = m; } catch { }
+            ShowAppMode();
+            AppTick(true);
+        }
+
+        void ShowAppMode()
+        {
+            int m = Store.AppMode;
+            for (int i = 0; i < appModeBtns.Length; i++) StyleChoice(appModeBtns[i], i == m);
+            if (navButtons != null && navButtons.Length > 6) { navButtons[6].Sub = AppModeText(); navButtons[6].Invalidate(); }
+        }
+
+        void AppPicksChanged()
+        {
+            var keys = AppTune.Apps.Where((a, i) => appSwitches[i] != null && appSwitches[i].Checked).Select(a => a.Key);
+            try { Store.AppPicks = string.Join(",", keys) + ","; } catch { }
+            AppTick(true);
+        }
+
+        // Works out whether it's gaming time, then slows the picked apps down or gives every app its speed back.
+        int appBusySince;
+
+        void AppTick(bool show)
+        {
+            if (appBusy && Environment.TickCount - appBusySince < 30000) return;   // a job that never reported back doesn't block the tab
+            int mode = Store.AppMode;
+            bool wasGaming = appGamingNow;
+            if (mode == 0 && !wasGaming && !show && string.IsNullOrEmpty(Store.BrowserDone)) return;   // normal use: nothing left to undo
+            appBusy = true;
+            appBusySince = Environment.TickCount;
+            var picked = AppPicked();
+            string game = null;
+            bool gaming = false;
+            int changed = 0;
+            var texts = new Dictionary<string, string>();
+            RunInBackground(() =>
+            {
+                try { game = GameNet.OpenGame(); } catch { }
+                gaming = mode == 1 || (mode == 2 && game != null);
+                foreach (var a in AppTune.Apps)
+                {
+                    try
+                    {
+                        if (gaming && picked.Contains(a.Key)) changed += AppTune.Apply(a, true);
+                        else if (wasGaming || show) changed += AppTune.Apply(a, false);
+                    }
+                    catch { }
+                }
+                // the browsers' own settings (only while each one is closed)
+                var done = new HashSet<string>((Store.BrowserDone ?? "").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries));
+                foreach (var b in BrowserTune.All)
+                {
+                    try
+                    {
+                        if (!BrowserTune.Installed(b)) continue;
+                        bool want = gaming && picked.Contains(b.Key);
+                        if (want)
+                        {
+                            if (BrowserTune.IsGaming(b)) { done.Add(b.Key); texts[b.Key] = "Gaming settings on ✓"; }
+                            else if (BrowserTune.Apply(b, true)) { done.Add(b.Key); texts[b.Key] = "Gaming settings on ✓"; changed++; }
+                            else texts[b.Key] = "Gaming settings go on when you next close " + b.Name + ".";
+                        }
+                        else if (done.Contains(b.Key))
+                        {
+                            if (BrowserTune.Apply(b, false)) { done.Remove(b.Key); texts[b.Key] = null; changed++; }
+                            else texts[b.Key] = "Normal settings come back when you next close " + b.Name + ".";
+                        }
+                        else texts[b.Key] = null;
+                    }
+                    catch { }
+                }
+                try { Store.BrowserDone = string.Join(",", done); } catch { }
+            }, () =>
+            {
+                appBusy = false;
+                foreach (var kv in texts) brwText[kv.Key] = kv.Value;
+                appGamingNow = gaming;
+                appGame = game;
+                if (show || gaming != wasGaming)
+                    SetStatus(gaming ? "Gaming: background apps slowed down" + (game != null ? " while " + game + " is open." : ".")
+                        : mode == 2 ? "Auto: no game open, so your apps run at full speed." : "Normal use: your apps run at full speed.");
+                if (curPage == PageApps) RefreshApps();
+            });
+        }
+
+        // Shows which apps are open and which are slowed down now.
+        void RefreshApps()
+        {
+            if (appStates == null) return;
+            var apps = AppTune.Apps;
+            var count = new int[apps.Length];
+            var slowed = new bool[apps.Length];
+            var have = new bool[apps.Length];
+            appCheckBtn.Enabled = false;
+            RunInBackground(() =>
+            {
+                List<string> names;
+                try { names = AppTune.InstalledNames(); } catch { names = new List<string>(); }
+                for (int i = 0; i < apps.Length; i++)
+                {
+                    try { count[i] = AppTune.Count(apps[i]); if (count[i] > 0) slowed[i] = AppTune.Slowed(apps[i]); have[i] = count[i] > 0 || AppTune.Installed(apps[i], names); } catch { }
+                }
+            }, () =>
+            {
+                appCheckBtn.Enabled = true;
+                ShowInstalledApps(have);
+                int open = 0, slow = 0;
+                for (int i = 0; i < apps.Length; i++)
+                {
+                    var st = appStates[i];
+                    if (st == null) continue;
+                    if (count[i] > 0) open++;
+                    if (count[i] > 0 && appGamingNow && apps[i].Launcher && appSwitches[i].Checked) slowed[i] = true;   // efficiency mode only: no priority to see
+                    if (slowed[i]) slow++;
+                    st.Text = count[i] == 0 ? "not open" : slowed[i] ? "slowed down ✓" : "open, full speed";
+                    st.ForeColor = slowed[i] ? Ui.Green : Ui.Muted;
+                    string bt;
+                    if (appDescs[i] != null) appDescs[i].Text = brwText.TryGetValue(apps[i].Key, out bt) && bt != null ? bt : apps[i].Why;
+                }
+                int mode = Store.AppMode;
+                appState.Text = appGamingNow ? "Gaming now" + (appGame != null ? ": " + appGame + " is open" : "") + ". " + slow + " app" + (slow == 1 ? "" : "s") + " slowed down."
+                    : mode == 2 ? "Auto: waiting for a game. Your apps run at full speed until one opens."
+                    : "Normal use: every app runs at full speed.";
+                appState.ForeColor = appGamingNow ? Ui.Green : Ui.Muted;
+                int found = have.Count(h => h);
+                appNote.Text = (found == 0 ? "None of the browsers or game launchers GearDeck knows are on this PC." : found + " found on this PC, " + open + " open now. GearDeck keeps this going while it runs.");
+            });
+        }
+
+        // Only the apps on this PC get a row; the rows close up so there are no gaps.
+        string appsShown;
+
+        void ShowInstalledApps(bool[] have)
+        {
+            var list = appSwitches.FirstOrDefault(s => s != null);
+            if (list == null || list.Parent == null) return;
+            string sig = string.Join("", have.Select(h => h ? "1" : "0"));
+            if (sig == appsShown) return;   // same apps as last time: leave the list (and where it's scrolled) alone
+            appsShown = sig;
+            var panel = (Panel)list.Parent;
+            HoldDrawing(panel);
+            try
+            {
+                panel.AutoScrollPosition = Point.Empty;
+                int y = 4;
+                for (int i = 0; i < appSwitches.Length; i++)
+                {
+                    if (appSwitches[i] == null) continue;
+                    bool show = have[i];
+                    appSwitches[i].Visible = appDescs[i].Visible = appStates[i].Visible = show;
+                    if (!show) continue;
+                    PlaceX(appSwitches[i], 0, y);
+                    PlaceX(appDescs[i], 52, y + 28);
+                    PlaceX(appStates[i], 470, y + 4);
+                    y += 58;
+                }
+                panel.AutoScrollPosition = Point.Empty;   // start at the top
+            }
+            finally { DrawNow(panel); }
+        }
+
         void BuildGamesPage(Panel p)
         {
             AddTitle(p, "Game profiles");
@@ -15390,9 +17985,9 @@ namespace MouseSettingsApp
         const int NavCompactWidth = 68;
         readonly ToolTip navTips = new ToolTip();
         Button[] layoutSideBtns, layoutStyleBtns, layoutShowBtns, layoutStartBtns;
-        static readonly string[] SectionNames = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "Input delay" };
+        static readonly string[] SectionNames = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "Input delay", "Apps" };
 
-        // Sections 0-5 (Mouse, Keyboard, Controller, Monitor, Network, Input delay) can be hidden; App (6) always shows.
+        // Sections 0-6 (Mouse, Keyboard, Controller, Monitor, Network, Input delay, Apps) can be hidden; App (7) always shows.
         bool GroupHidden(int g) { return g >= 0 && g < SectionNames.Length && ((navHidden >> g) & 1) != 0; }
 
         int FirstShownPage()
@@ -15454,7 +18049,7 @@ namespace MouseSettingsApp
             for (int i = 0; i < SectionNames.Length; i++)
             {
                 int g = i;
-                var b = Ui.MakeButton(SectionNames[i], new Rectangle(i * 108, 294, 102, 42), false);
+                var b = Ui.MakeButton(SectionNames[i], new Rectangle(i * 94, 294, 89, 42), false);
                 b.Click += delegate
                 {
                     navHidden ^= 1 << g;
@@ -15472,7 +18067,7 @@ namespace MouseSettingsApp
             for (int i = 0; i < layoutStartBtns.Length; i++)
             {
                 int sg = i;
-                var b = Ui.MakeButton(i == 0 ? "Last page" : SectionNames[i - 1], new Rectangle(i * 93, 410, 88, 42), false);
+                var b = Ui.MakeButton(i == 0 ? "Last page" : SectionNames[i - 1], new Rectangle(i * 83, 410, 78, 42), false);
                 b.Click += delegate { try { Store.StartGroup = sg; } catch { } UpdateLayoutButtons(); SetStatus("GearDeck will open on " + (sg == 0 ? "the last page you used" : SectionNames[sg - 1]) + " - saved."); };
                 layoutStartBtns[i] = b; p.Controls.Add(b);
             }
@@ -16081,6 +18676,12 @@ namespace MouseSettingsApp
             if (index == PageNet && !netBusy) LoadNetwork();
             if (index == PageOpt) RefreshOpt();
             if (index == PageGames) RefreshGames();
+            if (index == PageApps) RefreshApps();
+            if (index == PageStream) RefreshStream();
+            if (index == PageDns) RefreshDns();
+            if (index == PageMouseRgb) RgbOpened(0);
+            if (index == PageKbRgb) RgbOpened(1);
+            if (index == PagePadRgb) RgbOpened(2);
             if (index == PageCt || index == PageVib || index == PageCal || index == PageBtns) StartPad(); else StopPad();
             if (index == PageBtns) RefreshButtonsPage();
             CloseConfirmBox();
@@ -17107,9 +19708,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.26";
+        public const string Version = "1.8.43";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "More GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "New Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
