@@ -1,4 +1,4 @@
-// GearDeck - change, try and save your mouse, keyboard and controller settings.
+﻿// GearDeck - change, try and save your mouse, keyboard and controller settings.
 // Build with build.ps1 (uses the C# compiler that ships with Windows).
 
 using System;
@@ -84,7 +84,7 @@ namespace MouseSettingsApp
                 if (SHGetPropertyStoreForWindow(hwnd, ref StoreIid, out st) != 0 || st == null) return;
                 try
                 {
-                    Set(st, KeyRelaunchCommand, "\"" + Store.PowerShellExe + "\" " + Store.LauncherArgs(Store.InstalledLauncher, null));
+                    Set(st, KeyRelaunchCommand, "\"" + Store.ShortcutExe + "\" " + Store.ShortcutArgs(null));
                     Set(st, KeyRelaunchIcon, ThemeIcon.PathOrDefault + ",0");
                     Set(st, KeyRelaunchName, "GearDeck");
                     Set(st, KeyId, Id);
@@ -746,6 +746,7 @@ namespace MouseSettingsApp
         public int StickAt { get; private set; }     // left stick, then right stick 36 bytes later
         public bool FullLayout { get { return BackAt > 0 && TriggerAt > 0; } }
         public bool IsG7Pro { get; private set; }
+        public bool IsK2 { get; private set; }
         // Tarantula CE: 7 more buttons after L4 and R4 (C1-C4, T1-T3), in the same 169-byte entries.
         public bool HasExtraButtons { get; private set; }
         static readonly string[] T3ceIds = { "103d", "10ff", "090d" };
@@ -755,6 +756,8 @@ namespace MouseSettingsApp
             string name;
             if (T3ceIds.Contains(pid)) { BackAt = 176; TriggerAt = 1697; StickAt = 1761; HasExtraButtons = true; }
             else if (Supported.TryGetValue(pid, out name) && name.Contains("G7 Pro")) { BackAt = 176; TriggerAt = 852; StickAt = 916; IsG7Pro = true; }
+            // K2 8K: the same 1070-byte layout as the G7 Pro 8K in GameSir Connect (4 back buttons, then triggers and sticks).
+            else if (Supported.TryGetValue(pid, out name) && name.Contains("K2")) { BackAt = 176; TriggerAt = 852; StickAt = 916; IsK2 = true; }
         }
 
         public static GameSirPad Open() { return Open(false); }
@@ -1144,23 +1147,27 @@ namespace MouseSettingsApp
         public int Profile;
         public byte[] Data, Light;
         public int BackAt, TriggerAt, StickAt, MotionAt, Extras;
-        public const int LightLength = 102, None = 255;
+        public const int None = 255;
+        // Lights: Tarantula CE 5 x 20 bytes + 2, one color; G7 Pro 8K 5 x 32 bytes + 5, five color zones (the same color is put on all).
+        public int AnimLen, ColorAt, Zones, TailAt;
         static readonly byte[] EvenPoints = { 0, 0, 64, 64, 128, 128, 191, 191, 255, 255 };
 
         public static GsMore Read(GameSirPad k, int profile)
         {
             var g = new GsMore { Profile = profile, BackAt = k.BackAt, TriggerAt = k.TriggerAt, StickAt = k.StickAt };
-            if (k.BackAt > 0) g.Extras = k.HasExtraButtons ? 9 : 2;
+            if (k.BackAt > 0) g.Extras = k.HasExtraButtons ? 9 : 4;
             if (k.HasExtraButtons && k.StickAt > 0) g.MotionAt = k.StickAt + 72;
             int len = g.MotionAt > 0 ? g.MotionAt + 82 : k.StickAt > 0 ? k.StickAt + 72 : k.TriggerAt > 0 ? k.TriggerAt + 64 : 176;
             g.Data = k.ReadProfileRange(profile, 0, len);
             if (g.Data == null) return null;
             for (int i = 0; i < 16; i++) if (g.Data[64 + i * 7 + 2] > 1) throw new InvalidDataException("This controller keeps its settings in a different way.");
-            if (k.HasExtraButtons)
+            if (k.HasExtraButtons) { g.AnimLen = 20; g.ColorAt = 16; g.Zones = 1; g.TailAt = 100; }
+            else if (k.IsG7Pro) { g.AnimLen = 32; g.ColorAt = 12; g.Zones = 5; g.TailAt = 160; }
+            if (g.AnimLen > 0)
             {
-                var l = k.ReadProfileRange(32, 0, LightLength);
+                var l = k.ReadProfileRange(32, 0, g.TailAt + (g.Zones == 1 ? 2 : 5));
                 bool ok = l != null;
-                if (ok) for (int a = 0; a < 5; a++) if (l[a * 20] > 5) ok = false;
+                if (ok) for (int a = 0; a < 5; a++) if (l[a * g.AnimLen] > 5) ok = false;
                 if (ok) g.Light = l;
             }
             return g;
@@ -1213,7 +1220,7 @@ namespace MouseSettingsApp
             if (slot < 16) return true;
             if (IsTrigger(slot)) return TriggerAt > 0;
             if (slot == GsSettings.L4 || slot == GsSettings.R4) return Extras >= 2;
-            return Extras >= 9;
+            return slot - GsSettings.C1 + 2 < Extras;
         }
         public static bool IsTrigger(int slot) { return slot == GsSettings.LT || slot == GsSettings.RT; }
         public static bool HasMacro(int slot) { return slot == GsSettings.L4 || slot == GsSettings.R4 || slot >= GsSettings.C1; }
@@ -1336,17 +1343,17 @@ namespace MouseSettingsApp
 
         // ---- lights (one effect per profile). mode: 0 off, 1 static, 2 breathing, 3 colorful, 4 rainbow, 5 radar
         static readonly int[] BrightAt = { 1, 1, 2, 3, 4, 5 }, SpeedAt = { 6, 6, 6, 7, 8, 9 };
-        int An { get { return (Math.Max(1, Math.Min(5, Profile)) - 1) * 20; } }
+        int An { get { return (Math.Max(1, Math.Min(5, Profile)) - 1) * AnimLen; } }
         public int LightMode { get { return Math.Min(5, (int)Light[An]); } set { Light[An] = (byte)value; } }
         public int LightBright { get { return Math.Min(100, (int)Light[An + BrightAt[LightMode]]); } set { Light[An + BrightAt[LightMode]] = (byte)value; } }
         public int LightSpeed { get { return Math.Min(100, (int)Light[An + SpeedAt[LightMode]]); } set { Light[An + SpeedAt[LightMode]] = (byte)value; } }
-        public int Standby { get { return Light[100 + 1]; } set { Light[101] = (byte)value; } }
-        public bool RaiseWake { get { return (Light[100] & 1) != 0; } set { Light[100] = (byte)(value ? Light[100] | 1 : Light[100] & ~1); } }
+        public int Standby { get { return Light[TailAt + 1]; } set { Light[TailAt + 1] = (byte)value; } }
+        public bool RaiseWake { get { return (Light[TailAt] & 1) != 0; } set { Light[TailAt] = (byte)(value ? Light[TailAt] | 1 : Light[TailAt] & ~1); } }
         public Color LightColor
         {
             get
             {
-                int a = An + 16;
+                int a = An + ColorAt + (Zones - 1) * 4;   // the home button zone
                 double h = (Light[a] << 8 | Light[a + 1]) % 360, s = Math.Min(100, (int)Light[a + 2]) / 100.0, v = Math.Min(100, (int)Light[a + 3]) / 100.0;
                 double c = v * s, x = c * (1 - Math.Abs(h / 60 % 2 - 1)), mm = v - c, r = 0, g = 0, b = 0;
                 if (h < 60) { r = c; g = x; } else if (h < 120) { r = x; g = c; } else if (h < 180) { g = c; b = x; }
@@ -1355,10 +1362,13 @@ namespace MouseSettingsApp
             }
             set
             {
-                int a = An + 16;
                 int mx = Math.Max(value.R, Math.Max(value.G, value.B)), mn = Math.Min(value.R, Math.Min(value.G, value.B));
                 int h = (int)Math.Round(value.GetHue()) % 360, s = mx == 0 ? 0 : (int)Math.Round((mx - mn) * 100.0 / mx), v = (int)Math.Round(mx * 100 / 255.0);
-                Light[a] = (byte)(h >> 8); Light[a + 1] = (byte)h; Light[a + 2] = (byte)s; Light[a + 3] = (byte)v;
+                for (int z = 0; z < Zones; z++)
+                {
+                    int a = An + ColorAt + z * 4;
+                    Light[a] = (byte)(h >> 8); Light[a + 1] = (byte)h; Light[a + 2] = (byte)s; Light[a + 3] = (byte)v;
+                }
             }
         }
     }
@@ -2521,9 +2531,29 @@ namespace MouseSettingsApp
     {
         public string Name, Desc, Media, Status, Speed;
         public bool WiFi;
+        public long RxErrors = -1, TxErrors, RxPackets;   // since the adapter started; -1 = unknown
         public List<NetProp> Props = new List<NetProp>();
         public bool Up { get { return string.Equals(Status, "Up", StringComparison.OrdinalIgnoreCase); } }
         public string Kind { get { return WiFi ? "Wi-Fi" : "Ethernet"; } }
+
+        // When a cable adapter is connected slower than it can go, the speed it can do ("2.5 Gbps"), else null.
+        public string FasterPossible()
+        {
+            if (WiFi || !Up) return null;
+            double now = Mbps(Speed), best = 0;
+            string bestText = null;
+            foreach (var p in Props)
+                if (string.Equals(p.Keyword, "*SpeedDuplex", StringComparison.OrdinalIgnoreCase))
+                    foreach (var v in p.ValidDisp) { double m = Mbps(v); if (m > best) { best = m; bestText = Regex.Match(v, @"[\d.]+\s*[GM]bps", RegexOptions.IgnoreCase).Value; } }
+            return now > 0 && best > now * 1.5 ? bestText : null;
+        }
+        static double Mbps(string s)
+        {
+            var m = Regex.Match(s ?? "", @"([\d.]+)\s*([GM])b(ps)?", RegexOptions.IgnoreCase);
+            double v;
+            if (!m.Success || !double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v)) return 0;
+            return m.Groups[2].Value.ToUpperInvariant() == "G" ? v * 1000 : v;
+        }
     }
 
     class NetChange
@@ -3330,7 +3360,7 @@ namespace MouseSettingsApp
                 + "Clear-DnsClientCache";
             string psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
             string conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-            bool headless = File.Exists(conhost) && Environment.OSVersion.Version.Build >= 17763;
+            bool headless = Store.Headless;
             try
             {
                 var psi = headless ? new ProcessStartInfo(conhost, "--headless \"" + Store.PowerShellExe + "\" " + psArgs)
@@ -4385,6 +4415,155 @@ namespace MouseSettingsApp
         }
     }
 
+    // Lag test: ping at rest, then while the connection is busy downloading and uploading (Cloudflare's public speed test;
+    // nothing about the PC is sent). The jump under load is "bufferbloat": the router queues the big transfer and the
+    // game's packets wait behind it. Grades follow the usual bufferbloat scale (added ms: A+ under 5, A under 30, ...).
+    static class LagTest
+    {
+        public class Result
+        {
+            public double IdleMs = -1, DownMs = -1, UpMs = -1, Jitter, LossPct, DownMbps, UpMbps;
+            public string Grade;
+            public double Added { get { return Math.Max(Math.Max(0, DownMs - IdleMs), Math.Max(0, UpMs - IdleMs)); } }
+        }
+
+        const string Host = "https://speed.cloudflare.com/", PingTo = "1.1.1.1";
+        static int downSize = 25000000;   // the server refuses big downloads after many tests: then 1 MB at a time
+
+        static System.Net.HttpWebRequest Req(string url, string method)
+        {
+            var r = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            r.Method = method; r.UserAgent = "GearDeck"; r.Timeout = 15000; r.ReadWriteTimeout = 15000; r.Proxy = null;
+            return r;
+        }
+
+        static double Median(List<double> v)
+        {
+            if (v.Count == 0) return -1;
+            var s = v.OrderBy(x => x).ToList();
+            return s[s.Count / 2];
+        }
+
+        // Pings every 100 ms until stop; returns the times (ms) of the answers, and counts the ones that never came back.
+        static List<double> Pings(Func<bool> stop, int skipMs, ref int sent, ref int lost)
+        {
+            var got = new List<double>();
+            int start = Environment.TickCount;
+            using (var p = new System.Net.NetworkInformation.Ping())
+                while (!stop())
+                {
+                    int t0 = Environment.TickCount;
+                    try
+                    {
+                        var r = p.Send(PingTo, 1000);
+                        if (Environment.TickCount - start >= skipMs)
+                        {
+                            sent++;
+                            if (r.Status == System.Net.NetworkInformation.IPStatus.Success) got.Add(r.RoundtripTime); else lost++;
+                        }
+                    }
+                    catch { if (Environment.TickCount - start >= skipMs) { sent++; lost++; } }
+                    int wait = 100 - (Environment.TickCount - t0);
+                    if (wait > 0) Thread.Sleep(wait);
+                }
+            return got;
+        }
+
+        // Runs transfers on 4 connections for ms while pinging; returns the median ping under load and the speed in Mbit/s.
+        static double Loaded(bool upload, int ms, out double mbps, ref int sent, ref int lost)
+        {
+            long bytes = 0, warmBytes = 0;
+            int start = Environment.TickCount, warm = 2000;
+            bool done = false;
+            var payload = new byte[1024 * 1024];
+            new Random().NextBytes(payload);
+            var threads = new List<Thread>();
+            for (int c = 0; c < 4; c++)
+            {
+                var th = new Thread(() =>
+                {
+                    while (!done)
+                    {
+                        try
+                        {
+                            if (!upload)
+                            {
+                                using (var resp = Req(Host + "__down?bytes=" + Interlocked.CompareExchange(ref downSize, 0, 0), "GET").GetResponse())
+                                using (var st = resp.GetResponseStream())
+                                {
+                                    var buf = new byte[65536]; int n;
+                                    while (!done && (n = st.Read(buf, 0, buf.Length)) > 0)
+                                    {
+                                        Interlocked.Add(ref bytes, n);
+                                        if (Environment.TickCount - start < warm) Interlocked.Add(ref warmBytes, n);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                var r = Req(Host + "__up", "POST");
+                                r.ContentType = "application/octet-stream"; r.AllowWriteStreamBuffering = false;
+                                r.ContentLength = payload.Length * 4L;
+                                using (var st = r.GetRequestStream())
+                                    for (int i = 0; i < 4 && !done; i++)
+                                        for (int o = 0; o < payload.Length && !done; o += 65536)
+                                        {
+                                            st.Write(payload, o, 65536);
+                                            Interlocked.Add(ref bytes, 65536);
+                                            if (Environment.TickCount - start < warm) Interlocked.Add(ref warmBytes, 65536);
+                                        }
+                                if (!done) using (r.GetResponse()) { }
+                            }
+                        }
+                        catch (System.Net.WebException ex)
+                        {
+                            var hr = ex.Response as System.Net.HttpWebResponse;
+                            if (hr != null && (int)hr.StatusCode == 429) Interlocked.Exchange(ref downSize, 1000000);
+                            if (!done) Thread.Sleep(300);
+                        }
+                        catch { if (!done) Thread.Sleep(300); }
+                    }
+                }) { IsBackground = true };
+                threads.Add(th); th.Start();
+            }
+            var pings = Pings(() => Environment.TickCount - start >= ms, warm, ref sent, ref lost);
+            done = true;
+            foreach (var th in threads) th.Join(3000);
+            double secs = Math.Max(0.5, (ms - warm) / 1000.0);
+            mbps = Math.Max(0, Interlocked.Read(ref bytes) - Interlocked.Read(ref warmBytes)) * 8 / secs / 1e6;
+            // No real load (the server refused, or the line was cut): a ping from then would look falsely good.
+            return mbps < 1 ? -1 : Median(pings);
+        }
+
+        public static Result Run(Action<string> progress)
+        {
+            try { System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072; } catch { }   // TLS 1.2
+            System.Net.ServicePointManager.DefaultConnectionLimit = Math.Max(System.Net.ServicePointManager.DefaultConnectionLimit, 16);
+            var r = new Result();
+            int sent = 0, lost = 0;
+            progress("Measuring ping at rest...");
+            int t = Environment.TickCount;
+            var idle = Pings(() => Environment.TickCount - t >= 5000, 0, ref sent, ref lost);
+            r.IdleMs = Median(idle);
+            if (idle.Count > 1)
+            {
+                double sum = 0;
+                for (int i = 1; i < idle.Count; i++) sum += Math.Abs(idle[i] - idle[i - 1]);
+                r.Jitter = sum / (idle.Count - 1);
+            }
+            if (r.IdleMs < 0) return r;   // no internet
+            progress("Measuring ping while downloading...");
+            double mbps;
+            r.DownMs = Loaded(false, 10000, out mbps, ref sent, ref lost); r.DownMbps = mbps;
+            progress("Measuring ping while uploading...");
+            r.UpMs = Loaded(true, 10000, out mbps, ref sent, ref lost); r.UpMbps = mbps;
+            r.LossPct = sent == 0 ? 0 : lost * 100.0 / sent;
+            double a = r.Added;
+            r.Grade = r.DownMs < 0 && r.UpMs < 0 ? "?" : a < 5 ? "A+" : a < 30 ? "A" : a < 60 ? "B" : a < 200 ? "C" : a < 400 ? "D" : "F";
+            return r;
+        }
+    }
+
     // Game network profiles: a Windows QoS policy per game marks its traffic high priority (DSCP 46, "expedited").
     // Windows keeps the policies, so they work from the moment the PC starts, with or without GearDeck open.
     static class GameNet
@@ -4457,12 +4636,71 @@ namespace MouseSettingsApp
             using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(QosKey))
                 if (k != null)
                     foreach (var name in k.GetSubKeyNames())
-                        if (name.StartsWith(Prefix, StringComparison.Ordinal))
+                        if (name.StartsWith(Prefix, StringComparison.Ordinal) && !name.StartsWith(LimitName, StringComparison.Ordinal))
                         {
                             var parts = name.Substring(Prefix.Length).Split(' ');
                             if (parts.Length > 0) on.Add(parts[0]);
                         }
             return on;
+        }
+
+        // ---- Upload limit: one QoS policy that keeps this PC's uploads under a rate (Mbit/s, in its name), so the router
+        // never has to queue them (upload bufferbloat). Games with a game profile match their own, more specific policy.
+        const string LimitName = "GearDeck upload limit ";
+
+        // The limit in Mbit/s, or 0 when there is none.
+        public static int UploadLimit()
+        {
+            using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(QosKey))
+                if (k != null)
+                    foreach (var name in k.GetSubKeyNames())
+                        if (name.StartsWith(LimitName, StringComparison.Ordinal))
+                        {
+                            int v;
+                            if (int.TryParse(name.Substring(LimitName.Length), out v)) return v;
+                        }
+            return 0;
+        }
+
+        // Sets the limit (Mbit/s), or removes it with 0. Needs admin (Windows asks). Null = done.
+        public static string SetUploadLimit(int mbps)
+        {
+            if (mbps < 0 || mbps > 100000) return "That speed looks wrong, so nothing was changed.";
+            string errFile = Path.Combine(Path.GetTempPath(), "geardeck_uplimit.txt");
+            try { File.Delete(errFile); } catch { }
+            var sb = new StringBuilder("$ErrorActionPreference = 'Stop'\r\ntry {\r\n");
+            sb.Append("  Get-NetQosPolicy -PolicyStore localhost -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '" + LimitName + "*' } | ForEach-Object { Remove-NetQosPolicy -Name $_.Name -PolicyStore localhost -Confirm:$false }\r\n");
+            if (mbps > 0)
+            {
+                sb.Append("  $q = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\QoS'; if (-not (Test-Path $q)) { New-Item $q -Force | Out-Null }\r\n");
+                sb.Append("  Set-ItemProperty $q -Name 'Do not use NLA' -Value '1' -Type String\r\n");
+                sb.Append("  New-NetQosPolicy -Name '" + LimitName + mbps + "' -IPProtocolMatchCondition Both -ThrottleRateActionBitsPerSecond " + (mbps * 1000000L) + " -NetworkProfile All -PolicyStore localhost | Out-Null\r\n");
+                sb.Append("  Get-NetAdapterBinding -ComponentID ms_pacer -ErrorAction SilentlyContinue | Where-Object { -not $_.Enabled } | ForEach-Object { Enable-NetAdapterBinding -Name $_.Name -ComponentID ms_pacer }\r\n");
+            }
+            sb.Append("  gpupdate /target:computer /force | Out-Null\r\n  exit 0\r\n");
+            sb.Append("} catch { [IO.File]::WriteAllText('" + errFile.Replace("'", "''") + "', $_.Exception.Message); exit 1 }\r\n");
+            string err = RunElevated(sb.ToString(), errFile, "change your upload limit");
+            if (err != null) return err;
+            return UploadLimit() == mbps ? null : "Windows didn't keep the change. Try again.";
+        }
+
+        // Runs a PowerShell script as admin with no window (Windows asks first). Null = ran; else what went wrong.
+        static string RunElevated(string script, string errFile, string what)
+        {
+            string psArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            string conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
+            bool headless = Store.Headless;
+            try
+            {
+                var psi = headless ? new ProcessStartInfo(conhost, "--headless \"" + Store.PowerShellExe + "\" " + psArgs)
+                                   : new ProcessStartInfo(Store.PowerShellExe, psArgs);
+                psi.Verb = "runas"; psi.UseShellExecute = true; psi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (var p = Process.Start(psi))
+                    if (!p.WaitForExit(120000)) return "Windows took too long. Try again in a minute.";
+            }
+            catch (System.ComponentModel.Win32Exception) { return "Cancelled. Windows needs your OK to " + what + "."; }
+            try { if (File.Exists(errFile)) { string e = File.ReadAllText(errFile).Trim(); File.Delete(errFile); if (e.Length > 0) return "Windows said: " + e; } } catch { }
+            return null;
         }
 
         // Replaces GearDeck's QoS policies with one per exe of the chosen games. Needs admin (Windows asks). Null = done.
@@ -4476,7 +4714,7 @@ namespace MouseSettingsApp
             // Windows only uses DSCP marks on a PC outside a company domain when this is set.
             sb.Append("  $q = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\QoS'; if (-not (Test-Path $q)) { New-Item $q -Force | Out-Null }\r\n");
             sb.Append("  Set-ItemProperty $q -Name 'Do not use NLA' -Value '1' -Type String\r\n");
-            sb.Append("  Get-NetQosPolicy -PolicyStore localhost -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '" + Prefix + "*' } | ForEach-Object { Remove-NetQosPolicy -Name $_.Name -PolicyStore localhost -Confirm:$false }\r\n");
+            sb.Append("  Get-NetQosPolicy -PolicyStore localhost -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '" + Prefix + "*' -and $_.Name -notlike '" + LimitName + "*' } | ForEach-Object { Remove-NetQosPolicy -Name $_.Name -PolicyStore localhost -Confirm:$false }\r\n");
             foreach (var g in chosen)
                 foreach (var exe in g.Exes)
                     sb.Append("  New-NetQosPolicy -Name '" + Prefix + g.Key + " " + exe + "' -AppPathNameMatchCondition '" + exe + "' -DSCPAction 46 -NetworkProfile All -PolicyStore localhost | Out-Null\r\n");
@@ -4487,7 +4725,7 @@ namespace MouseSettingsApp
 
             string psArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(sb.ToString()));
             string conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-            bool headless = File.Exists(conhost) && Environment.OSVersion.Version.Build >= 17763;
+            bool headless = Store.Headless;
             try
             {
                 var psi = headless ? new ProcessStartInfo(conhost, "--headless \"" + Store.PowerShellExe + "\" " + psArgs)
@@ -4519,6 +4757,7 @@ namespace MouseSettingsApp
                 "$all = @(Get-NetAdapterAdvancedProperty -AllProperties)\r\n" +
                 "foreach ($a in Get-NetAdapter -Physical) {\r\n" +
                 "  'A' + \"`t\" + (C $a.Name) + \"`t\" + (C $a.InterfaceDescription) + \"`t\" + (C $a.PhysicalMediaType) + \"`t\" + (C $a.Status) + \"`t\" + (C $a.LinkSpeed)\r\n" +
+                "  $s = Get-NetAdapterStatistics -Name $a.Name; if ($s) { 'S' + \"`t\" + $s.ReceivedPacketErrors + \"`t\" + $s.OutboundPacketErrors + \"`t\" + $s.ReceivedUnicastPackets }\r\n" +
                 "  foreach ($p in ($all | Where-Object { $_.Name -eq $a.Name -and $_.RegistryKeyword })) {\r\n" +
                 "    'P' + \"`t\" + (C $p.DisplayName) + \"`t\" + (C $p.RegistryKeyword) + \"`t\" + (C $p.DisplayValue) + \"`t\" + (C (@($p.RegistryValue) -join ',')) + \"`t\" +\r\n" +
                 "      ((@($p.ValidDisplayValues) | ForEach-Object { C $_ }) -join '|') + \"`t\" + ((@($p.ValidRegistryValues) | ForEach-Object { C $_ }) -join '|') + \"`t\" +\r\n" +
@@ -4540,6 +4779,11 @@ namespace MouseSettingsApp
                     bool eth = Regex.IsMatch(media, "802\\.3", RegexOptions.IgnoreCase);
                     cur = wifi || eth ? new NetAdapter { Name = f[1], Desc = f[2], Media = media, Status = f[4], Speed = f[5], WiFi = wifi } : null;
                     if (cur != null) list.Add(cur);
+                }
+                else if (f[0] == "S" && f.Length >= 4 && cur != null)
+                {
+                    long n1, n2, n3;
+                    if (long.TryParse(f[1], out n1) && long.TryParse(f[2], out n2) && long.TryParse(f[3], out n3)) { cur.RxErrors = n1; cur.TxErrors = n2; cur.RxPackets = n3; }
                 }
                 else if (f[0] == "P" && f.Length >= 10 && cur != null)
                 {
@@ -4579,7 +4823,8 @@ namespace MouseSettingsApp
         // keywords (Windows' standard names, then makers' own), or the name the driver shows; what to pick; why.
         class Rule
         {
-            public string[] Keys; public Regex Name; public Regex Want; public bool Eth, Wifi, Biggest; public string Why;
+            public string[] Keys; public Regex Name; public Regex Want; public bool Eth, Wifi, Biggest, UseDefault; public string Why;
+            public Func<string, string> Fix; public string FixName, FixDisp;   // hidden settings: the value from the current one
         }
         static Rule R(string keys, string name, string want, bool eth, bool wifi, string why)
         {
@@ -4614,19 +4859,42 @@ namespace MouseSettingsApp
             R("*LsoV1IPv4,*LsoV2IPv4,*LsoV2IPv6", @"^large send offload", Off, true, true, "Bundles big sends; can add delay to game packets."),
             R("AdaptiveIFS", @"adaptive inter-?frame", Off, true, false, "Adds gaps between packets."),
             R("*PacketCoalescing", @"packet coalescing", Off, true, true, "Holds packets to batch them."),
+            R("*RscIPv4,*RscIPv6,*UdpRsc,*Uro", @"segment coalescing|^rsc|udp receive (segment )?coalescing|^uro\b", Off, true, true, "Joins incoming packets into bigger ones, which can hold them back a little."),
             R("*RSS", @"^receive side scaling$", On, true, true, "Spreads network work over several CPU cores."),
             R("*IPChecksumOffloadIPv4,*TCPChecksumOffloadIPv4,*TCPChecksumOffloadIPv6,*UDPChecksumOffloadIPv4,*UDPChecksumOffloadIPv6", @"checksum offload", @"rx\s*&\s*tx enabled", true, true, "Lets the adapter check packets instead of the CPU."),
             R("*ReceiveBuffers", @"^receive buffers$", null, true, true, "More room for incoming packets, so none get dropped."),
-            R("*TransmitBuffers", @"^transmit buffers$", null, true, true, "More room for outgoing packets, so none get dropped."),
+            RD("*TransmitBuffers", @"^transmit buffers$", true, true, "The driver's own size: a bigger send queue lets game packets wait behind uploads."),
             R("*SpeedDuplex", @"^speed (&|and) duplex$", @"^auto ?negotiation$|^auto$", true, false, "Connects at the fastest speed your router supports."),
+            R("*JumboPacket,JumboPacket", @"^jumbo (frame|packet)s?$", @"^(\d+\.\s*)?(disabled?|off|1514( bytes)?)$", true, false, "Standard packet size: jumbo packets aren't used on the internet and can break games."),
             // Wi-Fi signal
             R("RoamAggressiveness,RoamIndicateTh", @"roam(ing)? (aggressiveness|sensitivity)", @"lowest", false, true, "Stops the adapter hunting for other access points mid-game."),
-            R("ThroughputBoosterEnabled", @"throughput booster", On, false, true, "Sends Wi-Fi packets in bursts for more speed."),
+            R("ThroughputBoosterEnabled", @"throughput booster", Off, false, true, "Sends in long bursts that hold up other traffic; Intel and Dell advise off."),
+            R("PreferredBand,*PreferredBand", @"^preferred band$", @"5\s*g", false, true, "Uses 5 GHz when your router has it: less crowded than 2.4 GHz, so steadier ping."),
             R("TxPowerLevel,TransmitPower", @"transmit power", @"highest|^(\d+\.\s*)?100", false, true, "Strongest signal to your router."),
         };
 
+        // Back to the driver's own value (for settings where "more" isn't better for games).
+        static Rule RD(string keys, string name, bool eth, bool wifi, string why)
+        {
+            var r = R(keys, name, null, eth, wifi, why);
+            r.Biggest = false; r.UseDefault = true;
+            return r;
+        }
+
+        // Windows may turn the adapter off to save power (Device Manager > Power Management): bits 0x18 of PnPCapabilities say it may not.
+        static Rule PowerManagementRule()
+        {
+            var r = R("PnPCapabilities", null, null, true, true, "Windows can't switch the adapter off to save power, so it never has to wake up mid-game.");
+            r.Biggest = false;
+            r.FixName = "Power management"; r.FixDisp = "Windows can't turn it off";
+            r.Fix = cur => { long v; if (!long.TryParse(string.IsNullOrEmpty(cur) ? "0" : cur, out v) || v < 0 || v > 0xFFFF) return null; return (v | 0x18).ToString(); };
+            return r;
+        }
+        static readonly Rule PowerRule = PowerManagementRule();
+
         static Rule RuleFor(NetAdapter a, NetProp p)
         {
+            if (string.Equals(p.Keyword, "PnPCapabilities", StringComparison.OrdinalIgnoreCase)) return PowerRule;
             return Rules.FirstOrDefault(r => (a.WiFi ? r.Wifi : r.Eth) &&
                 (r.Keys.Any(k => string.Equals(k, p.Keyword, StringComparison.OrdinalIgnoreCase)) || (r.Name != null && r.Name.IsMatch(p.Display))));
         }
@@ -4651,7 +4919,18 @@ namespace MouseSettingsApp
                 var rule = RuleFor(a, p);
                 if (rule == null) continue;
                 string toDisp = null, toReg = null;
-                if (rule.Biggest)
+                if (rule.Fix != null)
+                {
+                    toReg = rule.Fix(p.Reg);
+                    toDisp = rule.FixDisp;
+                    if (string.IsNullOrEmpty(p.Display)) p.Display = rule.FixName;
+                    if (toReg != null && string.Equals(p.Reg, toReg, StringComparison.OrdinalIgnoreCase)) { alreadyGood++; continue; }
+                }
+                else if (rule.UseDefault)
+                {
+                    if (p.DefReg.Length > 0) { toReg = p.DefReg; toDisp = p.DefDisp.Length > 0 ? p.DefDisp : p.DefReg; }
+                }
+                else if (rule.Biggest)
                 {
                     if (p.ValidReg.Length == 0 && p.Max > 0) { toReg = p.Max.ToString(); toDisp = toReg; }
                     else
@@ -4744,7 +5023,7 @@ namespace MouseSettingsApp
             }
             string psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(ScriptFor(sets)));
             string conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-            bool headless = File.Exists(conhost) && Environment.OSVersion.Version.Build >= 17763;
+            bool headless = Store.Headless;
             try
             {
                 var psi = headless ? new ProcessStartInfo(conhost, "--headless \"" + Store.PowerShellExe + "\" " + psArgs)
@@ -4853,7 +5132,7 @@ namespace MouseSettingsApp
             foreach (var p in props)
             {
                 if (skip.Contains(p.Keyword) || !SafeKey.IsMatch(p.Keyword) || !SafeValue.IsMatch(p.Reg) || p.Reg.Length == 0) continue;
-                if (p.Keyword.IndexOf("SpeedDuplex", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (p.Keyword.IndexOf("SpeedDuplex", StringComparison.OrdinalIgnoreCase) >= 0 || RuleFor(a, p).Fix != null) continue;
                 var ch = plan.FirstOrDefault(c => c.Prop == p);
                 var cand = new Cand { Prop = p, Rec = ch != null ? ch.ToReg : p.Reg };
                 var vals = new List<string> { p.Reg, cand.Rec };
@@ -4926,6 +5205,8 @@ namespace MouseSettingsApp
             {
                 string self = Process.GetCurrentProcess().MainModule.FileName;
                 if (Path.GetFileName(self).Equals("GearDeck.exe", StringComparison.OrdinalIgnoreCase)) return self;
+                // Smart App Control on: it would turn the .exe down (with a Windows Security notification): use PowerShell.
+                if (Store.SmartAppControlOn) return null;
                 string exe = Path.Combine(Store.AppDir, "GearDeck.exe"), stamp = exe + ".hash", code = Path.Combine(Store.AppDir, "GearDeck.cs");
                 if (!File.Exists(exe) || !File.Exists(stamp) || !File.Exists(code)) return null;
                 // the launcher's stamp: v1|code hash|icon hash (newest icon-*.ico, else app.ico)
@@ -4938,10 +5219,36 @@ namespace MouseSettingsApp
             catch { return null; }
         }
 
+        // Starts GearDeck as admin to do one job (arg: --admin-...). GearDeck.exe when Windows lets it start; when Smart App
+        // Control holds the .exe back, the same code inside PowerShell, the way GearDeck itself runs then. Throws Win32Exception
+        // 1223 when the Windows OK is cancelled.
+        public static Process StartAdminSelf(string arg)
+        {
+            string self = AdminExe();
+            if (self != null)
+            {
+                try { return Process.Start(new ProcessStartInfo(self, arg) { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden }); }
+                catch (System.ComponentModel.Win32Exception ex) { if (ex.NativeErrorCode == 1223) throw; }
+            }
+            string code = Path.Combine(Store.AppDir, "GearDeck.cs");
+            if (!File.Exists(code) || !Regex.IsMatch(arg, @"^--admin-[a-z]+=[A-Za-z0-9+/=]*$")) throw new System.ComponentModel.Win32Exception(2);
+            string script = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; Add-Type -Path '" + code.Replace("'", "''")
+                + "' -ReferencedAssemblies System.Windows.Forms,System.Drawing -WarningAction SilentlyContinue -ErrorAction Stop; "
+                + "[MouseSettingsApp.Program]::Main([string[]]@('" + arg + "'))";
+            string psArgs = "-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            if (psArgs.Length > 30000) throw new System.ComponentModel.Win32Exception(206);
+            string conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
+            bool headless = Store.Headless;
+            var psi = headless ? new ProcessStartInfo(conhost, "--headless \"" + Store.PowerShellExe + "\" " + psArgs)
+                               : new ProcessStartInfo(Store.PowerShellExe, psArgs);
+            psi.Verb = "runas"; psi.UseShellExecute = true; psi.WindowStyle = ProcessWindowStyle.Hidden;
+            return Process.Start(psi);
+        }
+
         static string AdminError(System.ComponentModel.Win32Exception ex)
         {
             return ex.NativeErrorCode == 1223 ? "Cancelled. Windows needs your OK to change network settings."
-                : "Windows (Smart App Control) is blocking GearDeck.exe right now, so the testing can't run. Try again after reopening GearDeck later.";
+                : "Windows wouldn't start the admin part of GearDeck, so the testing can't run.";
         }
 
         // a: the adapter to test (null = only set); sets: values to set first on any adapter, without testing.
@@ -4951,8 +5258,6 @@ namespace MouseSettingsApp
             if (a != null && !SafeName.IsMatch(a.Name)) return "GearDeck can't test \"" + a.Name + "\" (unusual name).";
             var bad = sets.FirstOrDefault(c => !SafeName.IsMatch(c.Adapter.Name) || !SafeKey.IsMatch(c.Prop.Keyword) || !SafeValue.IsMatch(c.ToReg));
             if (bad != null) return "GearDeck can't change \"" + bad.Prop.Keyword + "\" on \"" + bad.Adapter.Name + "\" (unusual name).";
-            string self = AdminExe();
-            if (self == null) { blocked = true; return "Testing needs GearDeck.exe, which isn't ready after the update yet. Close GearDeck, open it again from its shortcut, then test."; }
             var sb = new StringBuilder();
             if (a != null) sb.Append("A\t" + a.Name + "\n");
             foreach (var c in sets) sb.Append("V\t" + c.Adapter.Name + "\t" + c.Prop.Keyword + "\t" + c.ToReg + "\n");
@@ -4960,8 +5265,7 @@ namespace MouseSettingsApp
             try { File.Delete(TestFile); File.Delete(StopFile); } catch { }
             try
             {
-                proc = Process.Start(new ProcessStartInfo(self, "--admin-nettest=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(sb.ToString())))
-                { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
+                proc = StartAdminSelf("--admin-nettest=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(sb.ToString())));
                 return null;
             }
             catch (System.ComponentModel.Win32Exception ex) { blocked = ex.NativeErrorCode != 1223; return AdminError(ex); }
@@ -6892,6 +7196,130 @@ namespace MouseSettingsApp
         }
     }
 
+    // Which USB controller each plugged-in device hangs off, to find the best port for a game controller.
+    // Ports wired straight to the CPU are best; chipset ports share one link with everything else on them,
+    // and extra USB chips add another hop. The panel Windows reports (_PLD) isn't used: many boards call every port "back".
+    static class UsbMap
+    {
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Locate_DevNodeW(out uint inst, string id, int flags);
+        [DllImport("cfgmgr32.dll")] static extern int CM_Get_Child(out uint child, uint inst, int flags);
+        [DllImport("cfgmgr32.dll")] static extern int CM_Get_Sibling(out uint sib, uint inst, int flags);
+        [DllImport("cfgmgr32.dll")] static extern int CM_Get_Parent(out uint parent, uint inst, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_IDW(uint inst, StringBuilder buf, int len, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_DevNode_PropertyW(uint inst, ref PropKey key, out uint type, byte[] buf, ref int size, int flags);
+        [StructLayout(LayoutKind.Sequential)] struct PropKey { public Guid Fmt; public uint Pid; }
+
+        static readonly Guid DevFmt = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0");
+        static readonly Guid BusDescFmt = new Guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2");
+        static readonly Guid PldFmt = new Guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2");
+
+        public class Device { public string Name, Id; public bool Pad, Hub, Inside; public int Port; }
+        public class Controller
+        {
+            public string Id, Kind;      // Kind: "CPU", "chipset" or "extra USB chip"
+            public int Rank;              // 0 best
+            public List<Device> Devices = new List<Device>();
+        }
+
+        static readonly Dictionary<string, string> Makers = new Dictionary<string, string>
+        {
+            { "046D", "Logitech" }, { "1B1C", "Corsair" }, { "03F0", "HyperX" }, { "0951", "HyperX" }, { "1462", "MSI" }, { "1532", "Razer" },
+            { "054C", "Sony" }, { "3537", "GameSir" }, { "045E", "Microsoft" }, { "1038", "SteelSeries" }, { "057E", "Nintendo" }, { "2DC8", "8BitDo" },
+            { "0B05", "ASUS" }, { "1E7D", "ROCCAT" }, { "3434", "Keychron" }, { "373B", "Wooting" }, { "31E3", "Wooting" }, { "0E8D", "MediaTek" }, { "8087", "Intel" }
+        };
+        static readonly string[] PadVids = { "3537", "054C", "057E", "2DC8", "0F0D", "0E6F", "24C6", "045E&PID_02", "045E&PID_0B", "046D&PID_C2" };
+
+        static string Id(uint n)
+        {
+            var sb = new StringBuilder(400);
+            return CM_Get_Device_IDW(n, sb, sb.Capacity, 0) == 0 ? sb.ToString() : "";
+        }
+        static byte[] Prop(uint n, Guid fmt, uint pid)
+        {
+            var k = new PropKey { Fmt = fmt, Pid = pid };
+            uint type; int size = 0;
+            CM_Get_DevNode_PropertyW(n, ref k, out type, null, ref size, 0);
+            if (size <= 0) return null;
+            var buf = new byte[size];
+            return CM_Get_DevNode_PropertyW(n, ref k, out type, buf, ref size, 0) == 0 ? buf : null;
+        }
+        static string Str(uint n, Guid fmt, uint pid)
+        {
+            var b = Prop(n, fmt, pid);
+            if (b == null) return null;
+            string s = Encoding.Unicode.GetString(b);
+            int z = s.IndexOf('\0');
+            s = (z >= 0 ? s.Substring(0, z) : s).Trim();
+            return s.Length == 0 ? null : s;
+        }
+        static IEnumerable<uint> Children(uint n)
+        {
+            uint c;
+            if (CM_Get_Child(out c, n, 0) != 0) yield break;
+            yield return c;
+            while (CM_Get_Sibling(out c, c, 0) == 0) yield return c;
+        }
+
+        public static List<Controller> Read()
+        {
+            var list = new List<Controller>();
+            uint root;
+            if (CM_Locate_DevNodeW(out root, null, 0) != 0) return list;
+            var hubs = new List<uint>();
+            var stack = new Stack<uint>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                uint n = stack.Pop();
+                if (Id(n).StartsWith(@"USB\ROOT_HUB", StringComparison.OrdinalIgnoreCase)) { hubs.Add(n); continue; }
+                foreach (var c in Children(n)) stack.Push(c);
+            }
+            foreach (var h in hubs)
+            {
+                uint hc;
+                if (CM_Get_Parent(out hc, h, 0) != 0) continue;
+                string hcId = Id(hc).ToUpperInvariant();
+                string path = Str(hc, DevFmt, 37) ?? "";   // LocationPaths: the first one is the PCI path
+                int hops = Regex.Matches(path, @"PCI\(").Count;
+                var ctl = new Controller { Id = hcId };
+                if (hcId.Contains("VEN_1022")) { ctl.Kind = hops <= 2 ? "CPU" : "chipset"; ctl.Rank = hops <= 2 ? 0 : 1; }
+                else if (hcId.Contains("VEN_8086")) { ctl.Kind = hops <= 1 ? "main" : "extra USB chip"; ctl.Rank = hops <= 1 ? 0 : 2; }
+                else { ctl.Kind = "extra USB chip"; ctl.Rank = 2; }
+                Walk(h, ctl, false, 0);
+                list.Add(ctl);
+            }
+            return list;
+        }
+
+        static void Walk(uint n, Controller ctl, bool behindHub, int port)
+        {
+            foreach (var c in Children(n))
+            {
+                string id = Id(c).ToUpperInvariant();
+                if (!id.StartsWith(@"USB\VID_") || id.Contains("&MI_") || id.Contains("&LAMPARRAY")) continue;
+                string vid = id.Length >= 12 ? id.Substring(8, 4) : "";
+                string name = Str(c, BusDescFmt, 4) ?? Str(c, DevFmt, 14) ?? Str(c, DevFmt, 2) ?? "USB device";
+                if (name.Contains(";")) name = name.Substring(name.LastIndexOf(';') + 1).Trim();
+                string maker;
+                if (Makers.TryGetValue(vid, out maker) && name.IndexOf(maker, StringComparison.OrdinalIgnoreCase) < 0) name = maker + " " + name;
+                name = Regex.Replace(name.Replace('_', ' '), @"\s+", " ").Trim();
+                bool hub = Regex.IsMatch(name, @"\bhub\b|ASM107", RegexOptions.IgnoreCase) && !name.ToLowerInvariant().Contains("system hub");
+                var pld = Prop(c, PldFmt, 9);
+                string loc = Str(c, DevFmt, 15) ?? "";
+                var m = Regex.Match(loc, @"Port_#(\d+)");
+                int p = behindHub ? port : (m.Success ? int.Parse(m.Groups[1].Value) : 0);
+                var d = new Device
+                {
+                    Name = name, Id = id, Hub = hub, Port = p,
+                    Inside = (pld != null && pld.Length > 8 && (pld[8] & 1) == 0) || vid == "0E8D" || vid == "8087" || name.ToUpperInvariant().Contains("MYSTIC LIGHT") || name.Contains("iCUE LINK"),
+                    Pad = PadVids.Any(v => id.Contains("VID_" + v)) || Regex.IsMatch(name, @"gamepad|dualsense|dualshock|joystick|xbox|game ?controller|wireless controller", RegexOptions.IgnoreCase)
+                };
+                if (!hub) ctl.Devices.Add(d);
+                Walk(c, ctl, true, p);
+            }
+        }
+    }
+
     // Polling rate for PlayStation controllers through the hidusbf driver (by SweetLow, signed by Battle Beaver).
     // GearDeck never installs the driver: the user does that with its own Setup.exe. Once the driver is set on
     // the controller ("Filter On Device"), GearDeck changes the rate the same way Setup does:
@@ -6997,7 +7425,7 @@ namespace MouseSettingsApp
             // Windows' own "conhost --headless" runs PowerShell with no window at all (a hidden PowerShell
             // still flashes a window, and Windows Terminal can open one). Older Windows falls back to plain PowerShell.
             string conhost = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-            bool headless = File.Exists(conhost) && Environment.OSVersion.Version.Build >= 17763;
+            bool headless = Store.Headless;
             try
             {
                 var psi = headless
@@ -7040,6 +7468,101 @@ namespace MouseSettingsApp
             public string Name;
             public byte[] Map = new byte[16];
             public byte[][] Raw;
+            public Sticks S;
+        }
+
+        // Stick curves, stick deadzones and trigger ranges, as Sony's PlayStation Accessories app sets them
+        // (layout from DSEdge-Studio's proto.js). Index 0 = left stick / L2, 1 = right stick / R2.
+        public class Sticks
+        {
+            public int[] Preset = new int[2], Level = { 5, 5 }, Dead = new int[2];   // preset 0-5, level 0-10, deadzone %
+            public int[] TrigMin = { 0, 0 }, TrigMax = { 255, 255 };                 // 0-255
+            public Sticks Clone()
+            {
+                return new Sticks { Preset = (int[])Preset.Clone(), Level = (int[])Level.Clone(), Dead = (int[])Dead.Clone(), TrigMin = (int[])TrigMin.Clone(), TrigMax = (int[])TrigMax.Clone() };
+            }
+            public bool SameAs(Sticks o)
+            {
+                return o != null && Preset.SequenceEqual(o.Preset) && Level.SequenceEqual(o.Level) && Dead.SequenceEqual(o.Dead) && TrigMin.SequenceEqual(o.TrigMin) && TrigMax.SequenceEqual(o.TrigMax);
+            }
+        }
+        public static readonly string[] PresetNames = { "Default", "Quick", "Precise", "Steady", "Digital", "Dynamic" };
+        static readonly int[] PresetMod = { 3, 3, 4, 4, 3, 3 };
+        // Each curve point: { start, then what is added per level step (cycling) }.
+        static readonly int[][][] PresetPts =
+        {
+            new[] { new[] { 128 }, new[] { 128 }, new[] { 196 }, new[] { 196 }, new[] { 225 }, new[] { 225 } },
+            new[] { new[] { 38 }, new[] { 38 }, new[] { 122, -3 }, new[] { 139, 6, 5 }, new[] { 255 }, new[] { 255 } },
+            new[] { new[] { 70, 3 }, new[] { 57, -3, -4 }, new[] { 134, 3 }, new[] { 115, -6, -7 }, new[] { 196, 2 }, new[] { 177, -7, -8 } },
+            new[] { new[] { 62, -1 }, new[] { 62, -1 }, new[] { 120, -4 }, new[] { 129, 0, -1 }, new[] { 197, 3, 2 }, new[] { 179, -5, -6 } },
+            new[] { new[] { 38 }, new[] { 38 }, new[] { 38 }, new[] { 75, 18 }, new[] { 255 }, new[] { 255 } },
+            new[] { new[] { 69, 3, 2 }, new[] { 57, -3, -4 }, new[] { 183, -4, -5 }, new[] { 198, 3 }, new[] { 255 }, new[] { 255 } },
+        };
+
+        public static byte[] CurvePoints(int preset, int level)
+        {
+            preset = Math.Max(0, Math.Min(5, preset)); level = Math.Max(0, Math.Min(10, level));
+            var c = new byte[6];
+            for (int k = 0; k < 6; k++)
+            {
+                var e = PresetPts[preset][k];
+                double v = e[0];
+                if (e.Length > 1) for (int r = 0; r < level; r++) v += e[1 + r % (e.Length - 1)];
+                c[k] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(v)));
+            }
+            return c;
+        }
+
+        static byte[] GetCurve(byte[][] p, int side)
+        {
+            var c = new byte[6];
+            if (side == 0) Array.Copy(p[1], 47, c, 0, 6);
+            else { Array.Copy(p[1], 56, c, 0, 4); c[4] = p[2][2]; c[5] = p[2][3]; }
+            return c;
+        }
+
+        static void SetCurve(byte[][] p, int side, byte[] c)
+        {
+            if (side == 0) Array.Copy(c, 0, p[1], 47, 6);
+            else { Array.Copy(c, 0, p[1], 56, 4); p[2][2] = c[4]; p[2][3] = c[5]; }
+        }
+
+        static Sticks ReadSticks(byte[][] p)
+        {
+            var s = new Sticks();
+            for (int side = 0; side < 2; side++)
+            {
+                int pre = p[2][side == 0 ? 30 : 32];
+                s.Preset[side] = pre <= 5 ? pre : 0;
+                var c = GetCurve(p, side);
+                s.Level[side] = 5;
+                for (int i = 0; i <= 10; i++)
+                {
+                    var want = CurvePoints(s.Preset[side], i);
+                    bool same = true;
+                    for (int k = 2; k < 6; k++) if (want[k] != c[k]) same = false;
+                    if (same) { s.Level[side] = i; break; }
+                }
+                s.Dead[side] = c[1] == 0 && c[0] > 0 ? (int)Math.Round(c[0] / 255.0 * 100) : 0;
+                s.TrigMin[side] = p[2][4 + side * 2];
+                s.TrigMax[side] = p[2][5 + side * 2];
+            }
+            return s;
+        }
+
+        static void ApplySticks(byte[][] p, Sticks s)
+        {
+            for (int side = 0; side < 2; side++)
+            {
+                var c = CurvePoints(s.Preset[side], s.Level[side]);
+                if (s.Dead[side] > 0) { c[0] = (byte)Math.Max(1, Math.Min(255, (int)Math.Round(s.Dead[side] / 100.0 * 255))); c[1] = 0; }
+                SetCurve(p, side, c);
+                p[2][side == 0 ? 30 : 32] = (byte)s.Preset[side];
+                p[1][side == 0 ? 44 : 53] = (byte)PresetMod[s.Preset[side]];
+                int lo = Math.Max(0, Math.Min(254, s.TrigMin[side])), hi = Math.Max(lo + 1, Math.Min(255, s.TrigMax[side]));
+                p[2][4 + side * 2] = (byte)lo;
+                p[2][5 + side * 2] = (byte)hi;
+            }
         }
 
         static Microsoft.Win32.SafeHandles.SafeFileHandle Open()
@@ -7109,9 +7632,17 @@ namespace MouseSettingsApp
                 var parts = ReadParts(h, ReadIds[slot]);
                 if (parts == null) return null;
                 var pr = new Profile { Slot = slot, Raw = parts, Empty = parts[0][1] == 16 };
-                if (pr.Empty) { for (int i = 0; i < 16; i++) pr.Map[i] = (byte)i; pr.Name = ""; return pr; }
+                if (pr.Empty)
+                {
+                    for (int i = 0; i < 16; i++) pr.Map[i] = (byte)i;
+                    pr.Name = "";
+                    var def = ReadParts(h, DefaultRead);
+                    pr.S = def != null && ProfileCrc(def) == BitConverter.ToUInt32(def[2], 56) ? ReadSticks(def) : new Sticks();
+                    return pr;
+                }
                 if (ProfileCrc(parts) != BitConverter.ToUInt32(parts[2], 56)) return null;   // not a layout we understand
                 Array.Copy(parts[2], 10, pr.Map, 0, 16);
+                pr.S = ReadSticks(parts);
                 pr.Name = NameOf(parts);
                 return pr;
             }
@@ -7119,7 +7650,8 @@ namespace MouseSettingsApp
 
         // Saves the button table (and, for an empty slot, a new profile copied from the default one).
         // Returns null when it worked, or what went wrong.
-        public static string Write(int slot, byte[] map, string newName)
+        // sticks: null leaves the stick curves, deadzones and trigger ranges as they are.
+        public static string Write(int slot, byte[] map, string newName, Sticks sticks = null)
         {
             if (map == null || map.Length != 16 || map.Any(v => v > 15)) return "Bad button list.";
             using (var h = Open())
@@ -7141,6 +7673,7 @@ namespace MouseSettingsApp
                     if (ProfileCrc(p) != BitConverter.ToUInt32(p[2], 56)) return "This profile's data looks different from what GearDeck knows, so it wasn't changed.";
                 }
                 Array.Copy(map, 0, p[2], 10, 16);
+                if (sticks != null) ApplySticks(p, sticks);
                 for (int k = 0; k < 3; k++) { p[k][60] = p[k][61] = p[k][62] = p[k][63] = 0; }
                 Array.Copy(BitConverter.GetBytes(ProfileCrc(p)), 0, p[2], 56, 4);
                 for (int k = 0; k < 3; k++)
@@ -7605,8 +8138,15 @@ namespace MouseSettingsApp
     {
         public static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MouseSettingsApp");
         static string OptionsFile { get { return Path.Combine(DataDir, "options.txt"); } }
-        public static readonly string InstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "GearDeck");
+        // Installed for this user only (anyone can change these files), or, with "start as admin" on, in Program Files
+        // (only admins can change them), so starting GearDeck as admin can't be used to run changed code as admin.
+        public static readonly string UserInstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "GearDeck");
+        public static readonly string AdminDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GearDeck");
+        public static bool ForceUserMode;   // while "start as admin" is being turned off
+        public static bool AdminMode { get { return !ForceUserMode && File.Exists(Path.Combine(AdminDir, LauncherName)); } }
+        public static string InstallDir { get { return AdminMode ? AdminDir : UserInstallDir; } }
         public static string InstalledLauncher { get { return Path.Combine(InstallDir, LauncherName); } }
+        public static string InstalledLauncherLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "GearDeck.lnk"); } }
         public const string LauncherName = "GearDeck.ps1";
         // Before version 1.5 the files were called MouseSettings.* and lived in this folder.
         public static readonly string OldInstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Mouse Settings");
@@ -7623,6 +8163,52 @@ namespace MouseSettingsApp
         public static string LauncherArgs(string launcher, string extra)
         {
             return "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + launcher + "\"" + (extra == null ? "" : " " + extra);
+        }
+
+        // What starts GearDeck: PowerShell inside Windows' own console with no window ("conhost --headless"). Started
+        // plainly, Windows Terminal (when it's the default terminal) ignores "hidden" and opens a window next to GearDeck
+        // whenever GearDeck runs inside PowerShell. Older Windows: plain PowerShell.
+        public static string Conhost { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe"); } }
+        // The real Windows build: GearDeck.exe is told "Windows 8" by .NET (no manifest), PowerShell gets the true one.
+        static int WindowsBuild
+        {
+            get
+            {
+                try
+                {
+                    using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                    {
+                        int b;
+                        if (k != null && int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber")), out b)) return b;
+                    }
+                }
+                catch { }
+                return Environment.OSVersion.Version.Build;
+            }
+        }
+        public static bool Headless { get { return File.Exists(Conhost) && WindowsBuild >= 17763; } }
+        public static bool SmartAppControlOn
+        {
+            get
+            {
+                try { using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\CI\Policy")) return k != null && Convert.ToInt32(k.GetValue("VerifiedAndReputablePolicyState", 0)) == 1; }
+                catch { return false; }
+            }
+        }
+        public static string LaunchExe { get { return Headless ? Conhost : PowerShellExe; } }
+        public static string LaunchArgs(string launcher, string extra)
+        {
+            return (Headless ? "--headless \"" + PowerShellExe + "\" " : "") + LauncherArgs(launcher, extra);
+        }
+
+        // What the shortcuts and the taskbar pin start: with "start as admin" on, GearDeck's Windows task (no admin
+        // prompt); otherwise GearDeck itself.
+        public static string ShortcutExe { get { return !AdminMode ? LaunchExe : Headless ? Conhost : AdminStart.Schtasks; } }
+        public static string ShortcutArgs(string extra)
+        {
+            if (!AdminMode) return LaunchArgs(InstalledLauncher, extra);
+            string run = "/run /tn \"" + (extra == "tray" ? AdminStart.TaskName : AdminStart.OpenTaskName) + "\"";
+            return Headless ? "--headless \"" + AdminStart.Schtasks + "\" " + run : run;
         }
 
         public static bool IsRunningInstalled
@@ -7786,16 +8372,24 @@ namespace MouseSettingsApp
         // PlayStation controller choices (0 = not set; otherwise value + 1, or RGB + 0x1000000 for the light).
         public static int LastPage { get { return GetInt("lastpage"); } set { SetInt("lastpage", value); } }
         public static bool AutoUpdate { get { return GetInt("noautoupdate") == 0; } set { SetInt("noautoupdate", value ? 0 : 1); } }
+        // Started as admin, GearDeck doesn't take where its updates come from out of the settings file (any program can
+        // change that file): only the normal update place, or the test folder written down when "start as admin" was set up.
         public static string UpdateUrl
         {
-            get { try { string v; return ReadOptions().TryGetValue("updateurl", out v) ? v.Trim() : null; } catch { return null; } }
+            get { if (AdminMode) return null; try { string v; return ReadOptions().TryGetValue("updateurl", out v) ? v.Trim() : null; } catch { return null; } }
         }
+        static string AdminPublishFile { get { return Path.Combine(AdminDir, "publishdir.txt"); } }
         // Folder with Publish-GearDeck.ps1 (only on the owner's PC): shows the Publish button.
         public static string PublishDir
         {
-            get { string v; return ReadOptions().TryGetValue("publishdir", out v) ? v.Trim() : ""; }
-            set { var d = ReadOptions(); d["publishdir"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+            get
+            {
+                if (AdminMode) { try { return File.Exists(AdminPublishFile) ? File.ReadAllText(AdminPublishFile).Trim() : ""; } catch { return ""; } }
+                string v; return ReadOptions().TryGetValue("publishdir", out v) ? v.Trim() : "";
+            }
+            set { if (AdminMode) return; var d = ReadOptions(); d["publishdir"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
         }
+        public static string UserPublishDir { get { try { string v; return ReadOptions().TryGetValue("publishdir", out v) ? v.Trim() : ""; } catch { return ""; } } }
         // The version whose "what's new" was already shown.
         public static string SeenVersion
         {
@@ -7872,13 +8466,20 @@ namespace MouseSettingsApp
         {
             get
             {
+                if (AdminMode) return AdminStart.LogonEnabled();
                 if (File.Exists(StartupLink)) return true;
                 using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
                     return k != null && (k.GetValue("GearDeck") != null || k.GetValue("MouseSettings") != null);
             }
             set
             {
-                if (value) Installer.MakeShortcut(StartupLink, "tray");
+                // Started as admin: GearDeck's Windows task starts it when you sign in (no Startup shortcut).
+                if (AdminMode)
+                {
+                    if (!AdminStart.SetLogon(value)) throw new InvalidOperationException("Windows didn't change GearDeck's start task.");
+                    if (File.Exists(StartupLink)) File.Delete(StartupLink);
+                }
+                else if (value) Installer.MakeShortcut(StartupLink, "tray");
                 else if (File.Exists(StartupLink)) File.Delete(StartupLink);
                 using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
                 {
@@ -7886,6 +8487,148 @@ namespace MouseSettingsApp
                     k.DeleteValue("MouseSettings", false);
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ Start as admin
+    // GearDeck in Program Files, started by two Windows tasks that run it with admin rights: one when you sign in (in the
+    // tray), one that the shortcuts start. Changing settings then needs no Windows prompt each time. Setting it up or
+    // taking it away asks once.
+    static class AdminStart
+    {
+        public const string TaskName = "GearDeck", OpenTaskName = "GearDeck Open";
+        public const string FromTaskArg = "fromtask";
+        public static string Schtasks { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe"); } }
+
+        public static bool IsAdmin
+        {
+            get
+            {
+                try { using (var id = System.Security.Principal.WindowsIdentity.GetCurrent()) return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator); }
+                catch { return false; }
+            }
+        }
+
+        static int Run(string args, out string output)
+        {
+            output = "";
+            try
+            {
+                var psi = new ProcessStartInfo(Schtasks, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8 };
+                using (var p = Process.Start(psi))
+                {
+                    var err = p.StandardError.ReadToEndAsync();
+                    output = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } return -1; }
+                    try { err.Wait(2000); } catch { }
+                    return p.ExitCode;
+                }
+            }
+            catch { return -1; }
+        }
+        static int Run(string args) { string o; return Run(args, out o); }
+
+        public static bool TaskExists(string name) { return Run("/query /tn \"" + name + "\"") == 0; }
+        public static bool RunTask(string name) { return Run("/run /tn \"" + name + "\"") == 0; }
+        public static bool LogonEnabled()
+        {
+            string xml;
+            if (Run("/query /tn \"" + TaskName + "\" /xml", out xml) != 0) return false;
+            var m = Regex.Match(xml, @"<Settings>[\s\S]*?</Settings>");
+            return m.Success && !Regex.IsMatch(m.Value, @"<Enabled>\s*false\s*</Enabled>", RegexOptions.IgnoreCase);
+        }
+        public static bool SetLogon(bool on) { return Run("/change /tn \"" + TaskName + "\" " + (on ? "/enable" : "/disable")) == 0; }
+        public static void DeleteTasks() { Run("/delete /tn \"" + TaskName + "\" /f"); Run("/delete /tn \"" + OpenTaskName + "\" /f"); }
+
+        // Opens a web page or Windows page as you, not as admin (a browser shouldn't run with admin rights).
+        public static void OpenAsUser(string uri)
+        {
+            if (!IsAdmin) { Process.Start(uri); return; }
+            Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + uri.Replace("\"", "") + "\"") { UseShellExecute = false });
+        }
+
+        static string TaskXml(string sid, bool logon, bool enabled, string extra)
+        {
+            Func<string, string> x = s => System.Security.SecurityElement.Escape(s);
+            string exe = Store.LaunchExe;
+            string args = Store.LaunchArgs(Path.Combine(Store.AdminDir, Store.LauncherName), (extra == null ? "" : extra + " ") + FromTaskArg);
+            return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                "<RegistrationInfo><Author>GearDeck</Author><Description>Starts GearDeck with admin rights, so changing settings doesn't ask every time. Remove it on GearDeck's App page.</Description></RegistrationInfo>\r\n" +
+                "<Triggers>" + (logon ? "<LogonTrigger><Enabled>true</Enabled><UserId>" + x(sid) + "</UserId><Delay>PT5S</Delay></LogonTrigger>" : "") + "</Triggers>\r\n" +
+                "<Principals><Principal id=\"Author\"><UserId>" + x(sid) + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
+                "<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable>" +
+                "<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>" +
+                "<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>" + (enabled ? "true" : "false") + "</Enabled><Hidden>false</Hidden>" +
+                // Windows runs tasks below normal speed unless told otherwise: 4 is normal, so GearDeck doesn't lag.
+                "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>\r\n" +
+                "<Actions Context=\"Author\"><Exec><Command>" + x(exe) + "</Command><Arguments>" + x(args) + "</Arguments><WorkingDirectory>" + x(Store.AdminDir) + "</WorkingDirectory></Exec></Actions>\r\n" +
+                "</Task>\r\n";
+        }
+
+        static bool MakeTask(string name, string xml)
+        {
+            string file = Path.Combine(Store.AdminDir, "task.xml");
+            File.WriteAllText(file, xml, Encoding.Unicode);
+            try { return Run("/create /tn \"" + name + "\" /xml \"" + file + "\" /f") == 0; }
+            finally { try { File.Delete(file); } catch { } }
+        }
+
+        // Started as admin: remakes the tasks when they start GearDeck a different way than this version would
+        // (older versions could start PowerShell without the hidden console, which opens a window).
+        public static void Repair()
+        {
+            try
+            {
+                if (!Store.AdminMode || !IsAdmin) return;
+                string xml;
+                if (Run("/query /tn \"" + OpenTaskName + "\" /xml", out xml) != 0) return;
+                string want = System.Security.SecurityElement.Escape(Store.LaunchArgs(Path.Combine(Store.AdminDir, Store.LauncherName), FromTaskArg));
+                if (xml.Contains("<Command>" + System.Security.SecurityElement.Escape(Store.LaunchExe) + "</Command>") && xml.Contains(want)) return;
+                string sid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+                bool logon = LogonEnabled();
+                MakeTask(OpenTaskName, TaskXml(sid, false, true, null));
+                MakeTask(TaskName, TaskXml(sid, true, logon, "tray"));
+            }
+            catch { }
+        }
+
+        // The job for the admin copy: "src<TAB>folder", "sid<TAB>S-1-5-...", "startup<TAB>1|0", "publish<TAB>folder".
+        public static string SetupJob(bool startup)
+        {
+            string sid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+            string job = "src\t" + Store.UserInstallDir + "\nsid\t" + sid + "\nstartup\t" + (startup ? "1" : "0") + "\npublish\t" + Store.UserPublishDir;
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(job));
+        }
+
+        // Runs in the admin copy: copies GearDeck into Program Files and makes the two tasks. 0 = done.
+        public static int RunSetup(string b64)
+        {
+            try
+            {
+                var d = new Dictionary<string, string>();
+                foreach (var line in Encoding.UTF8.GetString(Convert.FromBase64String(b64)).Split('\n'))
+                {
+                    int t = line.IndexOf('\t');
+                    if (t > 0) d[line.Substring(0, t)] = line.Substring(t + 1).Trim();
+                }
+                string src, sid, startup, publish;
+                if (!d.TryGetValue("src", out src) || !d.TryGetValue("sid", out sid) || !Regex.IsMatch(sid, @"^S-1-5-21(-\d+)+$")) return 2;
+                d.TryGetValue("startup", out startup); d.TryGetValue("publish", out publish);
+                if (!File.Exists(Path.Combine(src, "GearDeck.cs")) || !File.Exists(Path.Combine(src, Store.LauncherName))) return 3;
+                Directory.CreateDirectory(Store.AdminDir);
+                foreach (var f in Store.AppFiles)
+                    if (File.Exists(Path.Combine(src, f))) File.Copy(Path.Combine(src, f), Path.Combine(Store.AdminDir, f), true);
+                foreach (var ico in Directory.GetFiles(src, "icon-*.ico")) File.Copy(ico, Path.Combine(Store.AdminDir, Path.GetFileName(ico)), true);
+                string pubFile = Path.Combine(Store.AdminDir, "publishdir.txt");
+                if (!string.IsNullOrEmpty(publish) && File.Exists(Path.Combine(publish, "Publish-GearDeck.ps1"))) File.WriteAllText(pubFile, publish);
+                else if (File.Exists(pubFile)) File.Delete(pubFile);
+                bool ok = MakeTask(OpenTaskName, TaskXml(sid, false, true, null))
+                       && MakeTask(TaskName, TaskXml(sid, true, startup == "1", "tray"));
+                return ok ? 0 : 4;
+            }
+            catch { return 1; }
         }
     }
 
@@ -7933,8 +8676,8 @@ namespace MouseSettingsApp
             object shell = Activator.CreateInstance(t);
             object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
             var st = sc.GetType();
-            st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { Store.PowerShellExe });
-            st.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { Store.LauncherArgs(Store.InstalledLauncher, extra) });
+            st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { Store.ShortcutExe });
+            st.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { Store.ShortcutArgs(extra) });
             st.InvokeMember("WindowStyle", BindingFlags.SetProperty, null, sc, new object[] { 7 }); // minimized
             st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { Store.InstallDir });
             st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { "Change and save your mouse, keyboard and controller settings" });
@@ -7949,11 +8692,34 @@ namespace MouseSettingsApp
         // fix both where needed (does nothing when they are right).
         public static void TagShortcuts()
         {
+            // Started as admin, GearDeck's Windows task starts it when you sign in: the Startup shortcut would start a second copy.
+            if (Store.AdminMode) try { if (File.Exists(Store.StartupLink)) File.Delete(Store.StartupLink); } catch { }
             foreach (var lnk in new[] { StartMenuLink, DesktopLink, Store.StartupLink })
             {
+                // Made by an older version (plain PowerShell), or before "start as admin" changed: make it again.
+                try
+                {
+                    string extra = lnk == Store.StartupLink ? "tray" : null;
+                    if (File.Exists(lnk) && !ShortcutIs(lnk, Store.ShortcutExe, Store.ShortcutArgs(extra))) MakeShortcut(lnk, extra);
+                }
+                catch { }
                 try { SetShortcutIcon(lnk, ThemeIcon.PathOrDefault + ",0"); } catch { }
                 AppId.ForShortcut(lnk);
             }
+        }
+
+        static bool ShortcutIs(string lnk, string target, string args)
+        {
+            var t = Type.GetTypeFromProgID("WScript.Shell");
+            object shell = Activator.CreateInstance(t);
+            object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+            try
+            {
+                var st = sc.GetType();
+                return string.Equals(st.InvokeMember("TargetPath", BindingFlags.GetProperty, null, sc, null) as string, target, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(st.InvokeMember("Arguments", BindingFlags.GetProperty, null, sc, null) as string, args, StringComparison.OrdinalIgnoreCase);
+            }
+            finally { Marshal.FinalReleaseComObject(sc); Marshal.FinalReleaseComObject(shell); }
         }
 
         static void SetShortcutIcon(string lnk, string icon)
@@ -7981,15 +8747,17 @@ namespace MouseSettingsApp
             try { File.Delete(DesktopLink); } catch { }
             foreach (var old in OldLinks) try { File.Delete(old); } catch { }
             try { Store.StartWithWindows = false; } catch { }
+            if (Store.AdminMode) AdminStart.DeleteTasks();
             if (!Directory.Exists(Store.InstallDir)) return false;
             if (Store.IsRunningInstalled) return true;
             Directory.Delete(Store.InstallDir, true);
             return false;
         }
 
-        public static void DeleteFolderLater()
+        public static void DeleteFolderLater() { DeleteFolderLater(Store.InstallDir); }
+        public static void DeleteFolderLater(string dir)
         {
-            var psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 4 > nul & rmdir /s /q \"" + Store.InstallDir + "\"");
+            var psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 4 > nul & rmdir /s /q \"" + dir + "\"");
             psi.CreateNoWindow = true;
             psi.UseShellExecute = false;
             Process.Start(psi);
@@ -11170,7 +11938,7 @@ namespace MouseSettingsApp
     {
         MouseState baseline;          // what Windows has saved right now
         bool startHidden, loading, exiting, testOn, trayHintShown;
-        public bool LaunchInstalledAfterExit, DeleteInstallAfterExit;
+        public bool LaunchInstalledAfterExit, DeleteInstallAfterExit, OpenTaskAfterExit, OpenUserCopyAfterExit;
 
         NotifyIcon tray;
         Panel[] pages;
@@ -11182,7 +11950,7 @@ namespace MouseSettingsApp
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27, PageDelay = 28, PageOpt = 29, PageGames = 30, PageApps = 32, PageStream = 33, PageDns = 34, PageMouseRgb = 35, PageKbRgb = 36, PagePadRgb = 37;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27, PageDelay = 28, PageOpt = 29, PageGames = 30, PageApps = 32, PageStream = 33, PageDns = 34, PageMouseRgb = 35, PageKbRgb = 36, PagePadRgb = 37, PageLag = 38;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -11344,10 +12112,10 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 35, 10 }, new[] { 6, 20, 7, 8, 36, 9 }, new[] { 16, 22, 19, 37, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27, 34, 30 }, new[] { 28, 29 }, new[] { 32, 33 }, new[] { 13, 26 } };   // page 31 was Discord (now a row on Apps)   // pages 11 and 12 were Profiles and Auto switch
-        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "GravaStar", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters", "Input delay", "Optimization", "Game profiles", "Discord", "Apps", "Streaming", "DNS", "Lights", "Lights", "Lights" };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 35, 10 }, new[] { 6, 20, 7, 8, 36, 9 }, new[] { 16, 22, 19, 37, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27, 38, 34, 30 }, new[] { 28, 29 }, new[] { 32, 33 }, new[] { 13, 26 } };   // page 31 was Discord (now a row on Apps)   // pages 11 and 12 were Profiles and Auto switch
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "GravaStar", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters", "Input delay", "Optimization", "Game profiles", "Discord", "Apps", "Streaming", "DNS", "Lights", "Lights", "Lights", "Lag test" };
         readonly int[] groupLast = { 0, 6, 16, 23, 27, 28, 32, 13 };
-        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839", "\uE916", "\uE945", "\uE7FC", "\uE720", "\uE71D", "\uE714", "\uE774", "\uEA80", "\uEA80", "\uEA80" };
+        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839", "\uE916", "\uE945", "\uE7FC", "\uE720", "\uE71D", "\uE714", "\uE774", "\uEA80", "\uEA80", "\uEA80", "\uE916" };
         Panel tabBar;
         int curPage = -1;
         Devices devs;
@@ -11502,7 +12270,7 @@ namespace MouseSettingsApp
         void BuildPages()
         {
             BuildTabBar();
-            pages = new Panel[38];
+            pages = new Panel[39];
             for (int i = 0; i < pages.Length; i++)
             {
                 pages[i] = new Panel { Bounds = new Rectangle(238, 56, 662, 582), Visible = false, BackColor = Ui.Page };
@@ -11538,6 +12306,7 @@ namespace MouseSettingsApp
             BuildAppsPage(pages[PageApps]);
             BuildStreamPage(pages[PageStream]);
             BuildDnsPage(pages[PageDns]);
+            BuildLagPage(pages[PageLag]);
             BuildRgbPage(pages[PageMouseRgb], 0);
             BuildRgbPage(pages[PageKbRgb], 1);
             BuildRgbPage(pages[PagePadRgb], 2);
@@ -14007,7 +14776,7 @@ namespace MouseSettingsApp
             osdGuide = Ui.MakeButton("Expert guide", new Rectangle(198, 6, 126, 30), false);
             osdGuide.Font = Ui.Small;
             osdGuide.Visible = false;
-            osdGuide.Click += delegate { if (osdGuideUrl != null) try { Process.Start(osdGuideUrl); } catch { SetStatus("Couldn't open the guide."); } };
+            osdGuide.Click += delegate { if (osdGuideUrl != null) try { AdminStart.OpenAsUser(osdGuideUrl); } catch { SetStatus("Couldn't open the guide."); } };
             osdCard.Controls.Add(osdGuide);
             var again = Ui.MakeButton("Read again", new Rectangle(462, 6, 92, 30), false);
             again.Font = Ui.Small;
@@ -16344,7 +17113,7 @@ namespace MouseSettingsApp
                     if (blocked && sets.Count > 0)
                     {
                         SetStatus(err);
-                        RunNetChange("Setting " + sets.Count + " settings (testing needs GearDeck.exe, which Windows is blocking right now)...",
+                        RunNetChange("Setting " + sets.Count + " settings without testing...",
                             () => NetTuner.Apply(sets.Select(c => new KeyValuePair<NetAdapter, NetProp>(c.Adapter, c.Prop)), p => sets.First(c => c.Prop == p).ToReg),
                             sets.Count, 1);
                     }
@@ -16509,11 +17278,14 @@ namespace MouseSettingsApp
                 netList.Controls.Add(new Label
                 {
                     Text = (a.Up ? "Connected at " + a.Speed : a.Status == "Disconnected" ? "Not connected" : a.Status) + "  ·  " +
+                           (a.FasterPossible() != null ? "can do " + a.FasterPossible() + " (check the router port and cable)  ·  " : "") +
+                           (!a.WiFi && a.Up && a.RxErrors > 0 || !a.WiFi && a.Up && a.TxErrors > 0 ? (Math.Max(0, a.RxErrors) + a.TxErrors) + " cable errors since it connected: try another cable  ·  "
+                            : !a.WiFi && a.Up && a.RxErrors == 0 && a.RxPackets > 1000 ? "cable OK, no errors  ·  " : "") +
                            (plan.Count == 0 ? (ok > 0 ? "all " + ok + " settings GearDeck checks are already set for gaming ✓" : "no settings GearDeck can tune on this adapter")
                                             : plan.Count + " to change, " + ok + " already right"),
-                    Font = Ui.Small, ForeColor = plan.Count == 0 ? Ui.Accent : Ui.Muted, Location = new Point(0, y + 26), Size = new Size(630, 22), UseMnemonic = false
+                    Font = Ui.Small, ForeColor = plan.Count == 0 ? Ui.Accent : Ui.Muted, Location = new Point(0, y + 26), Size = new Size(630, a.FasterPossible() != null ? 40 : 22), UseMnemonic = false
                 });
-                y += 54;
+                y += a.FasterPossible() != null ? 72 : 54;
                 foreach (var c in plan)
                 {
                     string key = c.Prop.Keyword;
@@ -17171,6 +17943,165 @@ namespace MouseSettingsApp
         List<DnsTune.Result> dnsResults;
         DnsTune.Result dnsBest;
         bool dnsBusy, dnsTested;
+
+        // ---------------- Lag test tab: does ping jump when the connection is busy? (bufferbloat)
+        Button lagBtn, lagLimitBtn;
+        Label lagInfo, lagGrade, lagAdvice, lagLimitNote;
+        Label[] lagVal;
+        bool lagBusy;
+        int lagLimit, lagSuggest;   // this PC's upload limit now (Mbit/s, 0 = none), and the one the last test suggests
+
+        void BuildLagPage(Panel p)
+        {
+            AddTitle(p, "Lag test");
+            lagInfo = new Label
+            {
+                Text = "Checks your ping at rest, then while your connection is busy downloading and uploading. A big jump is called bufferbloat: it's why games lag when someone else streams or downloads. Takes about 25 seconds and uses Cloudflare's speed test (nothing about your PC is sent).",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 60), UseMnemonic = false
+            };
+            p.Controls.Add(lagInfo);
+            lagBtn = Ui.MakeButton("Start test", new Rectangle(0, 104, 176, 44), true);
+            lagBtn.Click += delegate { RunLagTest(); };
+            p.Controls.Add(lagBtn);
+            lagLimitBtn = Ui.MakeButton("Limit uploads", new Rectangle(184, 104, 260, 44), false);
+            lagLimitBtn.Visible = false;
+            lagLimitBtn.Click += delegate { LagLimitClick(); };
+            p.Controls.Add(lagLimitBtn);
+            lagLimitNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(452, 104), Size = new Size(200, 44), UseMnemonic = false };
+            p.Controls.Add(lagLimitNote);
+            string[] names = { "Ping at rest", "Ping while downloading", "Ping while uploading", "Jitter at rest", "Packet loss", "Download speed", "Upload speed" };
+            lagVal = new Label[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                int y = 168 + i * 34;
+                p.Controls.Add(new Label { Text = names[i], Font = Ui.Base, Location = new Point(0, y), Size = new Size(360, 28), UseMnemonic = false });
+                lagVal[i] = new Label { Text = "–", Font = Ui.Bold, ForeColor = Ui.Muted, Location = new Point(360, y), Size = new Size(290, 28), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
+                p.Controls.Add(lagVal[i]);
+            }
+            lagGrade = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(0, 418), Size = new Size(650, 30), UseMnemonic = false };
+            lagAdvice = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 450), Size = new Size(650, 110), UseMnemonic = false };
+            p.Controls.Add(lagGrade); p.Controls.Add(lagAdvice);
+        }
+
+        void RunLagTest()
+        {
+            if (lagBusy) return;
+            if (BlockedByGame("the test fills your connection for about 20 seconds.")) return;
+            lagBusy = true;
+            lagBtn.Enabled = false; lagBtn.Text = "Testing...";
+            lagLimitBtn.Enabled = false;
+            foreach (var l in lagVal) { l.Text = "–"; l.ForeColor = Ui.Muted; }
+            lagGrade.Text = ""; lagAdvice.Text = "Leave downloads and streams off until it's done.";
+            LagTest.Result r = null;
+            RunInBackground(() =>
+            {
+                try { r = LagTest.Run(msg => { try { BeginInvoke((Action)(() => SetStatus(msg))); } catch { } }); } catch { r = null; }
+            }, () =>
+            {
+                lagBusy = false;
+                lagBtn.Enabled = true; lagBtn.Text = "Test again";
+                lagLimitBtn.Enabled = true;
+                ShowLag(r);
+            });
+        }
+
+        // Reads this PC's upload limit (when the tab opens) and shows the button for it.
+        void RefreshLagLimit()
+        {
+            int now = 0;
+            RunInBackground(() => { try { now = GameNet.UploadLimit(); } catch { } }, () => { lagLimit = now; ShowLagLimit(); });
+        }
+
+        void ShowLagLimit()
+        {
+            if (lagLimit > 0)
+            {
+                lagLimitBtn.Text = "Remove upload limit";
+                lagLimitBtn.Visible = true;
+                lagLimitNote.Text = "This PC's uploads are kept under " + lagLimit + " Mbps. The test's upload part is too.";
+            }
+            else if (lagSuggest > 0)
+            {
+                lagLimitBtn.Text = "Limit uploads to " + lagSuggest + " Mbps";
+                lagLimitBtn.Visible = true;
+                lagLimitNote.Text = "Stops this PC's own uploads from filling the router's queue.";
+            }
+            else { lagLimitBtn.Visible = false; lagLimitNote.Text = ""; }
+            lagLimitBtn.Enabled = !lagBusy;
+        }
+
+        void LagLimitClick()
+        {
+            if (lagBusy) return;
+            int to = lagLimit > 0 ? 0 : lagSuggest;
+            if (to == 0 && lagLimit == 0) return;
+            string ask = to > 0 ? "Keep this PC's uploads under " + to + " Mbps?" : "Remove this PC's upload limit?";
+            string more = to > 0 ? "Windows smooths big uploads (Discord, OBS, cloud sync) so the router never queues them. Games in Game profiles keep their own priority. Windows asks for your OK." : "Windows asks for your OK.";
+            ShowConfirmBox(ask, more, to > 0 ? "Limit uploads" : "Remove limit", () =>
+            {
+                lagBusy = true;
+                lagBtn.Enabled = lagLimitBtn.Enabled = false;
+                SetStatus("Saving... Windows will ask for your OK.");
+                string err = null;
+                RunInBackground(() => { try { err = GameNet.SetUploadLimit(to); } catch (Exception ex) { err = ex.Message; } }, () =>
+                {
+                    lagBusy = false;
+                    lagBtn.Enabled = true;
+                    SetStatus(err ?? (to > 0 ? "This PC's uploads are now kept under " + to + " Mbps, also after a restart." : "Upload limit removed."));
+                    RefreshLagLimit();
+                });
+            });
+        }
+
+        void ShowLag(LagTest.Result r)
+        {
+            if (r == null || r.IdleMs < 0)
+            {
+                lagGrade.Text = "Couldn't reach the internet.";
+                lagAdvice.Text = "Check that you're online, then try again.";
+                SetStatus("Lag test: no internet.");
+                return;
+            }
+            Func<double, string> ms = v => v < 0 ? "–" : Math.Round(v) + " ms";
+            Func<double, string> plus = v => v < 0 ? "–" : Math.Round(v) + " ms" + (v - r.IdleMs >= 1 ? "  (+" + Math.Round(v - r.IdleMs) + ")" : "");
+            lagVal[0].Text = ms(r.IdleMs);
+            lagVal[1].Text = plus(r.DownMs);
+            lagVal[2].Text = plus(r.UpMs);
+            lagVal[3].Text = r.Jitter.ToString("0.0") + " ms";
+            lagVal[4].Text = r.LossPct < 0.05 ? "none" : r.LossPct.ToString("0.#") + "%";
+            lagVal[5].Text = r.DownMbps > 0 ? Math.Round(r.DownMbps) + " Mbps" : "–";
+            lagVal[6].Text = r.UpMbps > 0 ? Math.Round(r.UpMbps) + " Mbps" : "–";
+            foreach (var l in lagVal) l.ForeColor = Ui.Text;
+            if (r.DownMs - r.IdleMs >= 30) lagVal[1].ForeColor = Ui.Accent;
+            if (r.UpMs - r.IdleMs >= 30) lagVal[2].ForeColor = Ui.Accent;
+            double added = r.Added;
+            bool good = r.Grade == "A+" || r.Grade == "A";
+            lagSuggest = r.UpMs >= 0 && r.UpMs - r.IdleMs >= 30 && r.UpMbps >= 2 ? (int)Math.Max(1, Math.Floor(r.UpMbps * 0.9)) : 0;
+            ShowLagLimit();
+            if (r.Grade == "?")
+            {
+                lagGrade.Text = "Couldn't fill your connection to test it.";
+                lagAdvice.Text = "The speed test server was busy. Wait a minute and press Test again.";
+                SetStatus("Lag test: the test server was busy.");
+                return;
+            }
+            lagGrade.Text = "Grade " + r.Grade + (good ? ": your ping stays low when the connection is busy ✓" : ": your ping goes up " + Math.Round(added) + " ms when the connection is busy");
+            var sb = new StringBuilder();
+            if (!good)
+            {
+                sb.Append("Your router lets big downloads and uploads fill its queue, and game packets wait behind them. ");
+                sb.Append("Fix: in your router's settings, turn on SQM (Smart Queue Management), also called QoS, Adaptive QoS or a gaming mode, ");
+                sb.Append("and set it to about 90% of your speed" + (r.DownMbps > 0 && r.UpMbps > 0 ? ": " + Math.Round(r.DownMbps * 0.9) + " Mbps down, " + Math.Round(r.UpMbps * 0.9) + " Mbps up" : "") + ". ");
+                sb.Append("Network > Game profiles also marks your games' traffic as urgent for routers that use QoS.");
+                if (r.UpMs - r.IdleMs >= 30) sb.Append(" If the uploads come from this PC, the Limit uploads button above fixes it without the router.");
+            }
+            else sb.Append("Nothing to fix here. ");
+            if (r.DownMs < 0 || r.UpMs < 0) sb.Append(" The " + (r.DownMs < 0 ? "download" : "upload") + " part couldn't run (the test server was busy), so this grade is from the " + (r.DownMs < 0 ? "upload" : "download") + " part only.");
+            if (r.LossPct >= 1) sb.Append(" Some pings got lost: check the cable, or move closer to the router on Wi-Fi.");
+            else if (r.Jitter >= 5) sb.Append(" Your ping jumps around a bit even at rest: a cable is steadier than Wi-Fi.");
+            lagAdvice.Text = sb.ToString().Trim();
+            SetStatus("Lag test done: grade " + r.Grade + ".");
+        }
 
         void BuildDnsPage(Panel p)
         {
@@ -18014,6 +18945,64 @@ namespace MouseSettingsApp
             if (delaySwitch.Checked) StartDelay(); else ShowDelayOff();
         }
 
+        // ---- Best USB port: each device row on top says whether it's in the best kind of port (see UsbMap).
+        bool portBusy;
+        // A tab that scrolls down only: no sideways scroll bar when the up-down one takes some width.
+        static void NoSideScroll(Panel inner)
+        {
+            int room = inner.Width - SystemInformation.VerticalScrollBarWidth - 2;
+            foreach (Control c in inner.Controls)
+                if (c.Right > room && c.Left < room - 40) c.Width = room - c.Left;
+        }
+
+        // The device rows on top: name, then whether it's in the best kind of USB port (filled in by CheckPorts).
+        List<UsbMap.Controller> portMap;
+        int portAt;
+        string DlName(int i)
+        {
+            string name = i == 0 ? (logi != null ? logi.ToString() : activeMouseName ?? (devs != null ? devs.Mouse : null))
+                : devs == null ? null : i == 1 ? devs.Keyboard : devs.Controller;
+            string tag = "";
+            try
+            {
+                if (name != null && portMap != null && portMap.Count > 0)
+                {
+                    var d = FindUsb(portMap, name, i == 2);
+                    var c = d == null ? null : portMap.FirstOrDefault(x => x.Devices.Contains(d));
+                    if (c != null) tag = c.Rank == portMap.Min(x => x.Rank) ? "  ·  best port" : "  ·  not the best port";
+                }
+            }
+            catch { }
+            return (i == 0 ? "Mouse" : i == 1 ? "Keyboard" : "Controller") + (name != null ? "  ·  " + name + tag : "");
+        }
+        // Finds the USB device behind a name GearDeck shows: the same name, else one from the same maker (a mouse's receiver).
+        static UsbMap.Device FindUsb(List<UsbMap.Controller> map, string shown, bool pad)
+        {
+            var all = map.SelectMany(c => c.Devices).ToList();
+            if (pad) return all.FirstOrDefault(d => d.Pad);
+            if (string.IsNullOrEmpty(shown)) return null;
+            var words = shown.ToLowerInvariant().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            var same = all.Where(d => !d.Pad && !d.Inside).OrderByDescending(d => words.Count(w => w.Length > 2 && d.Name.ToLowerInvariant().Contains(w))).FirstOrDefault();
+            if (same == null || words.Length < 2 || words.Skip(1).All(w => w.Length <= 2 || !same.Name.ToLowerInvariant().Contains(w)))
+                same = all.FirstOrDefault(d => !d.Pad && !d.Inside && d.Name.ToLowerInvariant().StartsWith(words[0]) && Regex.IsMatch(d.Name, "receiver|dongle|wireless", RegexOptions.IgnoreCase));
+            return same;
+        }
+
+        void TagBestPorts(List<UsbMap.Controller> map)
+        {
+            if (map != null) portMap = map;
+            for (int i = 0; i < 3; i++) dlName[i].Text = DlName(i);
+        }
+
+        // Reads which USB controller each device is on, then labels the device rows on top.
+        void CheckPorts()
+        {
+            if (portBusy) return;
+            portBusy = true;
+            List<UsbMap.Controller> map = null;
+            RunInBackground(() => { try { map = UsbMap.Read(); } catch { map = null; } }, () => { portBusy = false; TagBestPorts(map); });
+        }
+
         void StartDelay()
         {
             delayOn = true;
@@ -18087,14 +19076,15 @@ namespace MouseSettingsApp
         {
             if (!delayOn) return;
             delayWindowOpen = Visible && WindowState != FormWindowState.Minimized;
+            // Look at the USB ports again every few seconds while this tab shows, so a replugged device gets its new label.
+            if (curPage == PageDelay && delayWindowOpen && Environment.TickCount - portAt > 4000) { portAt = Environment.TickCount; CheckPorts(); }
             // Ask the keyboard for its rate once the window is up (asked earlier, the answer can't arrive).
             if (!kbReadAsked && IsHandleCreated) { kbReadAsked = true; if (!kbReadDone) RefreshKeyboardRate(1, r => { }); }
             double now = clock.Elapsed.TotalMilliseconds, total = 0;
             bool any = false;
 
             // Mouse
-            string mouseName = logi != null ? logi.ToString() : activeMouseName ?? (devs != null ? devs.Mouse : null);
-            dlName[0].Text = "Mouse" + (mouseName != null ? "  ·  " + mouseName : "");
+            dlName[0].Text = DlName(0);
             if (dlMouseRates.Count >= 3) dlMouseHz = Percentile(dlMouseRates, 0.75);
             bool moving = now - dlMouseLast < 1500;
             if (dlMouseHz >= 50)
@@ -18109,7 +19099,7 @@ namespace MouseSettingsApp
             else { dlValue[0].Text = "Move it"; dlValue[0].ForeColor = Ui.Muted; dlDetail[0].Text = "Move your mouse in fast circles over this window."; }
 
             // Keyboard: its own polling rate, when GearDeck can read it
-            dlName[1].Text = "Keyboard" + (devs != null && devs.Keyboard != null ? "  ·  " + devs.Keyboard : "");
+            dlName[1].Text = DlName(1);
             if (kbReadHz > 0)
             {
                 dlValue[1].Text = Ms(500.0 / kbReadHz); dlValue[1].ForeColor = Ui.Accent;
@@ -18122,7 +19112,7 @@ namespace MouseSettingsApp
             }
 
             // Controller
-            dlName[2].Text = "Controller" + (devs != null && devs.Controller != null ? "  ·  " + devs.Controller : "");
+            dlName[2].Text = DlName(2);
             if (psLive != null && psLive.Alive)
             {
                 uint pk = psLive.State.Packet;
@@ -18403,7 +19393,11 @@ namespace MouseSettingsApp
         void BuildAppPage(Panel p)
         {
             AddTitle(p, "App");
-            installInfo = new Label { Location = new Point(0, 46), Size = new Size(650, 50) };
+            installInfo = new Label { Location = new Point(0, 46), Size = new Size(430, 50) };
+            adminBtn = Ui.MakeButton("Stop admin prompts", new Rectangle(442, 48, 208, 40), false);
+            adminBtn.Visible = false;
+            adminBtn.Click += delegate { if (Store.AdminMode) AdminStartOff(); else AdminStartOn(); };
+            p.Controls.Add(adminBtn);
             installBtn = Ui.MakeButton("Install on this PC", new Rectangle(0, 100, 240, 46), true);
             uninstallBtn = Ui.MakeButton("Remove from this PC", new Rectangle(254, 100, 240, 46), false);
             p.Controls.AddRange(new Control[] { installInfo, installBtn, uninstallBtn });
@@ -19107,12 +20101,14 @@ namespace MouseSettingsApp
             if (index == PageApps) RefreshApps();
             if (index == PageStream) RefreshStream();
             if (index == PageDns) RefreshDns();
+            if (index == PageLag) RefreshLagLimit();
             if (index == PageMouseRgb) RgbOpened(0);
             if (index == PageKbRgb) RgbOpened(1);
             if (index == PagePadRgb) RgbOpened(2);
             if (index == PageCt || index == PageVib || index == PageCal || index == PageBtns) StartPad(); else StopPad();
             if (index == PageBtns) RefreshButtonsPage();
             if (index == PagePadRgb) GmPadDone();
+            if (index == PageDelay) CheckPorts();
             if (!GmHostPage(index)) GmShowBlocks(false);
             CloseConfirmBox();
             if (index != PageCal) CancelCalibration(false); else UpdateCalChips();
@@ -19648,6 +20644,7 @@ namespace MouseSettingsApp
             b.Save.Tag = head;
             inner.Controls.AddRange(new Control[] { head, b.Info, b.Save, b.Read });
             foreach (var s in sections) inner.Controls.Add(s);
+            NoSideScroll(inner);
             gmBlocks.Add(b);
         }
 
@@ -19736,7 +20733,85 @@ namespace MouseSettingsApp
             GmAddBlock(pages[PageSticks], PageSticks, "Hair triggers, curves and stick path", gmTrigBox, gmStickBox);
             GmAddBlock(pages[PageCs], PageCs, "Profiles and gyro", gmProfBox, gmGyroBox);
             GmAddBlock(pages[PagePadRgb], PagePadRgb, "GameSir controller lights", gmLightBox);
+            BuildEdgeSticks(gmBlocks[0]);
         }
+
+        // ---- DualSense Edge: stick curves, stick deadzones and trigger ranges of the profile picked on the Buttons tab
+        Panel edgeBox;
+        FlatCombo edSide, edPreset, edTrig;
+        SliderRow edLevel, edDead, edTrigMin, edTrigMax;
+        EdgeProfiles.Sticks edEdit;
+        bool edFill;
+
+        void BuildEdgeSticks(GmBlock b)
+        {
+            edgeBox = GmSection("Sticks and triggers in this profile", "The same settings as Sony's PlayStation Accessories app. Saved with Save to controller above.", 580);
+            edgeBox.Location = new Point(0, b.Top);
+            Func<string, int, string[], FlatCombo> combo = (text, y, items) =>
+            {
+                edgeBox.Controls.Add(new Label { Text = text, Font = Ui.Bold, Location = new Point(0, y + 4), Size = new Size(170, 26), UseMnemonic = false });
+                var c = new FlatCombo { Location = new Point(176, y), Width = 220 };
+                c.Items.AddRange(items);
+                c.SelectedIndexChanged += delegate { if (!edFill) EdChanged(c); };
+                edgeBox.Controls.Add(c);
+                return c;
+            };
+            Func<string, string, string, int, int, int, Func<int, string>, SliderRow> slider = (title, l, r, min, max, y, fmt) =>
+            {
+                var s = new SliderRow(title, l, r, min, max, fmt) { Location = new Point(0, y) };
+                s.Changed += delegate { if (!edFill) EdChanged(s); };
+                edgeBox.Controls.Add(s);
+                return s;
+            };
+            edSide = combo("Stick", 56, new[] { "Left stick", "Right stick" });
+            edPreset = combo("Curve", 96, EdgeProfiles.PresetNames);
+            edLevel = slider("Curve adjustment", "-5", "+5", 0, 10, 136, v => v == 5 ? "Middle" : (v > 5 ? "+" : "") + (v - 5));
+            edDead = slider("Deadzone", "Off", "30%", 0, 30, 232, v => v == 0 ? "Off" : v + "%");
+            edTrig = combo("Trigger", 336, new[] { "L2", "R2" });
+            edTrigMin = slider("Starts at", "0%", "100%", 0, 99, 376, v => v + "%");
+            edTrigMax = slider("Full press at", "0%", "100%", 1, 100, 472, v => v + "%");
+            b.Inner.Controls.Add(edgeBox);
+        }
+
+        void ShowEdgeSticks()
+        {
+            if (edgeBox == null) return;
+            edgeBox.Visible = btnIsEdge && edEdit != null && btnEdgePanel.Visible;
+            if (!edgeBox.Visible) return;
+            edFill = true;
+            try
+            {
+                int s = edSide.SelectedIndex == 1 ? 1 : 0, t = edTrig.SelectedIndex == 1 ? 1 : 0;
+                if (edSide.SelectedIndex < 0) edSide.SelectedIndex = 0;
+                if (edTrig.SelectedIndex < 0) edTrig.SelectedIndex = 0;
+                edPreset.SelectedIndex = edEdit.Preset[s];
+                edLevel.Value = edEdit.Level[s];
+                edDead.Value = edEdit.Dead[s];
+                edTrigMin.Value = (int)Math.Round(edEdit.TrigMin[t] * 100 / 255.0);
+                edTrigMax.Value = (int)Math.Round(edEdit.TrigMax[t] * 100 / 255.0);
+            }
+            finally { edFill = false; }
+            edgeBox.Enabled = !btnBusy;
+        }
+
+        void EdChanged(object c)
+        {
+            if (edEdit == null) return;
+            int s = edSide.SelectedIndex == 1 ? 1 : 0, t = edTrig.SelectedIndex == 1 ? 1 : 0;
+            if (c == edPreset && edPreset.SelectedIndex >= 0) edEdit.Preset[s] = edPreset.SelectedIndex;
+            else if (c == edLevel) edEdit.Level[s] = edLevel.Value;
+            else if (c == edDead) edEdit.Dead[s] = edDead.Value;
+            else if (c == edTrigMin || c == edTrigMax)
+            {
+                int lo = (int)Math.Round(edTrigMin.Value * 255 / 100.0), hi = (int)Math.Round(edTrigMax.Value * 255 / 100.0);
+                if (hi <= lo) { if (c == edTrigMin) hi = Math.Min(255, lo + 3); else lo = Math.Max(0, hi - 3); }
+                edEdit.TrigMin[t] = lo; edEdit.TrigMax[t] = hi;
+            }
+            ShowEdgeSticks();
+            UpdateButtonsDirty();
+        }
+
+        bool EdgeSticksChanged() { return edEdit != null && btnProfile != null && btnProfile.S != null && !edEdit.SameAs(btnProfile.S); }
 
         static bool GmHostPage(int page) { return page == PageBtns || page == PageSticks || page == PageCs || page == PagePadRgb; }
 
@@ -19812,7 +20887,7 @@ namespace MouseSettingsApp
                 gmSlots.Clear();
                 gmFill = true;
                 gmBtnSel.Items.Clear();
-                for (int s = 0; s < GsSettings.Count; s++) if (got.HasSlot(s)) { gmSlots.Add(s); gmBtnSel.Items.Add(GsSettings.Slots[s]); }
+                for (int s = 0; s < GsSettings.Count; s++) if (got.HasSlot(s)) { gmSlots.Add(s); gmBtnSel.Items.Add(got.Extras == 4 && s >= GsSettings.C1 ? (s == GsSettings.C1 ? "Back left 2" : "Back right 2") : GsSettings.Slots[s]); }
                 if (gmBtnSel.SelectedIndex < 0 && gmBtnSel.Items.Count > 0) gmBtnSel.SelectedIndex = 0;
                 if (gmTrigSel.SelectedIndex < 0) gmTrigSel.SelectedIndex = 0;
                 if (gmStickSel.SelectedIndex < 0) gmStickSel.SelectedIndex = 0;
@@ -20283,6 +21358,7 @@ namespace MouseSettingsApp
             {
                 btnIsEdge = present;
                 btnEdgePanel.Visible = present;
+                if (!present && edgeBox != null) edgeBox.Visible = false;
                 btnNote.Visible = btnSub.Visible = !present;
                 if (present) gsPanel.Visible = false;
                 UpdatePadPictures(devs != null ? devs.Controller : null);
@@ -20345,11 +21421,14 @@ namespace MouseSettingsApp
             {
                 btnBusy = false;
                 btnProfile = pr;
+                edEdit = pr != null && pr.S != null ? pr.S.Clone() : null;
+                ShowEdgeSticks();
                 if (pr == null) { btnInfo.Text = "Couldn't read this profile. Plug the controller in with the USB cable and click Read again."; btnReloadBtn.Enabled = true; return; }
                 btnInfo.Text = pr.Empty ? "This profile is empty. Saving creates it (as a copy of the default profile, named GearDeck)."
                                         : "Profile \"" + pr.Name + "\". Click a button below to change it, then click Save to controller.";
                 ShowEdgeMap(pr.Map);
                 SetEdgeButtonsEnabled(true);
+                ShowEdgeSticks();
             });
         }
 
@@ -20372,7 +21451,7 @@ namespace MouseSettingsApp
         void UpdateButtonsDirty()
         {
             if (btnSaveBtn == null) return;
-            bool changed = btnProfile != null && (btnProfile.Empty || !EdgeMapFromScreen().SequenceEqual(btnProfile.Map));
+            bool changed = btnProfile != null && (btnProfile.Empty || !EdgeMapFromScreen().SequenceEqual(btnProfile.Map) || EdgeSticksChanged());
             btnSaveBtn.Enabled = !btnBusy && btnProfile != null && changed;
         }
 
@@ -20398,13 +21477,14 @@ namespace MouseSettingsApp
             SetEdgeButtonsEnabled(false);
             int slot = btnSlot;
             var map = EdgeMapFromScreen();
+            var sticks = EdgeSticksChanged() ? edEdit.Clone() : null;
             string err = null;
             btnInfo.Text = "Saving...";
-            RunInBackground(() => { try { err = EdgeProfiles.Write(slot, map, "GearDeck"); } catch (Exception ex) { err = ex.Message; } }, () =>
+            RunInBackground(() => { try { err = EdgeProfiles.Write(slot, map, "GearDeck", sticks); } catch (Exception ex) { err = ex.Message; } }, () =>
             {
                 btnBusy = false;
                 if (err != null) { SetStatus("Buttons not saved: " + err); btnInfo.Text = err; SetEdgeButtonsEnabled(true); return; }
-                SetStatus("Buttons saved to the " + EdgeProfiles.SlotNames[slot] + " profile. Use it with Fn + " + EdgeProfiles.SlotNames[slot] + ".");
+                SetStatus((sticks != null ? "Buttons, sticks and triggers" : "Buttons") + " saved to the " + EdgeProfiles.SlotNames[slot] + " profile. Use it with Fn + " + EdgeProfiles.SlotNames[slot] + ".");
                 LoadEdgeButtons();
             });
         }
@@ -20502,7 +21582,14 @@ namespace MouseSettingsApp
         {
             loading = true;
             bool inst = Installer.IsInstalled;
-            if (Store.IsRunningInstalled)
+            if (adminBtn != null)
+            {
+                adminBtn.Visible = inst && Store.IsRunningInstalled && (Store.AdminMode || !AdminStart.IsAdmin);
+                adminBtn.Text = Store.AdminMode ? "Admin start: on" : "Stop admin prompts";
+            }
+            if (Store.IsRunningInstalled && Store.AdminMode)
+                installInfo.Text = "GearDeck is installed and starts as admin, so changing settings doesn't ask each time.";
+            else if (Store.IsRunningInstalled)
                 installInfo.Text = "GearDeck is installed. It is in your Start menu and on your desktop.";
             else if (inst)
                 installInfo.Text = "GearDeck is installed. It is in your Start menu and on your desktop. (This window is a separate copy.)";
@@ -20549,6 +21636,71 @@ namespace MouseSettingsApp
             ShowConfirmBox("Installed! GearDeck is in your Start menu and on your desktop. Switch to the installed app now?", "", "Switch", () =>
             {
                 LaunchInstalledAfterExit = true;
+                QuitApp();
+            });
+        }
+
+        Button adminBtn;
+        bool adminBusy;
+
+        // Moves GearDeck to Program Files and makes the Windows tasks that start it as admin (one Windows OK).
+        void AdminStartOn()
+        {
+            if (adminBusy) return;
+            ShowConfirmBox("Start as admin so settings stop asking? GearDeck moves to Program Files, and Windows asks once now.", "", "Turn on", () =>
+            {
+                adminBusy = true;
+                adminBtn.Enabled = false;
+                SetStatus("Setting it up: click Yes in the Windows box.");
+                string job = AdminStart.SetupJob(Store.StartWithWindows), err = null;
+                bool ok = false;
+                RunInBackground(() =>
+                {
+                    try
+                    {
+                        using (var p = NetTuner.StartAdminSelf("--admin-setup=" + job))
+                            if (p != null && !p.WaitForExit(180000)) { err = "Windows took too long. Try again in a minute."; return; }
+                        ok = Store.AdminMode && AdminStart.TaskExists(AdminStart.OpenTaskName);
+                    }
+                    catch (System.ComponentModel.Win32Exception ex) { err = ex.NativeErrorCode == 1223 ? "Cancelled. Windows needs your OK once to set this up." : "Windows wouldn't start the admin part of GearDeck."; }
+                    catch (Exception ex) { err = ex.Message; }
+                }, () =>
+                {
+                    adminBusy = false;
+                    adminBtn.Enabled = true;
+                    if (!ok) { SetStatus(err ?? "Couldn't set it up. Nothing was changed."); RefreshAppPage(); return; }
+                    try { Installer.RefreshShortcuts(); } catch { }
+                    try { if (File.Exists(Store.StartupLink)) File.Delete(Store.StartupLink); } catch { }
+                    SetStatus("Done. GearDeck is starting again as admin...");
+                    OpenTaskAfterExit = true;
+                    QuitApp();
+                });
+            });
+        }
+
+        // Back to a normal start: GearDeck goes back to the user's folder and the tasks are removed (GearDeck is admin now).
+        void AdminStartOff()
+        {
+            if (!AdminStart.IsAdmin) { SetStatus("Open GearDeck from its shortcut first, then turn this off."); return; }
+            ShowConfirmBox("Stop starting as admin? GearDeck moves back to your folder and Windows asks again for admin changes.", "", "Turn off", () =>
+            {
+                try
+                {
+                    bool startup = Store.StartWithWindows;
+                    Directory.CreateDirectory(Store.UserInstallDir);
+                    foreach (var f in Store.AppFiles)
+                        if (File.Exists(Path.Combine(Store.AdminDir, f))) File.Copy(Path.Combine(Store.AdminDir, f), Path.Combine(Store.UserInstallDir, f), true);
+                    foreach (var ico in Directory.GetFiles(Store.AdminDir, "icon-*.ico")) File.Copy(ico, Path.Combine(Store.UserInstallDir, Path.GetFileName(ico)), true);
+                    AdminStart.DeleteTasks();
+                    Store.ForceUserMode = true;
+                    Installer.RefreshShortcuts();
+                    if (startup) Store.StartWithWindows = true;
+                    try { File.Delete(Path.Combine(Store.AdminDir, Store.LauncherName)); } catch { }
+                    Installer.DeleteFolderLater(Store.AdminDir);
+                }
+                catch (Exception ex) { Store.ForceUserMode = false; SetStatus("Couldn't turn it off: " + ex.Message); return; }
+                SetStatus("Done. GearDeck is starting again normally...");
+                OpenUserCopyAfterExit = true;
                 QuitApp();
             });
         }
@@ -20616,10 +21768,7 @@ namespace MouseSettingsApp
             }
         }
 
-        static void OpenUri(string uri)
-        {
-            try { Process.Start(uri); } catch { }
-        }
+        static void OpenUri(string uri) { try { AdminStart.OpenAsUser(uri); } catch { } }
     }
 
     // ------------------------------------------------------------------ Updates
@@ -20634,9 +21783,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.50";
+        public const string Version = "1.8.68";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "More GameSir settings for the Tarantula CE, at the bottom of the tabs they belong to: turbo, toggle and macros on Buttons; hair triggers, response curves, stick path and left stick as d-pad on Sticks; switching profiles and gyro on Settings; the controller lights on Lights.\n\nSmall fixes: the user count checks less often, and the Lights tabs read every lighting device fully.\n\nLive user count: GearDeck adds 1 to an anonymous count every few minutes (no name, id or settings), and the maker sees how many use it now, today and in all. Turn it off with Count me on the App tab.\n\nPublishing makes the GearDeck.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "No more Windows admin prompts: Stop admin prompts on the App page moves GearDeck to Program Files (only admins can change it there) and starts it as admin through a Windows task, so changing settings doesn't ask each time. Windows asks once to set it up, and you can turn it off again.\n\nWith Smart App Control on, GearDeck no longer tries to start GearDeck.exe (Windows blocks it), so no more \"Part of this app has been blocked\" notifications.\n\nWhen Windows (Smart App Control) won't start GearDeck.exe, GearDeck now works fully inside PowerShell: no Terminal window, it opens without the long wait, and testing network settings works too.\n\nNetwork: a Lag test tab. It checks your ping at rest and while your connection is busy (bufferbloat), grades it, and says how to fix it on your router. If uploads make your ping jump, one click keeps this PC's uploads under your line speed.\n\nNetwork adapters: a cable health check (errors mean a bad cable), and Windows is kept from switching an adapter off to save power. Wi-Fi Throughput Booster now off (it holds up other traffic) and 5 GHz preferred; transmit buffers back to the driver's size so game packets don't wait behind uploads; receive coalescing off where the driver offers it; jumbo packets kept off on cable; a note when a cable adapter connects slower than it can.\n\nInput delay: your mouse, keyboard and controller each say if they're in the best USB port, one wired straight to the CPU. The labels update by themselves when you move a cable.\n\nDualSense Edge: stick curves, stick deadzones and trigger ranges for each profile on the Buttons tab, like Sony's PlayStation Accessories app. GameSir G7 Pro 8K and K2 8K: turbo, toggle, macros on all 4 back buttons, hair triggers and curves; lights on the G7 Pro 8K.\n\nMore GameSir settings for the Tarantula CE, at the bottom of the tabs they belong to: turbo, toggle and macros on Buttons; hair triggers, response curves, stick path and left stick as d-pad on Sticks; switching profiles and gyro on Settings; the controller lights on Lights.\n\nSmall fixes: the user count checks less often, and the Lights tabs read every lighting device fully.\n\nLive user count: GearDeck adds 1 to an anonymous count every few minutes (no name, id or settings), and the maker sees how many use it now, today and in all. Turn it off with Count me on the App tab.\n\nPublishing makes the GearDeck.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -20919,7 +22068,19 @@ namespace MouseSettingsApp
             {
                 if (a.StartsWith("--admin-net=", StringComparison.Ordinal)) { Environment.Exit(NetTuner.RunAdminJob(a.Substring(12))); return; }
                 if (a.StartsWith("--admin-nettest=", StringComparison.Ordinal)) { Environment.Exit(NetTuner.RunAdminTest(a.Substring(16))); return; }
+                if (a.StartsWith("--admin-setup=", StringComparison.Ordinal)) { Environment.Exit(AdminStart.RunSetup(a.Substring(14))); return; }
             }
+            bool fromTask = args.Any(a => a.Equals(AdminStart.FromTaskArg, StringComparison.OrdinalIgnoreCase));
+            // "Start as admin" is on but this copy was started plainly (an old shortcut or pin): let GearDeck's task start it.
+            try
+            {
+                if (!fromTask && Store.AdminMode && !AdminStart.IsAdmin)
+                {
+                    bool tray = args.Any(a => a.TrimStart('-', '/').Equals("tray", StringComparison.OrdinalIgnoreCase));
+                    if (AdminStart.RunTask(tray && AdminStart.LogonEnabled() ? AdminStart.TaskName : AdminStart.OpenTaskName)) return;
+                }
+            }
+            catch { }
             try { Native.SetProcessDPIAware(); } catch { }
             AppId.ForProcess();
             foreach (var a in args)
@@ -20930,7 +22091,7 @@ namespace MouseSettingsApp
                 // The installed copy moved to its new folder: start it from there and remove the old folder.
                 try
                 {
-                    Process.Start(new ProcessStartInfo(Store.PowerShellExe, Store.LauncherArgs(Store.InstalledLauncher, hiddenStart ? "tray" : null))
+                    Process.Start(new ProcessStartInfo(Store.LaunchExe, Store.LaunchArgs(Store.InstalledLauncher, hiddenStart ? "tray" : null))
                     { WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = true });
                     var psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 6 > nul & rmdir /s /q \"" + Store.OldInstallDir + "\"");
                     psi.CreateNoWindow = true; psi.UseShellExecute = false;
@@ -20955,8 +22116,17 @@ namespace MouseSettingsApp
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += (o, e) => MainForm.ReportError(e.Exception);
                 AppDomain.CurrentDomain.UnhandledException += (o, e) => LogError(e.ExceptionObject as Exception);
+                // Moved to Program Files: the old copy in the user's folder goes (anything could change it, and old
+                // shortcuts would start it).
+                try
+                {
+                    if (Store.AdminMode && AdminStart.IsAdmin && Store.IsRunningInstalled && Directory.Exists(Store.UserInstallDir))
+                        Directory.Delete(Store.UserInstallDir, true);
+                }
+                catch { }
+                AdminStart.Repair();
                 ThemeIcon.Ensure();
-                try { if (Installer.IsInstalled && Store.StartWithWindows && !File.Exists(Store.StartupLink)) Store.StartWithWindows = true; } catch { }
+                try { if (!Store.AdminMode && Installer.IsInstalled && Store.StartWithWindows && !File.Exists(Store.StartupLink)) Store.StartWithWindows = true; } catch { }
                 try { if (Installer.IsInstalled) Installer.TagShortcuts(); } catch { }
                 bool hidden = hiddenStart;
                 try
@@ -20983,11 +22153,16 @@ namespace MouseSettingsApp
                 Application.Run(form);
                 mutex.ReleaseMutex();
 
-                if (form.RestartAfterExit && File.Exists(Path.Combine(Store.AppDir, Store.LauncherName)))
-                    Process.Start(new ProcessStartInfo(Store.PowerShellExe, Store.LauncherArgs(Path.Combine(Store.AppDir, Store.LauncherName), null))
+                if (form.OpenTaskAfterExit)
+                    AdminStart.RunTask(AdminStart.OpenTaskName);
+                else if (form.OpenUserCopyAfterExit)
+                    // Back to a normal start: open the user's copy as the user (through Explorer), not as admin.
+                    try { AdminStart.OpenAsUser(Store.InstalledLauncherLink); } catch { }
+                else if (form.RestartAfterExit && File.Exists(Path.Combine(Store.AppDir, Store.LauncherName)))
+                    Process.Start(new ProcessStartInfo(Store.LaunchExe, Store.LaunchArgs(Path.Combine(Store.AppDir, Store.LauncherName), null))
                     { WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = true });
                 else if (form.LaunchInstalledAfterExit && File.Exists(Store.InstalledLauncher))
-                    Process.Start(new ProcessStartInfo(Store.PowerShellExe, Store.LauncherArgs(Store.InstalledLauncher, null))
+                    Process.Start(new ProcessStartInfo(Store.LaunchExe, Store.LaunchArgs(Store.InstalledLauncher, null))
                     { WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = true });
                 if (form.DeleteInstallAfterExit)
                     Installer.DeleteFolderLater();
