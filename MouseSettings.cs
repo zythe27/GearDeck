@@ -15,8 +15,8 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("GearDeck")]
-[assembly: AssemblyProduct("GearDeck")]
+[assembly: AssemblyTitle("Axiontune")]
+[assembly: AssemblyProduct("Axiontune")]
 [assembly: AssemblyDescription("Change and save your Windows mouse settings")]
 [assembly: AssemblyVersion("1.0.0.0")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
@@ -28,7 +28,7 @@ namespace MouseSettingsApp
     // taskbar button and icon. The same ID goes on the process, the window and the shortcuts.
     static class AppId
     {
-        public const string Id = "GearDeck.App";
+        public const string Id = "Axiontune.App";
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         static extern int SetCurrentProcessExplicitAppUserModelID(string id);
@@ -86,7 +86,7 @@ namespace MouseSettingsApp
                 {
                     Set(st, KeyRelaunchCommand, "\"" + Store.ShortcutExe + "\" " + Store.ShortcutArgs(null));
                     Set(st, KeyRelaunchIcon, ThemeIcon.PathOrDefault + ",0");
-                    Set(st, KeyRelaunchName, "GearDeck");
+                    Set(st, KeyRelaunchName, Store.AppName);
                     Set(st, KeyId, Id);
                 }
                 finally { Marshal.ReleaseComObject(st); }
@@ -342,7 +342,7 @@ namespace MouseSettingsApp
         public string LastEvent = "";
         public event EventHandler Updated;
 
-        static readonly Font Tiny = new Font("Segoe UI", 7F);
+        static readonly Font Tiny = new Font(Ui.FontName, 7F);
 
         public KeyTester()
         {
@@ -1724,7 +1724,7 @@ namespace MouseSettingsApp
 
         public void SetDpi(int dpi)
         {
-            if (!HasDpi) throw new InvalidOperationException("GearDeck can't change the DPI of this SteelSeries mouse.");
+            if (!HasDpi) throw new InvalidOperationException("Axiontune can't change the DPI of this SteelSeries mouse.");
             dpi = SnapDpi(dpi);
             var v = Value(dpi);
             switch (fam.Kind)
@@ -3351,7 +3351,7 @@ namespace MouseSettingsApp
         // Sets the adapter's DNS (servers null = back to automatic), with Windows' OK.
         public static string Set(Adapter a, string[] servers)
         {
-            if (a == null || !SafeAlias.IsMatch(a.Alias)) return "GearDeck can't change this adapter (unusual name).";
+            if (a == null || !SafeAlias.IsMatch(a.Alias)) return "Axiontune can't change this adapter (unusual name).";
             System.Net.IPAddress tmp;
             if (servers != null && servers.Any(s => !System.Net.IPAddress.TryParse(s, out tmp))) return "That DNS address doesn't look right.";
             string script = "$ErrorActionPreference='Stop'; "
@@ -3472,7 +3472,7 @@ namespace MouseSettingsApp
         }
 
         static string KindWord(int kind) { return kind == 0 ? "mouse" : kind == 1 ? "keyboard" : "controller"; }
-        public static string SavedNote(int kind) { return "Saved in the " + KindWord(kind) + ", so it stays when GearDeck is closed."; }
+        public static string SavedNote(int kind) { return "Saved in the " + KindWord(kind) + ", so it stays when Axiontune is closed."; }
 
         // Every lit device found. quick: only the ones GearDeck plays (LampArray, PlayStation); skip: paths already open.
         public static List<Dev> Find(bool quick, ICollection<string> skip)
@@ -3614,7 +3614,7 @@ namespace MouseSettingsApp
             d.Name = product.Length > 0 ? product : "Lighting device " + vid + ":" + pid;
             d.Id = vid + ":" + pid;
             d.Key = "lamp." + vid + pid + "." + d.Kind;
-            d.Note = "GearDeck plays this itself while it's running (" + d.lamps + " lights), no brand app needed.";
+            d.Note = "Axiontune plays this itself while it's running (" + d.lamps + " lights), no brand app needed.";
             return d;
         }
 
@@ -3764,7 +3764,7 @@ namespace MouseSettingsApp
         {
             pad = p; Path = p.Path; Live = true; Kind = 2; Name = p.Name; Key = "ps"; Id = "054c";
             Effects[Rgb.Wave] = false;
-            Note = "GearDeck plays this on the light bar while it's running (USB cable).";
+            Note = "Axiontune plays this on the light bar while it's running (USB cable).";
         }
         public override bool Frame(Rgb.Look l, double t) { return pad.SendLight(Rgb.At(l, t, 0)); }
         public override void Dispose() { try { pad.Dispose(); } catch { } }
@@ -3907,7 +3907,7 @@ namespace MouseSettingsApp
                 System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
                 var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(Base + what + "/" + Ns + "/" + key);
                 req.Timeout = 10000; req.ReadWriteTimeout = 10000;
-                req.UserAgent = "GearDeck";
+                req.UserAgent = "Axiontune";
                 using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
                 using (var sr = new StreamReader(resp.GetResponseStream())) return sr.ReadToEnd();
             }
@@ -4026,7 +4026,7 @@ namespace MouseSettingsApp
         {
             var r = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
             r.Method = method;
-            r.UserAgent = "GearDeck";
+            r.UserAgent = "Axiontune";
             r.Timeout = 15000;
             r.ReadWriteTimeout = 15000;
             r.Proxy = null;
@@ -4433,7 +4433,7 @@ namespace MouseSettingsApp
         static System.Net.HttpWebRequest Req(string url, string method)
         {
             var r = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
-            r.Method = method; r.UserAgent = "GearDeck"; r.Timeout = 15000; r.ReadWriteTimeout = 15000; r.Proxy = null;
+            r.Method = method; r.UserAgent = "Axiontune"; r.Timeout = 15000; r.ReadWriteTimeout = 15000; r.Proxy = null;
             return r;
         }
 
@@ -4596,7 +4596,14 @@ namespace MouseSettingsApp
             new Game { Key = "apex", Name = "Apex Legends", Exes = new[] { "r5apex.exe", "r5apex_dx12.exe" }, Paths = new[] { Steam + "Apex Legends", @"%ProgramFiles%\EA Games\Apex" } },
         };
 
-        const string QosKey = @"SOFTWARE\Policies\Microsoft\Windows\QoS", Prefix = "GearDeck ";
+        // Policies made before the app was called Axiontune start with "GearDeck ": they are still read, and replaced when saved.
+        const string QosKey = @"SOFTWARE\Policies\Microsoft\Windows\QoS", Prefix = "Axiontune ", OldPrefix = "GearDeck ";
+        static string PolicyRest(string name)
+        {
+            foreach (var pre in new[] { Prefix, OldPrefix })
+                if (name.StartsWith(pre, StringComparison.Ordinal)) return name.Substring(pre.Length);
+            return null;
+        }
         static readonly Regex SafeExe = new Regex(@"^[A-Za-z0-9 ._\-]+\.exe$"), SafeKey = new Regex("^[a-z0-9]+$");
 
         // The name of a game that's open now, or null. GearDeck only looks at process names, never inside a game.
@@ -4636,9 +4643,9 @@ namespace MouseSettingsApp
             using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(QosKey))
                 if (k != null)
                     foreach (var name in k.GetSubKeyNames())
-                        if (name.StartsWith(Prefix, StringComparison.Ordinal) && !name.StartsWith(LimitName, StringComparison.Ordinal))
+                        if (PolicyRest(name) != null && LimitRest(name) == null)
                         {
-                            var parts = name.Substring(Prefix.Length).Split(' ');
+                            var parts = PolicyRest(name).Split(' ');
                             if (parts.Length > 0) on.Add(parts[0]);
                         }
             return on;
@@ -4646,7 +4653,13 @@ namespace MouseSettingsApp
 
         // ---- Upload limit: one QoS policy that keeps this PC's uploads under a rate (Mbit/s, in its name), so the router
         // never has to queue them (upload bufferbloat). Games with a game profile match their own, more specific policy.
-        const string LimitName = "GearDeck upload limit ";
+        const string LimitName = "Axiontune upload limit ", OldLimitName = "GearDeck upload limit ";
+        static string LimitRest(string name)
+        {
+            foreach (var pre in new[] { LimitName, OldLimitName })
+                if (name.StartsWith(pre, StringComparison.Ordinal)) return name.Substring(pre.Length);
+            return null;
+        }
 
         // The limit in Mbit/s, or 0 when there is none.
         public static int UploadLimit()
@@ -4654,11 +4667,10 @@ namespace MouseSettingsApp
             using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(QosKey))
                 if (k != null)
                     foreach (var name in k.GetSubKeyNames())
-                        if (name.StartsWith(LimitName, StringComparison.Ordinal))
-                        {
-                            int v;
-                            if (int.TryParse(name.Substring(LimitName.Length), out v)) return v;
-                        }
+                    {
+                        int v;
+                        if (LimitRest(name) != null && int.TryParse(LimitRest(name), out v)) return v;
+                    }
             return 0;
         }
 
@@ -4669,7 +4681,7 @@ namespace MouseSettingsApp
             string errFile = Path.Combine(Path.GetTempPath(), "geardeck_uplimit.txt");
             try { File.Delete(errFile); } catch { }
             var sb = new StringBuilder("$ErrorActionPreference = 'Stop'\r\ntry {\r\n");
-            sb.Append("  Get-NetQosPolicy -PolicyStore localhost -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '" + LimitName + "*' } | ForEach-Object { Remove-NetQosPolicy -Name $_.Name -PolicyStore localhost -Confirm:$false }\r\n");
+            sb.Append("  Get-NetQosPolicy -PolicyStore localhost -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '" + LimitName + "*' -or $_.Name -like '" + OldLimitName + "*' } | ForEach-Object { Remove-NetQosPolicy -Name $_.Name -PolicyStore localhost -Confirm:$false }\r\n");
             if (mbps > 0)
             {
                 sb.Append("  $q = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\QoS'; if (-not (Test-Path $q)) { New-Item $q -Force | Out-Null }\r\n");
@@ -4714,7 +4726,7 @@ namespace MouseSettingsApp
             // Windows only uses DSCP marks on a PC outside a company domain when this is set.
             sb.Append("  $q = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\QoS'; if (-not (Test-Path $q)) { New-Item $q -Force | Out-Null }\r\n");
             sb.Append("  Set-ItemProperty $q -Name 'Do not use NLA' -Value '1' -Type String\r\n");
-            sb.Append("  Get-NetQosPolicy -PolicyStore localhost -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '" + Prefix + "*' -and $_.Name -notlike '" + LimitName + "*' } | ForEach-Object { Remove-NetQosPolicy -Name $_.Name -PolicyStore localhost -Confirm:$false }\r\n");
+            sb.Append("  Get-NetQosPolicy -PolicyStore localhost -ErrorAction SilentlyContinue | Where-Object { ($_.Name -like '" + Prefix + "*' -or $_.Name -like '" + OldPrefix + "*') -and $_.Name -notlike '" + LimitName + "*' -and $_.Name -notlike '" + OldLimitName + "*' } | ForEach-Object { Remove-NetQosPolicy -Name $_.Name -PolicyStore localhost -Confirm:$false }\r\n");
             foreach (var g in chosen)
                 foreach (var exe in g.Exes)
                     sb.Append("  New-NetQosPolicy -Name '" + Prefix + g.Key + " " + exe + "' -AppPathNameMatchCondition '" + exe + "' -DSCPAction 46 -NetworkProfile All -PolicyStore localhost | Out-Null\r\n");
@@ -5006,7 +5018,7 @@ namespace MouseSettingsApp
             var sets = what.Select(kv => new[] { kv.Key.Name, kv.Value.Keyword, value(kv.Value) }).ToList();
             if (sets.Count == 0) return null;
             var bad = sets.FirstOrDefault(s => !SafeName.IsMatch(s[0]) || !SafeKey.IsMatch(s[1]) || !SafeValue.IsMatch(s[2]));
-            if (bad != null) return "GearDeck can't change \"" + bad[1] + "\" on \"" + bad[0] + "\" (unusual name).";
+            if (bad != null) return "Axiontune can't change \"" + bad[1] + "\" on \"" + bad[0] + "\" (unusual name).";
             // The installed GearDeck.exe asks Windows itself (the prompt says GearDeck) and works with no window.
             string self = AdminExe();
             if (self != null)
@@ -5183,7 +5195,7 @@ namespace MouseSettingsApp
                 {
                     var opt = gi.Options[i];
                     var shown = members.Select((x, k) => Shown(x.Prop, opt[k])).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                    string name = i == 0 ? (i == gi.Rec ? "As now (GearDeck's pick)" : "As now") : i == gi.Rec ? "GearDeck's pick" : "Opposite";
+                    string name = i == 0 ? (i == gi.Rec ? "As now (Axiontune's pick)" : "As now") : i == gi.Rec ? "Axiontune's pick" : "Opposite";
                     gi.Labels.Add(shown.Count == 1 && shown[0].Length <= 20 ? name + ": " + shown[0] : name);
                 }
                 items.Add(gi);
@@ -5204,10 +5216,11 @@ namespace MouseSettingsApp
             try
             {
                 string self = Process.GetCurrentProcess().MainModule.FileName;
-                if (Path.GetFileName(self).Equals("GearDeck.exe", StringComparison.OrdinalIgnoreCase)) return self;
+                string selfName = Path.GetFileName(self);
+                if (selfName.Equals(Store.AppName + ".exe", StringComparison.OrdinalIgnoreCase) || selfName.Equals(Store.OldName + ".exe", StringComparison.OrdinalIgnoreCase)) return self;
                 // Smart App Control on: it would turn the .exe down (with a Windows Security notification): use PowerShell.
                 if (Store.SmartAppControlOn) return null;
-                string exe = Path.Combine(Store.AppDir, "GearDeck.exe"), stamp = exe + ".hash", code = Path.Combine(Store.AppDir, "GearDeck.cs");
+                string code = Store.CodeIn(Store.AppDir), exe = Path.ChangeExtension(code, ".exe"), stamp = exe + ".hash";
                 if (!File.Exists(exe) || !File.Exists(stamp) || !File.Exists(code)) return null;
                 // the launcher's stamp: v1|code hash|icon hash (newest icon-*.ico, else app.ico)
                 string ico = new DirectoryInfo(Store.AppDir).GetFiles("icon-*.ico").OrderByDescending(f => f.LastWriteTime).Select(f => f.FullName).FirstOrDefault();
@@ -5230,7 +5243,7 @@ namespace MouseSettingsApp
                 try { return Process.Start(new ProcessStartInfo(self, arg) { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden }); }
                 catch (System.ComponentModel.Win32Exception ex) { if (ex.NativeErrorCode == 1223) throw; }
             }
-            string code = Path.Combine(Store.AppDir, "GearDeck.cs");
+            string code = Store.CodeIn(Store.AppDir);
             if (!File.Exists(code) || !Regex.IsMatch(arg, @"^--admin-[a-z]+=[A-Za-z0-9+/=]*$")) throw new System.ComponentModel.Win32Exception(2);
             string script = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; Add-Type -Path '" + code.Replace("'", "''")
                 + "' -ReferencedAssemblies System.Windows.Forms,System.Drawing -WarningAction SilentlyContinue -ErrorAction Stop; "
@@ -5248,16 +5261,16 @@ namespace MouseSettingsApp
         static string AdminError(System.ComponentModel.Win32Exception ex)
         {
             return ex.NativeErrorCode == 1223 ? "Cancelled. Windows needs your OK to change network settings."
-                : "Windows wouldn't start the admin part of GearDeck, so the testing can't run.";
+                : "Windows wouldn't start the admin part of Axiontune, so the testing can't run.";
         }
 
         // a: the adapter to test (null = only set); sets: values to set first on any adapter, without testing.
         public static string StartTest(NetAdapter a, List<TestItem> items, List<NetChange> sets, out Process proc, out bool blocked)
         {
             proc = null; blocked = false;
-            if (a != null && !SafeName.IsMatch(a.Name)) return "GearDeck can't test \"" + a.Name + "\" (unusual name).";
+            if (a != null && !SafeName.IsMatch(a.Name)) return "Axiontune can't test \"" + a.Name + "\" (unusual name).";
             var bad = sets.FirstOrDefault(c => !SafeName.IsMatch(c.Adapter.Name) || !SafeKey.IsMatch(c.Prop.Keyword) || !SafeValue.IsMatch(c.ToReg));
-            if (bad != null) return "GearDeck can't change \"" + bad.Prop.Keyword + "\" on \"" + bad.Adapter.Name + "\" (unusual name).";
+            if (bad != null) return "Axiontune can't change \"" + bad.Prop.Keyword + "\" on \"" + bad.Adapter.Name + "\" (unusual name).";
             var sb = new StringBuilder();
             if (a != null) sb.Append("A\t" + a.Name + "\n");
             foreach (var c in sets) sb.Append("V\t" + c.Adapter.Name + "\t" + c.Prop.Keyword + "\t" + c.ToReg + "\n");
@@ -6325,7 +6338,7 @@ namespace MouseSettingsApp
             if (dpi <= 0) dpi = GetDpi();
             dpi = SnapDpi(dpi);
             int size = SectorSize(), sec = size >= 64 ? ProfileSector() : -1;
-            if (sec <= 0) throw new InvalidOperationException("This mouse's saved profile can't be changed by GearDeck.");
+            if (sec <= 0) throw new InvalidOperationException("This mouse's saved profile can't be changed by Axiontune.");
             var p = ReadSector(sec, size);
             if (Crc16(p, size - 2) != ((p[size - 2] << 8) | p[size - 1])) throw new InvalidOperationException("The mouse's saved profile didn't read right; nothing was changed.");
             var before = (byte[])p.Clone();
@@ -7763,13 +7776,13 @@ namespace MouseSettingsApp
                 {
                     p = ReadParts(h, DefaultRead);                 // start from the default profile
                     if (p == null || ProfileCrc(p) != BitConverter.ToUInt32(p[2], 56)) return "Couldn't read the default profile.";
-                    SetName(p, string.IsNullOrEmpty(newName) ? "GearDeck" : newName);
+                    SetName(p, string.IsNullOrEmpty(newName) ? "Axiontune" : newName);
                     Array.Copy(Guid.NewGuid().ToByteArray(), 0, p[1], 28, 16);
                 }
                 else
                 {
                     p = cur;
-                    if (ProfileCrc(p) != BitConverter.ToUInt32(p[2], 56)) return "This profile's data looks different from what GearDeck knows, so it wasn't changed.";
+                    if (ProfileCrc(p) != BitConverter.ToUInt32(p[2], 56)) return "This profile's data looks different from what Axiontune knows, so it wasn't changed.";
                 }
                 Array.Copy(map, 0, p[2], 10, 16);
                 if (sticks != null) ApplySticks(p, sticks);
@@ -7795,39 +7808,309 @@ namespace MouseSettingsApp
     }
 
     // ------------------------------------------------------------------ App logo
-    // A white gear on the accent colour; also used to write app.ico.
+    // Axiontune: an A in deep space whose crossbar is an edge-on galaxy slicing across it at an angle.
+    // Drawn star by star (additive light, soft glow, a bright core and a dark dust lane); the accent colour
+    // tints the gas clouds and star-forming knots. Also used to write app.ico and the per-user icons.
     public static class Logo
     {
+        static readonly Dictionary<string, Bitmap> cache = new Dictionary<string, Bitmap>();
         public static Bitmap Draw(int s) { return Draw(s, Ui.Accent); }
-        public static Bitmap Draw(int s, Color back)
+        public static Bitmap Draw(int s, Color acc)
         {
-            var bmp = new Bitmap(s, s, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            using (var gr = Graphics.FromImage(bmp))
+            string key = s + "|" + acc.ToArgb();
+            lock (cache)
             {
-                gr.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                gr.Clear(Color.Transparent);
-                using (var bg = Ui.Round(new Rectangle(0, 0, s - 1, s - 1), Math.Max(2, s / 4)))
-                using (var br = new SolidBrush(back)) gr.FillPath(br, bg);
-                float c = (s - 1) / 2f, R = s * 0.37f, r = s * 0.28f, hole = s * 0.11f;
-                int n = 8;
-                double step = Math.PI * 2 / n, tip = step * 0.17, root = step * 0.25;
-                var pts = new List<PointF>();
-                for (int i = 0; i < n; i++)
-                {
-                    double a = i * step - Math.PI / 2;
-                    double[] angs = { a - root, a - tip, a + tip, a + root, a + step / 2 };
-                    float[] rads = { r, R, R, r, r };
-                    for (int k = 0; k < 5; k++)
-                        pts.Add(new PointF(c + (float)(Math.Cos(angs[k]) * rads[k]), c + (float)(Math.Sin(angs[k]) * rads[k])));
-                }
-                using (var gp = new System.Drawing.Drawing2D.GraphicsPath(System.Drawing.Drawing2D.FillMode.Alternate))
-                {
-                    gp.AddPolygon(pts.ToArray());
-                    gp.AddEllipse(c - hole, c - hole, hole * 2, hole * 2);
-                    using (var w = new SolidBrush(Color.White)) gr.FillPath(w, gp);
-                }
+                Bitmap hit;
+                if (!cache.TryGetValue(key, out hit)) { hit = Make(s, acc); cache[key] = hit; }
+                return (Bitmap)hit.Clone();
+            }
+        }
+
+        static Bitmap Make(int s, Color acc)
+        {
+            // icon sizes (32 and under) get their own bolder drawing, made 4x bigger; everything else is scaled
+            // down from one detailed 600 px picture (kept per colour)
+            bool small = s <= 32;
+            Bitmap big;
+            if (small) big = Render(s * 4, acc, true);
+            else
+            {
+                string k600 = "600|" + acc.ToArgb();
+                Bitmap full;
+                if (!cache.TryGetValue(k600, out full)) { full = Render(600, acc, false); cache[k600] = full; }
+                if (s == 600) return (Bitmap)full.Clone();
+                big = (Bitmap)full.Clone();
+            }
+            var bmp = new Bitmap(s, s, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (big)
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
+                g.DrawImage(big, new Rectangle(0, 0, s, s));
             }
             return bmp;
+        }
+
+        // Just the galaxy on space, square and edge to edge (no A, no rounded tile): the Galaxy background.
+        public static Bitmap GalaxyArt(int n, Color acc) { return Render(n, acc, false, true); }
+
+        static Bitmap Render(int N, Color acc, bool small, bool art = false)
+        {
+            float sc = N / 600f;
+            var rng = new Random(113);
+            Func<double> r = rng.NextDouble;
+            Func<double> gauss = () => (r() + r() + r() + r() - 2) / 0.577;
+            float cx = N * .5f, cy = N * (art ? .5f : .6f), R = N * .56f, tilt = .08f, rot = -.42f;
+            float cr = (float)Math.Cos(rot), sr = (float)Math.Sin(rot);
+
+            // 1) the base: dark space, faint coloured gas, and the A's legs (dark with a lit rim; light when tiny)
+            var baseBmp = new Bitmap(N, N, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(baseBmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Color.FromArgb(2, 2, 10));
+                Color[] gas = { acc, Color.FromArgb(70, 50, 170), Color.FromArgb(30, 80, 160) };
+                for (int i = 0; i < 7; i++)
+                {
+                    float x = (float)r() * N, y = (float)r() * N, rad = N * (.25f + (float)r() * .45f);
+                    var c = gas[i % 3];
+                    using (var gp = new System.Drawing.Drawing2D.GraphicsPath())
+                    {
+                        gp.AddEllipse(x - rad, y - rad, rad * 2, rad * 2);
+                        using (var pb = new System.Drawing.Drawing2D.PathGradientBrush(gp) { CenterColor = Color.FromArgb(small ? 20 : 34, c), SurroundColors = new[] { Color.FromArgb(0, c) } })
+                            g.FillPath(pb, gp);
+                    }
+                }
+                var legs = new[] { new PointF(N * .22f, N * .86f), new PointF(N * .5f, N * .19f), new PointF(N * .78f, N * .86f) };
+                float lw = N * (small ? .14f : .095f);
+                if (art) { }
+                else if (small)
+                {
+                    using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(0, N * .15f, N, N * .72f), Color.FromArgb(240, 240, 250), Color.FromArgb(150, 155, 185), 90f))
+                    using (var p = new Pen(lg, lw) { LineJoin = System.Drawing.Drawing2D.LineJoin.Miter }) g.DrawLines(p, legs);
+                }
+                else
+                {
+                    using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(0, N * .15f, N, N * .72f), Color.FromArgb(242, 235, 225, 255), Color.FromArgb(153, 120, 110, 170), 90f))
+                    using (var p = new Pen(lg, lw) { LineJoin = System.Drawing.Drawing2D.LineJoin.Miter }) g.DrawLines(p, legs);
+                    using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(N * .2f, 0, N * .6f, N), Color.FromArgb(23, 20, 31), Color.FromArgb(27, 23, 38), 0f))
+                    using (var p = new Pen(lg, lw - Math.Max(2f, 5 * sc)) { LineJoin = System.Drawing.Drawing2D.LineJoin.Miter }) g.DrawLines(p, legs);
+                }
+            }
+            int len = N * N;
+            float[] fr = new float[len], fg = new float[len], fb = new float[len];
+            var bd = baseBmp.LockBits(new Rectangle(0, 0, N, N), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var px = new byte[len * 4];
+            System.Runtime.InteropServices.Marshal.Copy(bd.Scan0, px, 0, px.Length);
+            baseBmp.UnlockBits(bd); baseBmp.Dispose();
+            for (int i = 0; i < len; i++) { fb[i] = px[i * 4]; fg[i] = px[i * 4 + 1]; fr[i] = px[i * 4 + 2]; }
+
+            // adds light at a point: a soft round dot, or spread over the 4 nearest pixels when smaller than one
+            Action<float, float, float, float, float, float, float> dot = (x, y, rad, cR, cG, cB, a) =>
+            {
+                if (rad < .9f)
+                {
+                    float amt = a * Math.Min(1f, 3.1416f * rad * rad * 1.2f);
+                    int x0 = (int)Math.Floor(x - .5f), y0 = (int)Math.Floor(y - .5f);
+                    float tx = x - .5f - x0, ty = y - .5f - y0;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int xx = x0 + (k & 1), yy = y0 + (k >> 1);
+                        if (xx < 0 || yy < 0 || xx >= N || yy >= N) continue;
+                        float w = ((k & 1) == 1 ? tx : 1 - tx) * ((k >> 1) == 1 ? ty : 1 - ty) * amt;
+                        int idx = yy * N + xx; fr[idx] += cR * w; fg[idx] += cG * w; fb[idx] += cB * w;
+                    }
+                    return;
+                }
+                int ax = Math.Max(0, (int)(x - rad - 1)), bx = Math.Min(N - 1, (int)(x + rad + 1));
+                int ay = Math.Max(0, (int)(y - rad - 1)), by = Math.Min(N - 1, (int)(y + rad + 1));
+                for (int yy = ay; yy <= by; yy++)
+                    for (int xx = ax; xx <= bx; xx++)
+                    {
+                        float d = (float)Math.Sqrt((xx + .5f - x) * (xx + .5f - x) + (yy + .5f - y) * (yy + .5f - y));
+                        float cov = Math.Max(0f, Math.Min(1f, rad + .5f - d)) * a;
+                        if (cov <= 0) continue;
+                        int idx = yy * N + xx; fr[idx] += cR * cov; fg[idx] += cG * cov; fb[idx] += cB * cov;
+                    }
+            };
+            // a soft glow that fades to nothing at its edge
+            Action<float, float, float, float, float, float, float> glow = (x, y, rad, cR, cG, cB, a) =>
+            {
+                int ax = Math.Max(0, (int)(x - rad)), bx = Math.Min(N - 1, (int)(x + rad));
+                int ay = Math.Max(0, (int)(y - rad)), by = Math.Min(N - 1, (int)(y + rad));
+                for (int yy = ay; yy <= by; yy++)
+                    for (int xx = ax; xx <= bx; xx++)
+                    {
+                        float d = (float)Math.Sqrt((xx + .5f - x) * (xx + .5f - x) + (yy + .5f - y) * (yy + .5f - y)) / rad;
+                        if (d >= 1) continue;
+                        float w = (1 - d) * a; int idx = yy * N + xx; fr[idx] += cR * w; fg[idx] += cG * w; fb[idx] += cB * w;
+                    }
+            };
+
+            // 2) the distant star field
+            if (!small)
+            {
+                int bgStars = (int)(1400 * sc * sc) + 40;
+                for (int i = 0; i < bgStars; i++)
+                {
+                    float x = (float)r() * N, y = (float)r() * N, sz = (r() < .03 ? 1.4f : .35f + (float)r() * .6f) * sc * .6f;
+                    bool blue = r() < .3; float a = .25f + (float)r() * .6f;
+                    dot(x, y, sz, blue ? 200 : 255, blue ? 215 : 240, blue ? 255 : 225, a);
+                }
+            }
+
+            // 3) the galaxy: two log-spiral arms plus a disk, seen almost edge-on and tipped across the A
+            Func<double, double> spiral = d => Math.Log(1 + d / (R * .07)) * 2.1;
+            Func<double, double, PointF> proj = (d, th) =>
+            {
+                float x = (float)(Math.Cos(th) * d), y = (float)(Math.Sin(th) * d * tilt);
+                return new PointF(cx + x * cr - y * sr, cy + x * sr + y * cr);
+            };
+            int count = Math.Max(small ? 9000 : 6000, (int)(34000 * sc * sc));
+            for (int i = 0; i < count; i++)
+            {
+                double d, th;
+                if (r() < .7)
+                {
+                    double arm = r() < .5 ? 0 : Math.PI;
+                    d = Math.Min(R, -Math.Log(1 - r() * .985) * R * .3);
+                    th = spiral(d) + arm + gauss() * (.22 + .25 * Math.Max(0, 1 - d / (R * .35)));
+                    d *= 1 + gauss() * .07;
+                }
+                else { d = Math.Min(R * 1.05, -Math.Log(1 - r() * .999) * R * .2); th = r() * Math.PI * 2; }
+                var p = proj(d, th);
+                float k = (float)Math.Min(1, d / (R * .75));
+                float a = (float)((.14 + r() * .5) * Math.Min(1, .15 + d / (R * .45)));
+                float sz = (float)(.3 + Math.Pow(r(), 7) * 2.2) * sc * 1.3f;
+                dot(p.X, p.Y, sz, 255 - 75 * k, 225 - 20 * k + 10 * (float)r(), 175 + 80 * k, a);
+            }
+            // pink/accent star-forming knots along the arms
+            float kr = Math.Min(255, acc.R + 60), kg = Math.Min(255, acc.G + 40), kb = Math.Min(255, acc.B + 120);
+            for (int i = 0; i < 300; i++)
+            {
+                double arm = r() < .5 ? 0 : Math.PI, d = (.25 + r() * .65) * R;
+                var p = proj(d, spiral(d) + arm + gauss() * .12);
+                glow(p.X, p.Y, (float)(.8 + r() * 2) * sc * 4 + .5f, kr, kg, kb, .55f);
+            }
+
+            // 4) soft diffuse light: blurred copies of everything added back on top
+            AddBlur(fr, fg, fb, N, 7 * sc, .55f);
+            AddBlur(fr, fg, fb, N, 22 * sc, .3f);
+
+            // 5) the bright core, a thin bright midplane, then the dark dust lane through the middle
+            var bulges = new[] { new[] { R * .36f, .22f, 255, 190, 140 }, new[] { R * .16f, .35f, 255, 225, 190 }, new[] { R * .048f, .7f, 255, 250, 240 } };
+            for (int y = 0; y < N; y++)
+                for (int x = 0; x < N; x++)
+                {
+                    float dx = x + .5f - cx, dy = y + .5f - cy;
+                    float u = dx * cr + dy * sr, v = -dx * sr + dy * cr;      // along / across the galaxy
+                    int idx = y * N + x;
+                    float e = (float)Math.Sqrt(u * u + (v / .35f) * (v / .35f));
+                    float add = 0, aR = 0, aG = 0, aB = 0;
+                    foreach (var b in bulges)
+                    {
+                        if (e >= b[0]) continue;
+                        float w = (1 - e / b[0]) * b[1];
+                        aR += b[2] * w; aG += b[3] * w; aB += b[4] * w; add = 1;
+                    }
+                    // a fine bright line along the disk (it carries the shape at small sizes)
+                    float along = 1 - (u / (R * .85f)) * (u / (R * .85f));
+                    if (along > 0 && !small)
+                    {
+                        float wd = N * (small ? .018f : .006f), line = (float)Math.Exp(-(v * v) / (wd * wd)) * along * (small ? .95f : .3f);
+                        aR += 245 * line; aG += 240 * line; aB += 255 * line; add = 1;
+                    }
+                    if (add > 0) { fr[idx] += aR; fg[idx] += aG; fb[idx] += aB; }
+                    {
+                        // the dust lane (when tiny: a wider dark band under the streak, so it cuts the legs clearly)
+                        float lu = u / (R * (small ? .9f : .82f)), lv = (v - R * (small ? .03f : .012f)) / (R * (small ? .045f : .022f));
+                        float le = (float)Math.Sqrt(lu * lu + lv * lv), wdt = .4f;
+                        float t = Math.Max(0f, Math.Min(1f, (1 + wdt - le) / (2 * wdt)));
+                        float lane = (small ? .92f : .8f) * t * t * (3 - 2 * t);
+                        if (lane > 0) { fr[idx] = fr[idx] * (1 - lane) + 12 * lane; fg[idx] = fg[idx] * (1 - lane) + 6 * lane; fb[idx] = fb[idx] * (1 - lane) + 8 * lane; }
+                    }
+                    if (small && along > 0)
+                    {
+                        // the streak itself, bright and tinted with the accent colour, on top of the dark band
+                        float wd = N * .022f, line = (float)Math.Exp(-(v * v) / (wd * wd)) * along;
+                        fr[idx] += (128 + acc.R / 2) * line * 1.3f; fg[idx] += (128 + acc.G / 2) * line * 1.3f; fb[idx] += (128 + acc.B / 2) * line * 1.3f;
+                    }
+                }
+
+            // 6) a few close stars with diffraction spikes
+            if (!small)
+                for (int k = 0; k < 4; k++)
+                {
+                    float x = N * (.12f + (float)r() * .76f), y = N * (.1f + (float)r() * .8f), L = N * (.03f + (float)r() * .04f);
+                    glow(x, y, L * .5f, 255, 255, 255, .95f);
+                    for (int t = -(int)L; t <= (int)L; t++)
+                    {
+                        float a = .5f * (1 - Math.Abs(t) / L);
+                        dot(x + t, y, .6f * Math.Max(1, sc), 200, 220, 255, a);
+                        dot(x, y + t, .6f * Math.Max(1, sc), 200, 220, 255, a);
+                    }
+                }
+
+            // 7) out to a bitmap inside the rounded tile
+            var outBmp = new Bitmap(N, N, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            float m = N * .015f, half = (N - 2 * m) / 2, rr = N * .225f, c0 = N / 2f;
+            for (int y = 0; y < N; y++)
+                for (int x = 0; x < N; x++)
+                {
+                    float qx = Math.Abs(x + .5f - c0) - (half - rr), qy = Math.Abs(y + .5f - c0) - (half - rr);
+                    float outside = (float)Math.Sqrt(Math.Max(qx, 0) * Math.Max(qx, 0) + Math.Max(qy, 0) * Math.Max(qy, 0)) + Math.Min(Math.Max(qx, qy), 0) - rr;
+                    float cov = art ? 1f : Math.Max(0f, Math.Min(1f, .5f - outside));
+                    int idx = y * N + x, o = idx * 4;
+                    px[o] = (byte)Math.Min(255f, fb[idx]); px[o + 1] = (byte)Math.Min(255f, fg[idx]); px[o + 2] = (byte)Math.Min(255f, fr[idx]);
+                    px[o + 3] = (byte)(cov * 255);
+                }
+            var od = outBmp.LockBits(new Rectangle(0, 0, N, N), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            System.Runtime.InteropServices.Marshal.Copy(px, 0, od.Scan0, px.Length);
+            outBmp.UnlockBits(od);
+            return outBmp;
+        }
+
+        // Adds a blurred copy (three box blurs, close to a Gaussian of the given size) times a.
+        static void AddBlur(float[] fr, float[] fg, float[] fb, int N, float sigma, float a)
+        {
+            int rad = Math.Max(1, (int)Math.Round((Math.Sqrt(4 * sigma * sigma + 1) - 1) / 2));
+            foreach (var ch in new[] { fr, fg, fb })
+            {
+                var t = (float[])ch.Clone(); var tmp = new float[t.Length];
+                for (int pass = 0; pass < 3; pass++) { BoxH(t, tmp, N, rad); BoxV(tmp, t, N, rad); }
+                for (int i = 0; i < ch.Length; i++) ch[i] += t[i] * a;
+            }
+        }
+        static void BoxH(float[] src, float[] dst, int N, int rad)
+        {
+            float inv = 1f / (2 * rad + 1);
+            for (int y = 0; y < N; y++)
+            {
+                int row = y * N; float sum = 0;
+                for (int x = -rad; x <= rad; x++) sum += src[row + Math.Max(0, Math.Min(N - 1, x))];
+                for (int x = 0; x < N; x++)
+                {
+                    dst[row + x] = sum * inv;
+                    sum += src[row + Math.Min(N - 1, x + rad + 1)] - src[row + Math.Max(0, x - rad)];
+                }
+            }
+        }
+        static void BoxV(float[] src, float[] dst, int N, int rad)
+        {
+            float inv = 1f / (2 * rad + 1);
+            for (int x = 0; x < N; x++)
+            {
+                float sum = 0;
+                for (int y = -rad; y <= rad; y++) sum += src[Math.Max(0, Math.Min(N - 1, y)) * N + x];
+                for (int y = 0; y < N; y++)
+                {
+                    dst[y * N + x] = sum * inv;
+                    sum += src[Math.Min(N - 1, y + rad + 1) * N + x] - src[Math.Max(0, y - rad) * N + x];
+                }
+            }
         }
 
         // Writes a multi-size .ico (PNG images inside, Windows Vista and later).
@@ -7855,6 +8138,429 @@ namespace MouseSettingsApp
             }
         }
     }
+    // ------------------------------------------------------------------ Moving backgrounds (Background tab)
+    // Draws one frame of the picked animation for the whole window into Frame (see-through where nothing is drawn).
+    // The sidebar, the pages and their see-through labels each paint their own piece of it over their normal color.
+    // The window runs it on a timer only while it is on screen and in front, never while a game is open.
+    static class Backdrop
+    {
+        public static readonly string[] Names = { "Off", "Starfield", "Galaxy", "Nebula", "Aurora", "Fireflies", "Your picture" };
+        public const int Picture = 6;
+        public static int Style, Area, Speed = 1, Strength = 1;
+        public static bool Always;
+        public static Bitmap Frame;
+        public static Control Root;                    // the main window: Frame is in its client coordinates
+        static double t;
+        static float[] sx, sy, sz, sph, sl;            // stars: place (0-1), size, twinkle phase, depth layer
+        static float[] fx, fph, fsp;                   // fireflies: column, phase, rising speed
+        static Bitmap galaxy; static int galaxyFor;
+        static Image pic; static MemoryStream picData;
+        static int picFrames, picIndex; static int[] picDelays; static double picClock;
+        static Bitmap picCover; static Size picCoverFor;
+
+        public static bool On { get { return Style > 0 && (Style != Picture || pic != null); } }
+        public static bool InPages { get { return On && Area == 1; } }
+        static float SpeedMul { get { return Speed == 0 ? .45f : Speed == 2 ? 2f : 1f; } }
+        static float Power { get { return Strength == 0 ? .6f : Strength == 2 ? 1f : .85f; } }
+        static int A(float a) { return Math.Max(0, Math.Min(255, (int)(a * 255))); }
+
+        // Loads a picture or animated GIF (kept in memory, so the file isn't locked). Returns an error, or null.
+        public static string LoadPicture(string path)
+        {
+            UnloadPicture();
+            if (string.IsNullOrEmpty(path)) return null;
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return "The picture isn't there anymore.";
+                if (fi.Length > 60L * 1024 * 1024) return "That file is too big (over 60 MB).";
+                picData = new MemoryStream(File.ReadAllBytes(path));
+                pic = Image.FromStream(picData);
+                picFrames = 1; picIndex = 0; picClock = 0; picDelays = null;
+                try { picFrames = pic.GetFrameCount(System.Drawing.Imaging.FrameDimension.Time); } catch { picFrames = 1; }
+                if (picFrames > 1)
+                {
+                    picDelays = new int[picFrames];
+                    try
+                    {
+                        var raw = pic.GetPropertyItem(0x5100).Value;   // frame delays in 1/100 s
+                        for (int i = 0; i < picFrames && i * 4 + 3 < raw.Length; i++) picDelays[i] = BitConverter.ToInt32(raw, i * 4) * 10;
+                    }
+                    catch { }
+                    for (int i = 0; i < picFrames; i++) if (picDelays[i] < 20) picDelays[i] = 100;
+                }
+                return null;
+            }
+            catch { UnloadPicture(); return "Axiontune can't open that file. Pick a GIF, PNG, JPG or BMP picture."; }
+        }
+        static void UnloadPicture()
+        {
+            if (pic != null) { try { pic.Dispose(); } catch { } pic = null; }
+            if (picData != null) { picData.Dispose(); picData = null; }
+            if (picCover != null) { picCover.Dispose(); picCover = null; }
+            if (picCache != null) { foreach (var b in picCache) if (b != null) b.Dispose(); picCache = null; }
+        }
+        public static bool PictureMoves { get { return pic != null && picFrames > 1; } }
+
+        // Makes the next frame; dt = seconds since the last one (0 = just draw it again).
+        // True when the frame changed (a GIF waiting on its next frame doesn't need drawing or repainting).
+        public static bool Step(Size size, double dt)
+        {
+            if (!On || size.Width < 8 || size.Height < 8) return false;
+            t += dt * SpeedMul;
+            if (Style == Picture && picFrames > 1 && dt > 0 && Frame != null && Frame.Size == size)
+            {
+                picClock += dt * 1000 * SpeedMul;
+                int was = picIndex;
+                while (picClock >= picDelays[picIndex]) { picClock -= picDelays[picIndex]; picIndex = (picIndex + 1) % picFrames; }
+                if (picIndex == was) return false;
+                dt = 0;   // already stepped
+            }
+            if (Frame == null || Frame.Size != size)
+            {
+                if (Frame != null) Frame.Dispose();
+                Frame = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            }
+            // Soft layers (galaxy, nebula, moving pictures) are drawn at about half size, then stretched up with Axiontune's
+            // own smooth stretch on every core (Windows' smooth stretch took 75 ms a frame; full-size drawing 80-100 ms).
+            bool softLayer = Style == 2 || Style == 3 || (Style == Picture && picFrames > 1);
+            if (softLayer)
+            {
+                float k = Math.Min(1f, 1100f / Math.Max(size.Width, size.Height));
+                var ss = new Size(Math.Max(8, (int)(size.Width * k)), Math.Max(8, (int)(size.Height * k)));
+                if (soft == null || soft.Size != ss) { if (soft != null) soft.Dispose(); soft = new Bitmap(ss.Width, ss.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb); }
+                using (var sg = Graphics.FromImage(soft))
+                {
+                    sg.Clear(Color.Transparent);
+                    sg.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    sg.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;
+                    sg.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                    if (Style == 2) GalaxyFrame(sg, ss); else if (Style == 3) Nebula(sg, ss); else PictureFrame(sg, ss, dt);
+                }
+                if (Style != 3 && Power < 1f) Fade(soft, Power);
+                Upscale(soft, Frame);
+            }
+            using (var g = Graphics.FromImage(Frame))
+            {
+                if (!softLayer) g.Clear(Color.Transparent);
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                switch (Style)
+                {
+                    case 1: Stars(g, size, 1f); break;
+                    case 2: Stars(g, size, .5f); break;
+                    case 3: Stars(g, size, .45f); break;
+                    case 4: Aurora(g, size); Stars(g, size, .45f); break;
+                    case 5: Fireflies(g, size); break;
+                    case Picture: if (!softLayer) PictureFrame(g, size, dt); break;   // a still picture: full window resolution
+                }
+            }
+            return true;
+        }
+
+        // Smooth (bilinear) stretch of a small premultiplied bitmap onto a bigger one, split over the cores.
+        static int[] upSrc, upDst;
+        static void Upscale(Bitmap s, Bitmap d)
+        {
+            int sw = s.Width, sh = s.Height, dw = d.Width, dh = d.Height;
+            var fmt = System.Drawing.Imaging.PixelFormat.Format32bppPArgb;
+            if (upSrc == null || upSrc.Length < sw * sh) upSrc = new int[sw * sh];
+            if (upDst == null || upDst.Length < dw * dh) upDst = new int[dw * dh];
+            var sd = s.LockBits(new Rectangle(0, 0, sw, sh), System.Drawing.Imaging.ImageLockMode.ReadOnly, fmt);
+            try { for (int y = 0; y < sh; y++) System.Runtime.InteropServices.Marshal.Copy(sd.Scan0 + y * sd.Stride, upSrc, y * sw, sw); }
+            finally { s.UnlockBits(sd); }
+            var xs = new int[dw]; var xw = new int[dw];
+            for (int x = 0; x < dw; x++)
+            {
+                double fx = Math.Max(0, Math.Min(sw - 1.001, (x + 0.5) * sw / dw - 0.5));
+                xs[x] = (int)fx; xw[x] = (int)((fx - xs[x]) * 256);
+            }
+            int[] src = upSrc, dst = upDst;
+            int parts = Math.Max(1, Math.Min(8, Environment.ProcessorCount));
+            using (var done = new CountdownEvent(parts))
+            {
+                for (int pi = 0; pi < parts; pi++)
+                {
+                    int y0 = dh * pi / parts, y1 = dh * (pi + 1) / parts;
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        try
+                        {
+                            for (int y = y0; y < y1; y++)
+                            {
+                                double fy = Math.Max(0, Math.Min(sh - 1.001, (y + 0.5) * sh / dh - 0.5));
+                                int r0 = (int)fy, wy = (int)((fy - r0) * 256), iy = 256 - wy;
+                                int a0 = r0 * sw, a1 = Math.Min(r0 + 1, sh - 1) * sw, o = y * dw;
+                                for (int x = 0; x < dw; x++)
+                                {
+                                    int c0 = xs[x], c1 = c0 + 1 < sw ? c0 + 1 : c0, wx = xw[x], ix = 256 - wx;
+                                    int p00 = src[a0 + c0], p01 = src[a0 + c1], p10 = src[a1 + c0], p11 = src[a1 + c1];
+                                    // two channels at a time: (alpha, green) and (red, blue)
+                                    int tAG = ((((p00 >> 8) & 0xFF00FF) * ix + ((p01 >> 8) & 0xFF00FF) * wx) >> 8) & 0xFF00FF;
+                                    int tRB = (((p00 & 0xFF00FF) * ix + (p01 & 0xFF00FF) * wx) >> 8) & 0xFF00FF;
+                                    int bAG = ((((p10 >> 8) & 0xFF00FF) * ix + ((p11 >> 8) & 0xFF00FF) * wx) >> 8) & 0xFF00FF;
+                                    int bRB = (((p10 & 0xFF00FF) * ix + (p11 & 0xFF00FF) * wx) >> 8) & 0xFF00FF;
+                                    int ag = ((tAG * iy + bAG * wy) >> 8) & 0xFF00FF;
+                                    int rb = ((tRB * iy + bRB * wy) >> 8) & 0xFF00FF;
+                                    dst[o + x] = (ag << 8) | rb;
+                                }
+                            }
+                        }
+                        catch { }
+                        finally { done.Signal(); }
+                    });
+                }
+                done.Wait();
+            }
+            var dd = d.LockBits(new Rectangle(0, 0, dw, dh), System.Drawing.Imaging.ImageLockMode.WriteOnly, fmt);
+            try { for (int y = 0; y < dh; y++) System.Runtime.InteropServices.Marshal.Copy(dst, y * dw, dd.Scan0 + y * dd.Stride, dw); }
+            finally { d.UnlockBits(dd); }
+        }        static Bitmap soft;
+
+        // Makes a (premultiplied) bitmap fainter: every channel times k. Fast on the small soft layer.
+        static void Fade(Bitmap b, float k)
+        {
+            var data = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), System.Drawing.Imaging.ImageLockMode.ReadWrite, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            try
+            {
+                int n = data.Stride * b.Height;
+                var buf = new byte[n];
+                System.Runtime.InteropServices.Marshal.Copy(data.Scan0, buf, 0, n);
+                int m = (int)(k * 256);
+                for (int i = 0; i < n; i++) buf[i] = (byte)((buf[i] * m) >> 8);
+                System.Runtime.InteropServices.Marshal.Copy(buf, 0, data.Scan0, n);
+            }
+            finally { b.UnlockBits(data); }
+        }
+
+        static void Stars(Graphics g, Size size, float power)
+        {
+            if (sx == null)
+            {
+                var r = new Random(7); int n = 260;
+                sx = new float[n]; sy = new float[n]; sz = new float[n]; sph = new float[n]; sl = new float[n];
+                for (int i = 0; i < n; i++)
+                {
+                    sx[i] = (float)r.NextDouble(); sy[i] = (float)r.NextDouble(); sph[i] = (float)(r.NextDouble() * 6.28);
+                    sl[i] = r.Next(3); sz[i] = .6f + (float)Math.Pow(r.NextDouble(), 4) * 1.8f;
+                }
+            }
+            float W = size.Width, H = size.Height, pw = power * Power;
+            using (var b = new SolidBrush(Color.White))
+                for (int i = 0; i < sx.Length; i++)
+                {
+                    float sp = .004f + sl[i] * .007f;                           // nearer stars drift faster
+                    float x = (float)((sx[i] - t * sp) % 1.0); if (x < 0) x += 1;
+                    float y = (float)((sy[i] + t * sp * .25) % 1.0);
+                    float tw = .55f + .45f * (float)Math.Sin(t * (1.1 + sl[i] * .5) + sph[i]);
+                    float a = (.3f + .25f * sl[i]) * tw * pw, d = sz[i] * (1 + sl[i] * .35f);
+                    bool blue = (i % 4) == 0;
+                    if (d > 1.9f) { b.Color = Color.FromArgb(A(a * .22f), 200, 215, 255); g.FillEllipse(b, x * W - d * 2, y * H - d * 2, d * 4, d * 4); }
+                    b.Color = Color.FromArgb(A(a), blue ? 200 : 255, blue ? 218 : 248, 255);
+                    g.FillEllipse(b, x * W - d / 2, y * H - d / 2, d, d);
+                }
+        }
+
+        static void GalaxyFrame(Graphics g, Size size)
+        {
+            int key = Ui.Accent.ToArgb();
+            if (galaxy == null || galaxyFor != key) { if (galaxy != null) galaxy.Dispose(); galaxy = Logo.GalaxyArt(640, Ui.Accent); galaxyFor = key; }
+            float side = Math.Max(size.Width, size.Height) * 1.35f * (1 + .03f * (float)Math.Sin(t * .2));
+            var st = g.Save();
+            g.TranslateTransform(size.Width * .55f, size.Height * .5f);
+            g.RotateTransform((float)(t * 1.2 % 360));
+            g.DrawImage(galaxy, new Rectangle((int)(-side / 2), (int)(-side / 2), (int)side, (int)side), 0, 0, galaxy.Width, galaxy.Height, GraphicsUnit.Pixel);
+            g.Restore(st);
+        }
+
+        static void Nebula(Graphics g, Size size)
+        {
+            float W = size.Width, H = size.Height, M = Math.Max(W, H);
+            Color[] cols = { Ui.Accent, Color.FromArgb(95, 60, 210), Color.FromArgb(30, 95, 200), Color.FromArgb(205, 60, 165), Ui.Mix(Ui.Accent, Color.FromArgb(40, 220, 200), .5), Color.FromArgb(60, 40, 150) };
+            for (int i = 0; i < cols.Length; i++)
+            {
+                float x = W * (.5f + .42f * (float)Math.Sin(t * .07 * (1 + i * .35) + i * 1.3));
+                float y = H * (.5f + .4f * (float)Math.Cos(t * .055 * (1 + i * .3) + i * 1.9));
+                float rad = M * (.32f + .08f * (float)Math.Sin(t * .11 + i));
+                using (var gp = new System.Drawing.Drawing2D.GraphicsPath())
+                {
+                    gp.AddEllipse(x - rad, y - rad, rad * 2, rad * 2);
+                    using (var pb = new System.Drawing.Drawing2D.PathGradientBrush(gp) { CenterColor = Color.FromArgb(A(.32f * Power), cols[i]), SurroundColors = new[] { Color.FromArgb(0, cols[i]) } })
+                        g.FillPath(pb, gp);
+                }
+            }
+        }
+
+        static void Aurora(Graphics g, Size size)
+        {
+            float W = size.Width, H = size.Height;
+            Color[] cols = { Color.FromArgb(40, 230, 170), Ui.Accent, Color.FromArgb(140, 80, 255) };
+            for (int i = 0; i < cols.Length; i++)
+            {
+                float baseY = H * (.42f + .14f * i), amp = H * .07f, tall = H * (.28f + .06f * i);
+                var top = new List<PointF>();
+                for (float x = -20; x <= W + 20; x += 18)
+                    top.Add(new PointF(x, baseY + amp * (float)Math.Sin(x * .0055 + t * .45 * (1 + i * .3) + i * 2) + amp * .5f * (float)Math.Sin(x * .013 - t * .3 + i)));
+                var poly = new List<PointF>(top);
+                for (int k = top.Count - 1; k >= 0; k--) poly.Add(new PointF(top[k].X, top[k].Y - tall));
+                using (var br = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(0, baseY - tall - amp * 2, W, tall + amp * 4),
+                           Color.FromArgb(0, cols[i]), Color.FromArgb(A(.42f * Power), cols[i]), 90f))
+                    g.FillPolygon(br, poly.ToArray());
+                using (var pen = new Pen(Color.FromArgb(A(.5f * Power), Ui.Mix(cols[i], Color.White, .4)), 2f)) g.DrawCurve(pen, top.ToArray());
+            }
+        }
+
+        static void Fireflies(Graphics g, Size size)
+        {
+            if (fx == null)
+            {
+                var r = new Random(11); int n = 70;
+                fx = new float[n]; fph = new float[n]; fsp = new float[n];
+                for (int i = 0; i < n; i++) { fx[i] = (float)r.NextDouble(); fph[i] = (float)r.NextDouble(); fsp[i] = .02f + (float)r.NextDouble() * .04f; }
+            }
+            float W = size.Width, H = size.Height;
+            var warm = Ui.Mix(Ui.Accent, Color.FromArgb(255, 214, 120), .55);
+            using (var b = new SolidBrush(warm))
+                for (int i = 0; i < fx.Length; i++)
+                {
+                    double life = (fph[i] + t * fsp[i]) % 1.0;
+                    float y = (float)(1.05 - life * 1.1) * H;
+                    float x = (fx[i] + .03f * (float)Math.Sin(t * .8 + i)) * W;
+                    float a = (float)Math.Sin(life * Math.PI) * (.55f + .45f * (float)Math.Sin(t * 2.3 + i * 1.7)) * Power;
+                    float d = 3 + (i % 3);
+                    b.Color = Color.FromArgb(A(a * .18f), warm); g.FillEllipse(b, x - d * 3, y - d * 3, d * 6, d * 6);
+                    b.Color = Color.FromArgb(A(a * .35f), warm); g.FillEllipse(b, x - d * 1.6f, y - d * 1.6f, d * 3.2f, d * 3.2f);
+                    b.Color = Color.FromArgb(A(a), Ui.Mix(warm, Color.White, .6)); g.FillEllipse(b, x - d / 2, y - d / 2, d, d);
+                }
+        }
+
+        static void PictureFrame(Graphics g, Size size, double dt)
+        {
+            if (pic == null) return;
+            {
+                if (picFrames > 1)
+                {
+                    // animated GIF: step its frames at their own pace (times the speed setting), scaled to cover the window.
+                    // Each frame is decoded once and kept (decoding a GIF frame every time was slow).
+                    picClock += dt * 1000 * SpeedMul;
+                    while (picClock >= picDelays[picIndex]) { picClock -= picDelays[picIndex]; picIndex = (picIndex + 1) % picFrames; }
+                    if (picCache == null || picCache.Length != picFrames) picCache = new Bitmap[picFrames];
+                    var fr = picCache[picIndex];
+                    if (fr == null)
+                    {
+                        try { pic.SelectActiveFrame(System.Drawing.Imaging.FrameDimension.Time, picIndex); } catch { }
+                        // each frame is kept about 1100 px across: big GIFs made smaller, small ones (like Wallpaper Engine's
+                        // 250 px previews) enlarged once with the best smoothing, which also hides their GIF speckle
+                        float k = 1100f / Math.Max(pic.Width, pic.Height);
+                        if (k > 1f) k = Math.Min(k, 4.4f);
+                        // all frames together stay under about 160 MB
+                        k = Math.Min(k, (float)Math.Sqrt(40e6 / Math.Max(1, picFrames) / Math.Max(1.0, (double)pic.Width * pic.Height)));
+                        fr = new Bitmap(Math.Max(1, (int)(pic.Width * k)), Math.Max(1, (int)(pic.Height * k)), System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                        using (var fg = Graphics.FromImage(fr))
+                        {
+                            fg.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            fg.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                            if (Math.Max(pic.Width, pic.Height) < 500)
+                            {
+                                // a small GIF's speckle (it has only 256 colors) turns into blocks when enlarged: average it away
+                                // first by shrinking a little, then enlarge smoothly
+                                using (var tmp = new Bitmap(Math.Max(1, pic.Width * 3 / 5), Math.Max(1, pic.Height * 3 / 5), System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+                                {
+                                    using (var tg = Graphics.FromImage(tmp)) { tg.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear; tg.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality; tg.DrawImage(pic, 0, 0, tmp.Width, tmp.Height); }
+                                    using (var ia = new System.Drawing.Imaging.ImageAttributes())
+                                    {
+                                        ia.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);   // no dark edge
+                                        fg.DrawImage(tmp, new Rectangle(0, 0, fr.Width, fr.Height), 0, 0, tmp.Width, tmp.Height, GraphicsUnit.Pixel, ia);
+                                    }
+                                }
+                            }
+                            else fg.DrawImage(pic, 0, 0, fr.Width, fr.Height);
+                        }
+                        picCache[picIndex] = fr;
+                    }
+                    g.DrawImage(fr, Cover(fr.Size, size, 1f, 0, 0), 0, 0, fr.Width, fr.Height, GraphicsUnit.Pixel);
+                    return;
+                }
+                // a still picture drifts and zooms very slowly (made window-sized once, then only moved)
+                if (picCover == null || picCoverFor != size || picCoverPower != Power)
+                {
+                    if (picCover != null) picCover.Dispose();
+                    var r = Cover(pic.Size, size, 1.12f, 0, 0);
+                    picCover = new Bitmap(r.Width, r.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                    using (var pg = Graphics.FromImage(picCover)) { pg.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic; pg.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality; pg.DrawImage(pic, 0, 0, r.Width, r.Height); }
+                    if (Power < 1f) Fade(picCover, Power);   // the strength, baked in once
+                    picCoverFor = size; picCoverPower = Power;
+                }
+                float ox = (picCover.Width - size.Width) * (.5f + .5f * (float)Math.Sin(t * .05)), oy = (picCover.Height - size.Height) * (.5f + .5f * (float)Math.Cos(t * .04));
+                g.DrawImage(picCover, new Rectangle(0, 0, size.Width, size.Height), ox, oy, size.Width, size.Height, GraphicsUnit.Pixel);
+            }
+        }
+        static Bitmap[] picCache;
+        static float picCoverPower;
+        // The rectangle that fills the whole area with the picture, keeping its shape.
+        static Rectangle Cover(Size img, Size area, float extra, float dx, float dy)
+        {
+            float s = Math.Max(area.Width / (float)Math.Max(1, img.Width), area.Height / (float)Math.Max(1, img.Height)) * extra;
+            int w = (int)Math.Ceiling(img.Width * s), h = (int)Math.Ceiling(img.Height * s);
+            return new Rectangle((area.Width - w) / 2 + (int)dx, (area.Height - h) / 2 + (int)dy, w, h);
+        }
+
+        // Paints this control's piece of the frame over its normal color. False when there is nothing to paint.
+        public static bool PaintOn(Graphics g, Control c, Color back)
+        {
+            if (!On || Frame == null || Root == null || c.IsDisposed || !c.IsHandleCreated) return false;
+            Point p;
+            try { p = c == Root ? Point.Empty : Root.PointToClient(c.PointToScreen(Point.Empty)); } catch { return false; }
+            g.Clear(back);
+            // only the part being repainted (a see-through label asks its parent for just its own small piece)
+            var vb = g.VisibleClipBounds;
+            var r = Rectangle.Intersect(Rectangle.FromLTRB((int)Math.Floor(vb.Left), (int)Math.Floor(vb.Top), (int)Math.Ceiling(vb.Right), (int)Math.Ceiling(vb.Bottom)), new Rectangle(0, 0, c.Width, c.Height));
+            r.Intersect(new Rectangle(-p.X, -p.Y, Frame.Width, Frame.Height));
+            if (r.Width <= 0 || r.Height <= 0) return true;
+            var im = g.InterpolationMode; var po = g.PixelOffsetMode; var cq = g.CompositingQuality;
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+            g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;
+            g.DrawImage(Frame, r, new Rectangle(p.X + r.X, p.Y + r.Y, r.Width, r.Height), GraphicsUnit.Pixel);
+            // a veil of the normal color on top keeps text easy to read (thicker behind the pages than the sidebar)
+            bool side = back.ToArgb() == Ui.Sidebar.ToArgb() || back.ToArgb() == Ui.Canvas.ToArgb();
+            int veil = side ? (Strength == 0 ? 150 : Strength == 2 ? 60 : 100) : (Strength == 0 ? 205 : Strength == 2 ? 135 : 172);
+            if (Style == 1 || Style == 5) veil = veil * 2 / 5;          // sparse dots don't get in the way of text
+            else if (Style == 4) veil = veil * 3 / 4;
+            using (var vb2 = new SolidBrush(Color.FromArgb(veil, back))) g.FillRectangle(vb2, r);
+            g.InterpolationMode = im; g.PixelOffsetMode = po; g.CompositingQuality = cq;
+            return true;
+        }
+
+        // The color really showing behind a control (see-through parents are skipped).
+        // The pages and the tab bar: they sit on the page card, so see-through ones show the card's color, not the window's.
+        public static readonly HashSet<Control> Cards = new HashSet<Control>();
+
+        public static Color BackOf(Control c)
+        {
+            var p = c.Parent;
+            while (p != null && p.BackColor.A < 255) { if (Cards.Contains(p)) return Ui.Page; p = p.Parent; }
+            return p != null ? p.BackColor : Ui.Page;
+        }
+
+        // Fills a control's background: its piece of the moving background when it sits on the page, window or sidebar, else the plain color.
+        public static void Under(Graphics g, Control c)
+        {
+            var back = BackOf(c);
+            int a = back.ToArgb();
+            bool side = a == Ui.Sidebar.ToArgb(), page = a == Ui.Page.ToArgb() || a == Ui.Canvas.ToArgb();
+            if (((side && On) || (page && InPages)) && PaintOn(g, c, back)) return;
+            g.Clear(back);
+        }
+
+        // Turns double buffering on for a control that repaints every frame (no flicker).
+        public static void Buffer(Control c)
+        {
+            try { typeof(Control).GetProperty("DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(c, true, null); } catch { }
+        }
+    }
+
     // ------------------------------------------------------------------ Icon in the Windows colour
     // The taskbar, tray, Start menu and desktop icon use the accent colour of the Windows user who runs GearDeck
     // (Settings > Personalization > Colors). Each user gets their own icon file in their own app folder.
@@ -7901,7 +8607,8 @@ namespace MouseSettingsApp
                 var c = WindowsAccent();
                 // Explorer won't show icons from the settings folder, so it goes next to the app (per user too).
                 string dir = Installer.IsInstalled ? Store.InstallDir : Store.AppDir;
-                string path = Path.Combine(dir, "icon-" + (c.ToArgb() & 0xFFFFFF).ToString("x6") + ".ico");
+                // "ax" = the galaxy logo, so an icon cached with the old gear logo is made again
+                string path = Path.Combine(dir, "icon-ax-" + (c.ToArgb() & 0xFFFFFF).ToString("x6") + ".ico");
                 if (!File.Exists(path))
                 {
                     string tmp = path + ".tmp";
@@ -8239,17 +8946,32 @@ namespace MouseSettingsApp
         static string OptionsFile { get { return Path.Combine(DataDir, "options.txt"); } }
         // Installed for this user only (anyone can change these files), or, with "start as admin" on, in Program Files
         // (only admins can change them), so starting GearDeck as admin can't be used to run changed code as admin.
-        public static readonly string UserInstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "GearDeck");
-        public static readonly string AdminDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GearDeck");
+        public const string AppName = "Axiontune", OldName = "GearDeck";
+        public static readonly string UserInstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", AppName);
+        public static readonly string AdminDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), AppName);
+        // Where copies from before the rename to Axiontune were installed (moved to the new folders on first start).
+        public static readonly string OldUserInstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", OldName);
+        public static readonly string OldAdminDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), OldName);
+        // The app's files in a folder are named Axiontune.*, or GearDeck.* in a folder that only has those (the maker's
+        // folder, which publishes under the old names, or a copy that hasn't moved yet).
+        public static string NameIn(string dir)
+        {
+            try { return File.Exists(Path.Combine(dir, OldName + ".cs")) && !File.Exists(Path.Combine(dir, AppName + ".cs")) ? OldName : AppName; }
+            catch { return AppName; }
+        }
+        public static string CodeIn(string dir) { return Path.Combine(dir, NameIn(dir) + ".cs"); }
+        public static string LauncherIn(string dir) { return Path.Combine(dir, NameIn(dir) + ".ps1"); }
+        // An app file (by its Axiontune name) as it is named in that folder.
+        public static string FileIn(string dir, string f) { return Path.Combine(dir, f.StartsWith(AppName + ".") ? NameIn(dir) + f.Substring(AppName.Length) : f); }
         public static bool ForceUserMode;   // while "start as admin" is being turned off
         public static bool AdminMode { get { return !ForceUserMode && File.Exists(Path.Combine(AdminDir, LauncherName)); } }
         public static string InstallDir { get { return AdminMode ? AdminDir : UserInstallDir; } }
         public static string InstalledLauncher { get { return Path.Combine(InstallDir, LauncherName); } }
-        public static string InstalledLauncherLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "GearDeck.lnk"); } }
-        public const string LauncherName = "GearDeck.ps1";
+        public static string InstalledLauncherLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName + ".lnk"); } }
+        public const string LauncherName = AppName + ".ps1";
         // Before version 1.5 the files were called MouseSettings.* and lived in this folder.
         public static readonly string OldInstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Mouse Settings");
-        public static readonly string[] AppFiles = { LauncherName, "GearDeck.cs", "app.ico" };
+        public static readonly string[] AppFiles = { LauncherName, AppName + ".cs", "app.ico" };
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
         // Folder the app was started from (passed in by the launcher script).
@@ -8421,7 +9143,7 @@ namespace MouseSettingsApp
         public static int RestoreBackup(string text)
         {
             var lines = text.Replace("\r\n", "\n").TrimStart((char)0xFEFF).Split('\n');
-            if (lines.Length == 0 || lines[0].Trim() != BackupHeader) throw new InvalidDataException("This file isn't a GearDeck settings backup.");
+            if (lines.Length == 0 || lines[0].Trim() != BackupHeader) throw new InvalidDataException("This file isn't a Axiontune settings backup.");
             var files = new Dictionary<string, List<string>>();
             List<string> cur = null;
             foreach (var l in lines.Skip(1))
@@ -8483,10 +9205,31 @@ namespace MouseSettingsApp
         {
             get
             {
-                if (AdminMode) { try { return File.Exists(AdminPublishFile) ? File.ReadAllText(AdminPublishFile).Trim() : ""; } catch { return ""; } }
-                string v; return ReadOptions().TryGetValue("publishdir", out v) ? v.Trim() : "";
+                if (AdminMode)
+                {
+                    try
+                    {
+                        string a = File.Exists(AdminPublishFile) ? File.ReadAllText(AdminPublishFile).Trim() : "";
+                        string m = MovedPublishDir(a);
+                        if (m != a) try { File.WriteAllText(AdminPublishFile, m); } catch { }
+                        return m;
+                    }
+                    catch { return ""; }
+                }
+                string v; return ReadOptions().TryGetValue("publishdir", out v) ? MovedPublishDir(v.Trim()) : "";
             }
             set { if (AdminMode) return; var d = ReadOptions(); d["publishdir"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
+        // The maker's folder was renamed from GearDeck to Axiontune: follow it to the folder next to it with the new name.
+        static string MovedPublishDir(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || Directory.Exists(dir)) return dir;
+                string alt = Path.Combine(Path.GetDirectoryName(dir.TrimEnd('\\')), AppName);
+                return Updater.IsPublishFolder(alt) ? alt : dir;
+            }
+            catch { return dir; }
         }
         public static string UserPublishDir { get { try { string v; return ReadOptions().TryGetValue("publishdir", out v) ? v.Trim() : ""; } catch { return ""; } } }
         // The version whose "what's new" was already shown.
@@ -8510,6 +9253,26 @@ namespace MouseSettingsApp
         public static bool NavRight { get { return GetInt("navright") == 1; } set { SetInt("navright", value ? 1 : 0); } }
         public static bool NavCompact { get { return GetInt("navcompact") == 1; } set { SetInt("navcompact", value ? 1 : 0); } }
         public static int NavHidden { get { return GetInt("navhide") & 127; } set { SetInt("navhide", value & 127); } }
+        // Look tab: font (0 Clean = Segoe UI, 1 Gamer = Bahnschrift), corners (0 angled, 1 square, 2 extra round, 3 rounded;
+        // before 2.0 the 0 meant rounded, so everyone on the old default gets the new angled look),
+        // app size (0 = 100%, 1 = 90%, 2 = 115%, 3 = 130%).
+        public static int UiFont { get { return GetInt("uifont"); } set { SetInt("uifont", value); } }
+        public static int Corners { get { return GetInt("corners"); } set { SetInt("corners", value); } }
+        public static int UiSize { get { return GetInt("uisize"); } set { SetInt("uisize", value); } }
+        // Background tab: style (0 off), where (0 sidebar, 1 whole window), speed and strength (0-2, 1 = middle),
+        // keep moving when GearDeck isn't in front, and the picture or GIF for the Your picture style.
+        public static int BgStyle { get { return GetInt("bgstyle"); } set { SetInt("bgstyle", value); } }
+        public static int BgArea { get { return GetInt("bgarea"); } set { SetInt("bgarea", value); } }
+        // Moving background frame rate: 0 = 20, 1 = 30 (default), 2 = 45, 3 = 60 frames a second.
+        public static int BgFps { get { int v = GetInt("bgfps"); return v == 0 ? 1 : Math.Min(3, v - 1); } set { SetInt("bgfps", value + 1); } }
+        public static int BgSpeed { get { int v = GetInt("bgspeed"); return v == 0 ? 1 : v - 1; } set { SetInt("bgspeed", value + 1); } }
+        public static int BgStrength { get { int v = GetInt("bgstrength"); return v == 0 ? 1 : v - 1; } set { SetInt("bgstrength", value + 1); } }
+        public static bool BgAlways { get { return GetInt("bgalways") == 1; } set { SetInt("bgalways", value ? 1 : 0); } }
+        public static string BgImage
+        {
+            get { string v; return ReadOptions().TryGetValue("bgimage", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["bgimage"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
         // Apps tab: 0 = normal use, 1 = gaming, 2 = gaming only while a game is open. AppPicks: the apps to slow down ("" = the usual ones).
         // Browsers GearDeck has switched to gaming settings (keys, comma separated), so Normal use only undoes its own changes.
         public static string BrowserDone
@@ -8562,29 +9325,32 @@ namespace MouseSettingsApp
 
         // A GearDeck shortcut in the Startup folder, so Task Manager and Settings > Startup show GearDeck with its own
         // name and icon (a Run entry showed up as "Windows PowerShell"). Older versions used the Run entry: it's removed.
-        public static string StartupLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "GearDeck.lnk"); } }
+        public static string StartupLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), AppName + ".lnk"); } }
+        public static string OldStartupLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), OldName + ".lnk"); } }
         public static bool StartWithWindows
         {
             get
             {
                 if (AdminMode) return AdminStart.LogonEnabled();
-                if (File.Exists(StartupLink)) return true;
+                if (File.Exists(StartupLink) || File.Exists(OldStartupLink)) return true;
                 using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
-                    return k != null && (k.GetValue("GearDeck") != null || k.GetValue("MouseSettings") != null);
+                    return k != null && (k.GetValue(AppName) != null || k.GetValue(OldName) != null || k.GetValue("MouseSettings") != null);
             }
             set
             {
                 // Started as admin: GearDeck's Windows task starts it when you sign in (no Startup shortcut).
                 if (AdminMode)
                 {
-                    if (!AdminStart.SetLogon(value)) throw new InvalidOperationException("Windows didn't change GearDeck's start task.");
+                    if (!AdminStart.SetLogon(value)) throw new InvalidOperationException("Windows didn't change Axiontune's start task.");
                     if (File.Exists(StartupLink)) File.Delete(StartupLink);
                 }
                 else if (value) Installer.MakeShortcut(StartupLink, "tray");
                 else if (File.Exists(StartupLink)) File.Delete(StartupLink);
+                if (File.Exists(OldStartupLink)) File.Delete(OldStartupLink);
                 using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
                 {
-                    k.DeleteValue("GearDeck", false);
+                    k.DeleteValue(AppName, false);
+                    k.DeleteValue(OldName, false);
                     k.DeleteValue("MouseSettings", false);
                 }
             }
@@ -8597,7 +9363,8 @@ namespace MouseSettingsApp
     // taking it away asks once.
     static class AdminStart
     {
-        public const string TaskName = "GearDeck", OpenTaskName = "GearDeck Open";
+        public const string TaskName = Store.AppName, OpenTaskName = Store.AppName + " Open";
+        public const string OldTaskName = Store.OldName, OldOpenTaskName = Store.OldName + " Open";
         public const string FromTaskArg = "fromtask";
         public static string Schtasks { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe"); } }
 
@@ -8631,15 +9398,48 @@ namespace MouseSettingsApp
 
         public static bool TaskExists(string name) { return Run("/query /tn \"" + name + "\"") == 0; }
         public static bool RunTask(string name) { return Run("/run /tn \"" + name + "\"") == 0; }
-        public static bool LogonEnabled()
+        public static bool LogonEnabled() { return LogonEnabled(TaskName); }
+        public static bool LogonEnabled(string task)
         {
             string xml;
-            if (Run("/query /tn \"" + TaskName + "\" /xml", out xml) != 0) return false;
+            if (Run("/query /tn \"" + task + "\" /xml", out xml) != 0) return false;
             var m = Regex.Match(xml, @"<Settings>[\s\S]*?</Settings>");
             return m.Success && !Regex.IsMatch(m.Value, @"<Enabled>\s*false\s*</Enabled>", RegexOptions.IgnoreCase);
         }
         public static bool SetLogon(bool on) { return Run("/change /tn \"" + TaskName + "\" " + (on ? "/enable" : "/disable")) == 0; }
-        public static void DeleteTasks() { Run("/delete /tn \"" + TaskName + "\" /f"); Run("/delete /tn \"" + OpenTaskName + "\" /f"); }
+        public static void DeleteTasks() { Run("/delete /tn \"" + TaskName + "\" /f"); Run("/delete /tn \"" + OpenTaskName + "\" /f"); DeleteOldTasks(); }
+        public static void DeleteOldTasks() { Run("/delete /tn \"" + OldTaskName + "\" /f"); Run("/delete /tn \"" + OldOpenTaskName + "\" /f"); }
+
+        // Started as admin from the old Program Files\GearDeck folder: copies the app into Program Files\Axiontune with the
+        // new file names, makes the Axiontune tasks (sign-in start kept as it was), then removes the GearDeck tasks.
+        // Nothing old is removed until the new copy and its tasks are in place. True when done.
+        public static bool MoveToNewName()
+        {
+            try
+            {
+                string from = Store.OldAdminDir, to = Store.AdminDir;
+                if (!File.Exists(Store.CodeIn(from)) || !IsAdmin) return false;
+                bool logon = TaskExists(OldTaskName) ? LogonEnabled(OldTaskName) : LogonEnabled(TaskName);
+                Directory.CreateDirectory(to);
+                File.Copy(Store.CodeIn(from), Path.Combine(to, Store.AppName + ".cs"), true);
+                File.Copy(Store.LauncherIn(from), Path.Combine(to, Store.LauncherName), true);
+                foreach (var f in Directory.GetFiles(from))
+                {
+                    string n = Path.GetFileName(f);
+                    if (n.Equals("app.ico", StringComparison.OrdinalIgnoreCase) || n.Equals("publishdir.txt", StringComparison.OrdinalIgnoreCase) || n.StartsWith("icon-", StringComparison.OrdinalIgnoreCase))
+                        File.Copy(f, Path.Combine(to, n), true);
+                }
+                string sid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+                if (!MakeTask(OpenTaskName, TaskXml(sid, false, true, null)) || !MakeTask(TaskName, TaskXml(sid, true, logon, "tray")))
+                {
+                    try { File.Delete(Path.Combine(to, Store.LauncherName)); } catch { }   // stay on the old copy
+                    return false;
+                }
+                DeleteOldTasks();
+                return true;
+            }
+            catch { return false; }
+        }
 
         // Opens a web page or Windows page as you, not as admin (a browser shouldn't run with admin rights).
         public static void OpenAsUser(string uri)
@@ -8655,7 +9455,7 @@ namespace MouseSettingsApp
             string args = Store.LaunchArgs(Path.Combine(Store.AdminDir, Store.LauncherName), (extra == null ? "" : extra + " ") + FromTaskArg);
             return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
                 "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
-                "<RegistrationInfo><Author>GearDeck</Author><Description>Starts GearDeck with admin rights, so changing settings doesn't ask every time. Remove it on GearDeck's App page.</Description></RegistrationInfo>\r\n" +
+                "<RegistrationInfo><Author>Axiontune</Author><Description>Starts Axiontune with admin rights, so changing settings doesn't ask every time. Remove it on Axiontune's App page.</Description></RegistrationInfo>\r\n" +
                 "<Triggers>" + (logon ? "<LogonTrigger><Enabled>true</Enabled><UserId>" + x(sid) + "</UserId><Delay>PT5S</Delay></LogonTrigger>" : "") + "</Triggers>\r\n" +
                 "<Principals><Principal id=\"Author\"><UserId>" + x(sid) + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
                 "<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
@@ -8717,13 +9517,13 @@ namespace MouseSettingsApp
                 string src, sid, startup, publish;
                 if (!d.TryGetValue("src", out src) || !d.TryGetValue("sid", out sid) || !Regex.IsMatch(sid, @"^S-1-5-21(-\d+)+$")) return 2;
                 d.TryGetValue("startup", out startup); d.TryGetValue("publish", out publish);
-                if (!File.Exists(Path.Combine(src, "GearDeck.cs")) || !File.Exists(Path.Combine(src, Store.LauncherName))) return 3;
+                if (!File.Exists(Store.CodeIn(src)) || !File.Exists(Store.LauncherIn(src))) return 3;
                 Directory.CreateDirectory(Store.AdminDir);
                 foreach (var f in Store.AppFiles)
-                    if (File.Exists(Path.Combine(src, f))) File.Copy(Path.Combine(src, f), Path.Combine(Store.AdminDir, f), true);
+                    if (File.Exists(Store.FileIn(src, f))) File.Copy(Store.FileIn(src, f), Path.Combine(Store.AdminDir, f), true);
                 foreach (var ico in Directory.GetFiles(src, "icon-*.ico")) File.Copy(ico, Path.Combine(Store.AdminDir, Path.GetFileName(ico)), true);
                 string pubFile = Path.Combine(Store.AdminDir, "publishdir.txt");
-                if (!string.IsNullOrEmpty(publish) && File.Exists(Path.Combine(publish, "Publish-GearDeck.ps1"))) File.WriteAllText(pubFile, publish);
+                if (!string.IsNullOrEmpty(publish) && Updater.IsPublishFolder(publish)) File.WriteAllText(pubFile, publish);
                 else if (File.Exists(pubFile)) File.Delete(pubFile);
                 bool ok = MakeTask(OpenTaskName, TaskXml(sid, false, true, null))
                        && MakeTask(TaskName, TaskXml(sid, true, startup == "1", "tray"));
@@ -8736,10 +9536,18 @@ namespace MouseSettingsApp
     // ------------------------------------------------------------------ Install / remove
     static class Installer
     {
-        static string StartMenuLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "GearDeck.lnk"); } }
-        static string DesktopLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "GearDeck.lnk"); } }
-        // Shortcuts from before the app was renamed.
-        static string[] OldLinks { get { return new[] { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Mouse Settings.lnk"), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Mouse Settings.lnk") }; } }
+        static string StartMenuLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), Store.AppName + ".lnk"); } }
+        static string DesktopLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Store.AppName + ".lnk"); } }
+        static string OldDesktopLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Store.OldName + ".lnk"); } }
+        // Shortcuts from before the app was renamed (Mouse Settings, then GearDeck).
+        static string[] OldLinks
+        {
+            get
+            {
+                return new[] { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Mouse Settings.lnk"), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Mouse Settings.lnk"),
+                               Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), Store.OldName + ".lnk"), OldDesktopLink, Store.OldStartupLink };
+            }
+        }
 
         public static bool IsInstalled { get { return File.Exists(Store.InstalledLauncher); } }
 
@@ -8748,7 +9556,7 @@ namespace MouseSettingsApp
             Directory.CreateDirectory(Store.InstallDir);
             if (!Store.IsRunningInstalled)
                 foreach (var f in Store.AppFiles)
-                    File.Copy(Path.Combine(Store.AppDir, f), Path.Combine(Store.InstallDir, f), true);
+                    File.Copy(Store.FileIn(Store.AppDir, f), Path.Combine(Store.InstallDir, f), true);
             MakeShortcut(StartMenuLink);
             MakeShortcut(DesktopLink);
             foreach (var old in OldLinks) try { File.Delete(old); } catch { }
@@ -8766,7 +9574,7 @@ namespace MouseSettingsApp
         public static void RefreshShortcuts()
         {
             try { MakeShortcut(StartMenuLink); } catch { }
-            try { if (File.Exists(DesktopLink)) MakeShortcut(DesktopLink); } catch { }
+            try { if (File.Exists(DesktopLink) || File.Exists(OldDesktopLink)) MakeShortcut(DesktopLink); } catch { }
             foreach (var old in OldLinks) try { File.Delete(old); } catch { }
         }
 
@@ -8918,12 +9726,38 @@ namespace MouseSettingsApp
         {
             return new Rectangle((int)Math.Round(r.X * Zoom), (int)Math.Round(r.Y * Zoom), (int)Math.Round(r.Width * Zoom), (int)Math.Round(r.Height * Zoom));
         }
-        public static readonly Font Base = new Font("Segoe UI", 11F);
-        public static readonly Font Bold = new Font("Segoe UI", 11F, FontStyle.Bold);
-        public static readonly Font Small = new Font("Segoe UI", 9.5F);
-        public static readonly Font Title = new Font("Segoe UI", 18F, FontStyle.Bold);
-        public static readonly Font PageTitle = new Font("Segoe UI", 15F, FontStyle.Bold);
-        public static readonly Font Nav = new Font("Segoe UI", 12F, FontStyle.Bold);
+        // The app font, picked on the Look tab (used from the next start): Clean = Segoe UI, Gamer = Bahnschrift.
+        public static readonly string[] FontChoices = { "Segoe UI", "Bahnschrift" };
+        public static readonly string FontName = PickFont(false), SemiName = PickFont(true);
+        static string PickFont(bool semi)
+        {
+            int i = 0;
+            try { i = Store.UiFont; } catch { }
+            if (i <= 0 || i >= FontChoices.Length) return semi ? "Segoe UI Semibold" : "Segoe UI";
+            try { using (var ff = new FontFamily(FontChoices[i])) { } } catch { return semi ? "Segoe UI Semibold" : "Segoe UI"; }
+            if (!semi) return FontChoices[i];
+            try { using (var ff = new FontFamily(FontChoices[i] + " SemiBold")) return ff.Name; } catch { return FontChoices[i]; }
+        }
+        public static readonly Font Base = new Font(FontName, 11F);
+        public static readonly Font Bold = new Font(FontName, 11F, FontStyle.Bold);
+        public static readonly Font Small = new Font(FontName, 9.5F);
+        public static readonly Font Title = new Font(FontName, 18F, FontStyle.Bold);
+        public static readonly Font PageTitle = new Font(FontName, 15F, FontStyle.Bold);
+        public static readonly Font Nav = new Font(FontName, 12F, FontStyle.Bold);
+        // Corners: how round every rounded shape is (Look tab). 1 = normal.
+        public static float Corners = 1f;
+        // Saved numbers: 0 Angled (Axiontune's own shape, the default), 1 square, 2 extra round, 3 rounded.
+        public static readonly float[] CornerChoices = { 1f, 0.3f, 1.7f, 1f };
+        public static bool Angled = true;   // corners cut on a slant instead of rounded
+        public static void SetCorners(int saved)
+        {
+            if (saved < 0 || saved >= CornerChoices.Length) saved = 0;
+            Corners = CornerChoices[saved];
+            Angled = saved == 0;
+        }
+        // App size from the Look tab, on top of the window-size zoom. 1 = normal.
+        public static float SizeScale = 1f;
+        public static readonly float[] SizeChoices = { 1f, 0.9f, 1.15f, 1.3f };
         public static Color Accent = Color.FromArgb(37, 99, 235);
         public static Color AccentLight = Color.FromArgb(219, 234, 254);
         public static Color Muted = Color.FromArgb(95, 99, 110);
@@ -8932,6 +9766,8 @@ namespace MouseSettingsApp
         public static Color Border = Color.FromArgb(200, 205, 215);
 
         public static Color Sidebar = Color.FromArgb(15, 23, 42);
+        // The window behind the page card (the page itself is a raised card on it). Never exactly the sidebar color.
+        public static Color Canvas = Color.FromArgb(236, 239, 244);
         public static Color SidebarHover = Color.FromArgb(30, 41, 59);
         public static Color SidebarText = Color.FromArgb(203, 213, 225);
         public static Color SidebarTitle = Color.White;
@@ -8986,10 +9822,14 @@ namespace MouseSettingsApp
             Accent = i == CustomTheme ? Readable(Custom) : ThemeAccents[i];
             AccentLight = Mix(Accent, Page, Dark ? 0.72 : 0.85);
             Sidebar = i == CustomTheme ? Mix(Accent, Color.FromArgb(8, 8, 12), 0.9) : ThemeSidebars[i];
+            if (Galaxy) Sidebar = Mix(Accent, Color.FromArgb(6, 5, 17), 0.9);   // deep space, a hint of the app color
             bool light = Sidebar.GetBrightness() > 0.6f;
             SidebarHover = light ? Shade(Sidebar, 0.07) : Mix(Sidebar, Color.White, 0.08);
             SidebarText = light ? Color.FromArgb(51, 65, 85) : Color.FromArgb(203, 213, 225);
             SidebarTitle = light ? Color.FromArgb(15, 23, 42) : Color.White;
+            // Dark: the sidebar and the window around the card are one deep color, so the card stands out.
+            Canvas = Dark ? (light ? Color.FromArgb(9, 9, 12) : Sidebar) : Color.FromArgb(236, 239, 244);
+            Canvas = Color.FromArgb(Canvas.R, Canvas.G, Canvas.B < 255 ? Canvas.B + 1 : Canvas.B - 1);
         }
 
         public static Color Mix(Color a, Color b, double amount)
@@ -9002,7 +9842,10 @@ namespace MouseSettingsApp
         public static Color ButtonBorder = Color.FromArgb(226, 232, 240), Surface = Color.FromArgb(248, 250, 252), Input = Color.White;
         public static Color ToggleOff = Color.FromArgb(203, 213, 225), ToggleOffDisabled = Color.FromArgb(226, 232, 240);
         public static Color BodyText = Color.FromArgb(55, 65, 81), Danger = Color.FromArgb(185, 28, 28), GoodBg = Color.FromArgb(187, 247, 208);
-        public static readonly string[] ModeNames = { "Light", "Dark", "Match Windows" };
+        // Saved numbers: 0 Light, 1 Dark, 2 Match Windows, 3 Galaxy (dark with deep-space colors).
+        public static readonly string[] ModeNames = { "Light", "Dark", "Match Windows", "Galaxy" };
+        public const int GalaxyMode = 3;
+        public static bool Galaxy;
 
         public static bool WindowsIsDark()
         {
@@ -9014,16 +9857,26 @@ namespace MouseSettingsApp
             catch { return false; }
         }
 
-        public static bool ModeIsDark(int mode) { return mode == 1 || (mode == 2 && WindowsIsDark()); }
+        public static bool ModeIsDark(int mode) { return mode == 1 || mode == GalaxyMode || (mode == 2 && WindowsIsDark()); }
 
-        public static void ApplyMode(bool dark)
+        public static void ApplyMode(bool dark) { ApplyMode(dark, false); }
+        public static void ApplyMode(bool dark, bool galaxy)
         {
-            Dark = dark;
-            if (dark)
+            Dark = dark || galaxy;
+            Galaxy = galaxy;
+            if (galaxy)
             {
-                Page = Color.FromArgb(14, 14, 17); Text = Color.FromArgb(244, 244, 246); Muted = Color.FromArgb(150, 152, 162);
-                ButtonBg = Color.FromArgb(29, 29, 35); ButtonText = Color.FromArgb(240, 240, 244); ButtonBorder = Color.FromArgb(46, 46, 54);
-                Gray = Color.FromArgb(36, 36, 43); Border = Color.FromArgb(62, 62, 72); Surface = Color.FromArgb(21, 21, 26); Input = Color.FromArgb(23, 23, 28);
+                Page = Color.FromArgb(16, 14, 33); Text = Color.FromArgb(242, 240, 252); Muted = Color.FromArgb(152, 147, 182);
+                ButtonBg = Color.FromArgb(32, 28, 60); ButtonText = Color.FromArgb(238, 236, 252); ButtonBorder = Color.FromArgb(55, 48, 94);
+                Gray = Color.FromArgb(41, 36, 72); Border = Color.FromArgb(74, 66, 120); Surface = Color.FromArgb(23, 20, 45); Input = Color.FromArgb(26, 23, 51);
+                ToggleOff = Color.FromArgb(80, 74, 116); ToggleOffDisabled = Color.FromArgb(53, 49, 82);
+                BodyText = Color.FromArgb(215, 211, 234); Danger = Color.FromArgb(249, 113, 113); GoodBg = Color.FromArgb(23, 101, 53);
+            }
+            else if (dark)
+            {
+                Page = Color.FromArgb(19, 19, 24); Text = Color.FromArgb(244, 244, 246); Muted = Color.FromArgb(150, 152, 162);
+                ButtonBg = Color.FromArgb(32, 32, 40); ButtonText = Color.FromArgb(240, 240, 244); ButtonBorder = Color.FromArgb(51, 51, 61);
+                Gray = Color.FromArgb(41, 41, 50); Border = Color.FromArgb(67, 67, 79); Surface = Color.FromArgb(25, 25, 31); Input = Color.FromArgb(27, 27, 34);
                 ToggleOff = Color.FromArgb(75, 85, 99); ToggleOffDisabled = Color.FromArgb(55, 60, 72);
                 BodyText = Color.FromArgb(209, 213, 219); Danger = Color.FromArgb(248, 113, 113); GoodBg = Color.FromArgb(22, 101, 52);
             }
@@ -9035,7 +9888,7 @@ namespace MouseSettingsApp
                 ToggleOff = Color.FromArgb(203, 213, 225); ToggleOffDisabled = Color.FromArgb(226, 232, 240);
                 BodyText = Color.FromArgb(55, 65, 81); Danger = Color.FromArgb(185, 28, 28); GoodBg = Color.FromArgb(187, 247, 208);
             }
-            AccentLight = Mix(Accent, Page, dark ? 0.72 : 0.85);
+            AccentLight = Mix(Accent, Page, Dark ? 0.72 : 0.85);
         }
 
         // Colors in a fixed order, so a control's old color can be swapped for the same role's new color.
@@ -9099,7 +9952,9 @@ namespace MouseSettingsApp
 
         public static System.Drawing.Drawing2D.GraphicsPath Round(RectangleF r, float rad)
         {
+            if (Angled) return Chamfer(r, Math.Max(rad, 6f * Zoom), Math.Max(rad, 6f * Zoom));
             var p = new System.Drawing.Drawing2D.GraphicsPath();
+            rad = Math.Min(rad * Corners, Math.Min(r.Width, r.Height) / 2f);
             float d = Math.Max(1f, rad * 2);
             p.AddArc(r.X, r.Y, d, d, 180, 90);
             p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
@@ -9107,6 +9962,82 @@ namespace MouseSettingsApp
             p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
             p.CloseFigure();
             return p;
+        }
+
+        // Axiontune's shape: rounded, with the top-right corner cut on a slant (the slash in the logo).
+        // Angled look: every corner cut straight; the top-right and bottom-left cuts can be bigger (big = 0: all alike).
+        public static System.Drawing.Drawing2D.GraphicsPath Chamfer(RectangleF r, float c, float big)
+        {
+            float lim = Math.Min(r.Width, r.Height) / 2f;
+            c = Math.Max(0.5f, Math.Min(c, lim));
+            big = Math.Max(c, Math.Min(big, lim));
+            var p = new System.Drawing.Drawing2D.GraphicsPath();
+            p.AddPolygon(new[] {
+                new PointF(r.X + c, r.Y), new PointF(r.Right - big, r.Y), new PointF(r.Right, r.Y + big),
+                new PointF(r.Right, r.Bottom - c), new PointF(r.Right - c, r.Bottom), new PointF(r.X + big, r.Bottom),
+                new PointF(r.X, r.Bottom - big), new PointF(r.X, r.Y + c) });
+            return p;
+        }
+
+        public static System.Drawing.Drawing2D.GraphicsPath Cut(RectangleF r, float rad, float cut)
+        {
+            if (Angled) return Chamfer(r, Math.Max(rad * 0.6f, 4f * Zoom), Math.Max(cut * 1.3f, rad));
+            rad = Math.Min(rad * Corners, Math.Min(r.Width, r.Height) / 2f);
+            cut = Math.Min(cut, Math.Min(r.Width, r.Height) / 2f);
+            float d = Math.Max(1f, rad * 2);
+            var p = new System.Drawing.Drawing2D.GraphicsPath();
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddLine(r.X + rad, r.Y, r.Right - cut, r.Y);
+            p.AddLine(r.Right - cut, r.Y, r.Right, r.Y + cut);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        // The accent lit from above: a lighter top fading to a deeper bottom (or left to right when across).
+        public static System.Drawing.Drawing2D.LinearGradientBrush AccentBrush(RectangleF r, bool across, double lift)
+        {
+            var hi = Mix(Accent, Color.White, Math.Max(0, Math.Min(1, 0.2 + lift)));
+            var lo = Shade(Accent, Math.Max(0, 0.14 - lift));
+            var box = across ? new RectangleF(r.X - 1, r.Y, r.Width + 2, Math.Max(1, r.Height)) : new RectangleF(r.X, r.Y - 1, Math.Max(1, r.Width), r.Height + 2);
+            return new System.Drawing.Drawing2D.LinearGradientBrush(box, across ? lo : hi, across ? hi : lo, across ? 0f : 90f);
+        }
+
+        // A line of accent light that fades out at both ends.
+        public static void LightLine(Graphics g, float x0, float x1, float y, float thick, int alpha)
+        {
+            if (x1 - x0 < 2) return;
+            using (var b = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(x0 - 1, y, x1 - x0 + 2, thick), Color.Transparent, Color.Transparent, 0f))
+            {
+                var cb = new System.Drawing.Drawing2D.ColorBlend(3);
+                cb.Colors = new[] { Color.FromArgb(0, Accent), Color.FromArgb(alpha, Mix(Accent, Color.White, 0.25)), Color.FromArgb(0, Accent) };
+                cb.Positions = new[] { 0f, 0.5f, 1f };
+                b.InterpolationColors = cb;
+                g.FillRectangle(b, x0, y, x1 - x0, thick);
+            }
+        }
+
+        // Tooltips drawn in the app's colors with an accent edge (Windows draws them pale yellow or light gray).
+        public static ToolTip Tip()
+        {
+            var t = new ToolTip { OwnerDraw = true };
+            const TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.Left;
+            t.Popup += (s, e) =>
+            {
+                string text = t.GetToolTip(e.AssociatedControl) ?? "";
+                var sz = TextRenderer.MeasureText(text, Zf(Small), new Size(380, 2000), flags);
+                e.ToolTipSize = new Size(sz.Width + 22, sz.Height + 14);
+            };
+            t.Draw += (s, e) =>
+            {
+                var g = e.Graphics;
+                using (var b = new SolidBrush(Dark ? Mix(Input, Color.Black, 0.15) : Color.White)) g.FillRectangle(b, e.Bounds);
+                using (var pen = new Pen(Mix(Border, Accent, 0.45))) g.DrawRectangle(pen, 0, 0, e.Bounds.Width - 1, e.Bounds.Height - 1);
+                using (var b = new SolidBrush(Accent)) g.FillRectangle(b, 1, 1, 3, e.Bounds.Height - 2);
+                TextRenderer.DrawText(g, e.ToolTipText, Zf(Small), new Rectangle(12, 7, e.Bounds.Width - 18, e.Bounds.Height - 10), Text, flags);
+            };
+            return t;
         }
     }
 
@@ -9131,17 +10062,40 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             var back = BackColor;
-            if (Enabled && hover) back = Ui.Shade(back, pressed ? 0.16 : 0.07);
-            if (!Enabled) back = Ui.Mix(back, Parent != null ? Parent.BackColor : Ui.Page, 0.45);
+            var border = FlatAppearance.BorderColor;
+            int accent = Ui.Accent.ToArgb();
+            bool primary = back.ToArgb() == accent;                       // main action: lit accent fill
+            bool picked = !primary && border.ToArgb() == accent;         // the chosen one of a row of choices
             var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using (var path = Ui.Round(rect, Math.Min(10f, Height / 2f)))
+            float rad = Math.Min(10f, Height / 2f);
+            // Main and chosen buttons carry Axiontune's cut corner; the rest stay plain rounded.
+            using (var path = primary || picked ? Ui.Cut(rect, rad, Math.Min(9f, Height / 3.2f)) : Ui.Round(rect, rad))
             {
-                using (var b = new SolidBrush(back)) g.FillPath(b, path);
-                var border = FlatAppearance.BorderColor;
-                if (border.A > 0 && border.ToArgb() != BackColor.ToArgb())
-                    using (var pen = new Pen(border)) g.DrawPath(pen, path);
+                if (primary && Enabled)
+                {
+                    using (var b = Ui.AccentBrush(rect, false, pressed ? -0.12 : hover ? 0.1 : 0)) g.FillPath(b, path);
+                    // a thin light along the top edge, like a lit bevel
+                    var clip = g.Clip; g.SetClip(path);
+                    using (var pen = new Pen(Color.FromArgb(hover ? 90 : 60, Color.White))) g.DrawLine(pen, rect.X + rad, rect.Y + 1, rect.Right - rad, rect.Y + 1);
+                    g.Clip = clip;
+                }
+                else
+                {
+                    if (Enabled && hover) back = pressed ? Ui.Shade(back, 0.12) : Ui.Mix(back, Ui.Accent, Ui.Dark ? 0.12 : 0.07);
+                    if (!Enabled) back = Ui.Mix(back, Backdrop.BackOf(this), 0.45);
+                    using (var b = new SolidBrush(back)) g.FillPath(b, path);
+                    if (Ui.Dark && Enabled)
+                    {
+                        var clip = g.Clip; g.SetClip(path);
+                        using (var pen = new Pen(Color.FromArgb(14, Color.White))) g.DrawLine(pen, rect.X + rad, rect.Y + 1, rect.Right - rad, rect.Y + 1);
+                        g.Clip = clip;
+                    }
+                }
+                if (Enabled && hover && !primary && !picked) border = Ui.Mix(border.A > 0 ? border : Ui.Border, Ui.Accent, 0.6);
+                if (border.A > 0 && (border.ToArgb() != BackColor.ToArgb() || !Enabled))
+                    using (var pen = new Pen(Enabled ? border : Ui.Mix(border, Backdrop.BackOf(this), 0.5))) g.DrawPath(pen, path);
             }
             Ui.DrawText(g, Text, Ui.Zf(Font), ClientRectangle, Enabled ? ForeColor : Ui.Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
@@ -9165,7 +10119,7 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             var accent = Ui.ThemeAccent(Index);
             var side = Ui.ThemeSidebar(Index);
             var box = new RectangleF(4, 4, Width - 9, Width - 9);
@@ -9249,7 +10203,7 @@ namespace MouseSettingsApp
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             if (wheel == null || wheelVal != Val || wheel.Width != Math.Min(Width, Height)) BuildWheel();
             g.DrawImageUnscaled(wheel, 0, 0);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
@@ -9292,7 +10246,7 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             if (Wheel == null) return;
             var bar = new RectangleF(10, Height / 2f - 7, Width - 20, 14);
             using (var path = Ui.Round(bar, 7))
@@ -9332,57 +10286,94 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Ui.Sidebar);
+            bool moving = Backdrop.PaintOn(g, this, Ui.Sidebar);   // the moving background shows through
+            if (!moving) g.Clear(Ui.Sidebar);
             bool lightBar = Ui.Sidebar.GetBrightness() > 0.6f;
-            var selBg = Ui.Mix(Ui.Sidebar, Ui.Accent, lightBar ? 0.14 : 0.2);
-            if (selected || hover)
-                using (var path = Ui.Round(new RectangleF(0, 0, Width - 1, Height - 1), 6))
-                using (var b = new SolidBrush(selected ? selBg : Ui.SidebarHover))
-                    g.FillPath(b, path);
+            var white = lightBar ? Color.Black : Color.White;
+            var box = new RectangleF(0, 0, Width - 1, Height - 1);
+            if (hover && !selected)
+                using (var path = Ui.Cut(box, 8, 12))
+                {
+                    using (var b = new SolidBrush(Color.FromArgb(moving ? 190 : 255, Ui.SidebarHover))) g.FillPath(b, path);
+                    using (var pen = new Pen(Ui.Mix(Ui.Sidebar, Ui.Accent, 0.45))) g.DrawPath(pen, path);
+                }
             if (selected)
-                using (var path = Ui.Round(new RectangleF(0, 10, 4, Height - 20), 2))
-                using (var b = new SolidBrush(Ui.Accent))
-                    g.FillPath(b, path);
-            var fore = selected ? (lightBar ? Ui.SidebarTitle : Color.White) : Ui.SidebarText;
+            {
+                // the open section: a solid block of lit accent with Axiontune's cut corner and a bright slash on its edge
+                using (var path = Ui.Cut(box, 8, 14))
+                {
+                    using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(-1, 0, Width + 2, Height),
+                               Color.FromArgb(moving ? 225 : 255, Ui.Mix(Ui.Accent, Color.White, 0.12)), Color.FromArgb(moving ? 190 : 255, Ui.Shade(Ui.Accent, 0.28)), 0f))
+                        g.FillPath(lg, path);
+                    var clip = g.Clip; g.SetClip(path);
+                    using (var pen = new Pen(Color.FromArgb(70, Color.White))) g.DrawLine(pen, 0, 1, Width, 1);   // lit top edge
+                    // faint diagonal stripes across the right half
+                    using (var pen = new Pen(Color.FromArgb(18, Color.White), 6f))
+                        for (float sx = Width * 0.55f; sx < Width + Height; sx += 16)
+                            g.DrawLine(pen, sx, 0, sx - Height * 0.6f, Height);
+                    g.Clip = clip;
+                }
+                float h = Height, w = Math.Max(4f, h * 0.09f);
+                var bar = new[] { new PointF(w * 0.9f, h * 0.18f), new PointF(w * 1.9f, h * 0.18f), new PointF(w, h * 0.82f), new PointF(0, h * 0.82f) };
+                g.FillPolygon(Brushes.White, bar);
+            }
+            var fore = selected ? Color.White : Ui.SidebarText;
             if (Compact)
             {
                 Ui.DrawText(g, string.IsNullOrEmpty(Icon) ? Text.Substring(0, 1) : Icon, Ui.Zf(string.IsNullOrEmpty(Icon) ? Font : Ui.IconFont), new Rectangle(0, 0, Width, Height),
-                    selected ? (lightBar ? Ui.Accent : Ui.Mix(Ui.Accent, Color.White, 0.25)) : fore,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                if (Dot > 0)
-                {
-                    var cbg = selected ? selBg : hover ? Ui.SidebarHover : Ui.Sidebar;
-                    var cdc = Dot == 1 ? Color.FromArgb(52, 211, 120) : Ui.Mix(Ui.SidebarText, cbg, 0.55);
-                    using (var b = new SolidBrush(cdc)) g.FillEllipse(b, Width - 12, 7, 6, 6);
-                }
+                    fore, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                if (Dot > 0) Pip(g, Width - 10, 5, 10, selected);
                 return;
             }
             int tx = 18;
             if (!string.IsNullOrEmpty(Icon))
             {
-                Ui.DrawText(g, Icon, Ui.Zf(Ui.IconFont), new Rectangle(12, 0, 30, Height), selected ? (lightBar ? Ui.Accent : Ui.Mix(Ui.Accent, Color.White, 0.25)) : fore,
+                // the icon sits on its own angled tile
+                float ts = Math.Min(Height - 12f, 30f * Ui.Zoom), ty = (Height - ts) / 2f;
+                var tile = new RectangleF(13, ty, ts, ts);
+                using (var tp = Ui.Chamfer(tile, ts * 0.16f, ts * 0.3f))
+                {
+                    if (selected)
+                    {
+                        using (var b = new SolidBrush(Color.FromArgb(50, Color.White))) g.FillPath(b, tp);
+                        using (var pen = new Pen(Color.FromArgb(120, Color.White))) g.DrawPath(pen, tp);
+                    }
+                    else
+                    {
+                        using (var b = new SolidBrush(Ui.Mix(Ui.Sidebar, white, hover ? 0.1 : 0.05))) g.FillPath(b, tp);
+                        using (var pen = new Pen(hover ? Ui.Mix(Ui.Sidebar, Ui.Accent, 0.7) : Ui.Mix(Ui.Sidebar, white, 0.12))) g.DrawPath(pen, tp);
+                    }
+                }
+                Ui.DrawText(g, Icon, Ui.Zf(Ui.IconFont), Rectangle.Round(tile), selected ? Color.White : hover ? Ui.Mix(Ui.Accent, white, 0.3) : fore,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                tx = 48;
+                tx = (int)(tile.Right + 10);
             }
+            string title = Text.ToUpperInvariant();
             if (string.IsNullOrEmpty(Sub))
             {
-                Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle(tx, 0, Width - tx - 2, Height), fore,
+                Ui.DrawText(g, title, Ui.Zf(Ui.Bold), new Rectangle(tx, 0, Width - tx - 2, Height), fore,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                 return;
             }
-            var bg = selected ? selBg : hover ? Ui.SidebarHover : Ui.Sidebar;
-            if (Dot > 0)
-            {
-                var dc = Dot == 1 ? Color.FromArgb(52, 211, 120) : Ui.Mix(Ui.SidebarText, bg, 0.55);
-                float dx = Width - 16, dy = Height / 2f - 9;
-                if (Dot == 1) using (var glow = new SolidBrush(Color.FromArgb(70, dc))) g.FillEllipse(glow, dx - 4, dy - 4, 15, 15);
-                using (var b = new SolidBrush(dc)) g.FillEllipse(b, dx, dy, 7, 7);
-            }
-            var subColor = Color.FromArgb((fore.R * 2 + bg.R) / 3, (fore.G * 2 + bg.G) / 3, (fore.B * 2 + bg.B) / 3);
-            Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle(tx, 0, Width - tx - 6, Height / 2 + 2), fore,
+            if (Dot > 0) Pip(g, Width - 14, Height / 2f - 8, 16, selected);
+            var bg = selected ? Ui.Shade(Ui.Accent, 0.1) : hover ? Ui.SidebarHover : Ui.Sidebar;
+            var subColor = selected ? Color.FromArgb(220, 235, 240, 255) : Color.FromArgb((fore.R * 2 + bg.R) / 3, (fore.G * 2 + bg.G) / 3, (fore.B * 2 + bg.B) / 3);
+            Ui.DrawText(g, title, Ui.Zf(Ui.Bold), new Rectangle(tx, 0, Width - tx - 22, Height / 2 + 2), fore,
                 TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-            Ui.DrawText(g, Sub, Ui.Zf(Ui.Small), new Rectangle(tx, Height / 2 + 2, Width - tx - 6, Height / 2 - 2), subColor,
+            Ui.DrawText(g, Sub, Ui.Zf(Ui.Small), new Rectangle(tx, Height / 2 + 2, Width - tx - 22, Height / 2 - 2), subColor,
                 TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+
+        // Connection light: a slanted bar, green and glowing when the device is connected, dim when not.
+        void Pip(Graphics g, float x, float y, float h, bool onAccent)
+        {
+            var on = Color.FromArgb(52, 211, 120);
+            var c = Dot == 1 ? (onAccent ? Color.FromArgb(170, 255, 200) : on) : Ui.Mix(onAccent ? Color.White : Ui.SidebarText, onAccent ? Ui.Accent : Ui.Sidebar, 0.55);
+            float w = Math.Max(3f, h * 0.22f), s = h * 0.25f;
+            var pts = new[] { new PointF(x + s, y), new PointF(x + s + w, y), new PointF(x + w, y + h), new PointF(x, y + h) };
+            if (Dot == 1)
+                using (var glow = new SolidBrush(Color.FromArgb(60, c))) g.FillEllipse(glow, x - w - 2, y - 2, w * 3 + s + 4, h + 4);
+            using (var b = new SolidBrush(c)) g.FillPolygon(b, pts);
         }
     }
 
@@ -9401,39 +10392,43 @@ namespace MouseSettingsApp
             Cursor = Cursors.Hand;
             Font = TabFont;
         }
-        public static readonly Font TabFont = new Font("Segoe UI Semibold", 9F);
+        public static readonly Font TabFont = new Font(Ui.SemiName, 9F);
         static Font iconSmall;
         static Font IconSmall { get { return iconSmall ?? (iconSmall = new Font(Ui.IconFont.FontFamily, 9.5F)); } }
-        public int WidthFor(bool icon) { return TextRenderer.MeasureText(Text, TabFont).Width + (icon && !string.IsNullOrEmpty(Icon) ? 40 : 22); }
+        public int WidthFor(bool icon) { return TextRenderer.MeasureText(Text.ToUpperInvariant(), TabFont).Width + (icon && !string.IsNullOrEmpty(Icon) ? 44 : 26); }
         public static Color Track { get { return Ui.Mix(Ui.Page, Ui.ButtonBg, Ui.Dark ? 0.75 : 0.9); } }
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        // HUD tabs: names in capitals right on the card; the open one is lit from below by a slanted accent bar.
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            var track = Track;
-            g.Clear(track);
+            Backdrop.Under(g, this);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            if (selected || hover)
+            float bh = 3f * Ui.Zoom, by = Height - bh;
+            if (selected)
             {
-                var r = new RectangleF(1, 1, Width - 2.5f, Height - 2.5f);
-                using (var p = Ui.Round(r, Height / 2f - 1))
-                {
-                    var fill = selected ? Ui.Mix(track, Ui.Accent, Ui.Dark ? 0.3 : 0.18) : Ui.Mix(track, Ui.Text, 0.07);
-                    using (var b = new SolidBrush(fill)) g.FillPath(b, p);
-                    if (selected) using (var pen = new Pen(Ui.Mix(track, Ui.Accent, 0.75), 1.2f)) g.DrawPath(pen, p);
-                }
+                using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(0, -1, Width, by + 2),
+                    Color.FromArgb(0, Ui.Accent), Color.FromArgb(Ui.Dark ? 70 : 40, Ui.Accent), 90f))
+                    g.FillRectangle(lg, 0, 0, Width, by);
+                var bar = new[] { new PointF(bh + 2, by), new PointF(Width - 2, by), new PointF(Width - bh - 2, Height), new PointF(2, Height) };
+                using (var b = new SolidBrush(Ui.Accent)) g.FillPolygon(b, bar);
+            }
+            else if (hover)
+            {
+                var bar = new[] { new PointF(bh + 6, by + 1), new PointF(Width - 6, by + 1), new PointF(Width - bh - 6, Height), new PointF(6, Height) };
+                using (var b = new SolidBrush(Ui.Mix(Backdrop.BackOf(this), Ui.Text, 0.25))) g.FillPolygon(b, bar);
             }
             var fore = selected ? Ui.Text : hover ? Ui.Mix(Ui.Muted, Ui.Text, 0.6) : Ui.Muted;
             int tx = 0;
             if (ShowIcon && !string.IsNullOrEmpty(Icon))
             {
                 var ic = selected ? Ui.Mix(Ui.Accent, Ui.Text, Ui.Dark ? 0.35 : 0.1) : fore;
-                Ui.DrawText(g, Icon, Ui.Zf(IconSmall), new Rectangle(10, 0, 20, Height), ic,
+                Ui.DrawText(g, Icon, Ui.Zf(IconSmall), new Rectangle(10, 0, 20, Height - 2), ic,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 tx = 18;
             }
-            Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle(tx, 0, Width - tx, Height), fore,
+            Ui.DrawText(g, Text.ToUpperInvariant(), Ui.Zf(Font), new Rectangle(tx, 0, Width - tx, Height - 2), fore,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
         }
     }
@@ -9471,9 +10466,17 @@ namespace MouseSettingsApp
         {
             if (e.Index < 0 || (e.State & DrawItemState.ComboBoxEdit) != 0) return;   // the closed box is drawn in WndProc
             bool sel = (e.State & DrawItemState.Selected) != 0;
-            using (var b = new SolidBrush(sel ? Ui.Accent : Ui.Input)) e.Graphics.FillRectangle(b, e.Bounds);
-            Ui.DrawText(e.Graphics, GetItemText(Items[e.Index]), Ui.Zf(Font), new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 10, e.Bounds.Height),
-                sel ? Color.White : Ui.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            bool chosen = e.Index == SelectedIndex;
+            using (var b = new SolidBrush(Ui.Input)) e.Graphics.FillRectangle(b, e.Bounds);
+            if (sel)
+            {
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using (var p = Ui.Round(new RectangleF(e.Bounds.X + 3, e.Bounds.Y + 1.5f, e.Bounds.Width - 6, e.Bounds.Height - 3), 6))
+                using (var b = new SolidBrush(Ui.Mix(Ui.Input, Ui.Accent, Ui.Dark ? 0.32 : 0.18))) e.Graphics.FillPath(b, p);
+            }
+            if (chosen) using (var b = new SolidBrush(Ui.Accent)) e.Graphics.FillRectangle(b, e.Bounds.X + 5, e.Bounds.Y + e.Bounds.Height * 0.28f, 3, e.Bounds.Height * 0.44f);
+            Ui.DrawText(e.Graphics, GetItemText(Items[e.Index]), Ui.Zf(chosen ? Ui.Bold : Font), new Rectangle(e.Bounds.X + 14, e.Bounds.Y, e.Bounds.Width - 16, e.Bounds.Height),
+                Ui.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
 
         protected override void WndProc(ref Message m)
@@ -9498,9 +10501,9 @@ namespace MouseSettingsApp
         void PaintBox(Graphics g)
         {
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            using (var b = new SolidBrush(Parent != null ? Parent.BackColor : Ui.Page)) g.FillRectangle(b, 0, 0, Width, Height);
+            using (var b = new SolidBrush(Backdrop.BackOf(this))) g.FillRectangle(b, 0, 0, Width, Height);
             var fill = !Enabled ? Ui.Mix(Ui.Input, Ui.Page, 0.5) : hover || DroppedDown ? Ui.Mix(Ui.Input, Ui.Text, 0.06) : Ui.Input;
-            var edge = Focused || DroppedDown ? Ui.Accent : Ui.Border;
+            var edge = Focused || DroppedDown ? Ui.Accent : hover && Enabled ? Ui.Mix(Ui.Border, Ui.Accent, 0.55) : Ui.Border;
             using (var p = Ui.Round(new RectangleF(1.5f, 1.5f, Width - 3.5f, Height - 3.5f), 8))
             {
                 using (var b = new SolidBrush(fill)) g.FillPath(b, p);
@@ -9511,8 +10514,10 @@ namespace MouseSettingsApp
             Ui.DrawText(g, text, Ui.Zf(Changed ? Ui.Bold : Font), new Rectangle(10, 0, Width - 38, Height), fore,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             float cx = Width - 17, cy = Height / 2f;
-            using (var pen = new Pen(Enabled ? Ui.Muted : Ui.Border, 1.8f))
-                g.DrawLines(pen, new[] { new PointF(cx - 5, cy - 2.5f), new PointF(cx, cy + 2.5f), new PointF(cx + 5, cy - 2.5f) });
+            using (var pen = new Pen(!Enabled ? Ui.Border : hover || DroppedDown ? Ui.Accent : Ui.Muted, 1.8f))
+                g.DrawLines(pen, DroppedDown
+                    ? new[] { new PointF(cx - 5, cy + 2.5f), new PointF(cx, cy - 2.5f), new PointF(cx + 5, cy + 2.5f) }
+                    : new[] { new PointF(cx - 5, cy - 2.5f), new PointF(cx, cy + 2.5f), new PointF(cx + 5, cy - 2.5f) });
         }
     }
 
@@ -9529,14 +10534,26 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
-            using (var p = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 12))
+            Backdrop.Under(g, this);
+            var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var p = Ui.Cut(r, 12, 12))
             {
                 using (var b = new SolidBrush(BackColor)) g.FillPath(b, p);
                 using (var pen = new Pen(Ui.ButtonBorder)) g.DrawPath(pen, p);
             }
+            // accent light on the cut corner and along the top, as on the page card
+            using (var pen = new Pen(Ui.Mix(Ui.ButtonBorder, Ui.Accent, 0.8), 1.4f)) g.DrawLine(pen, r.Right - 12, r.Y, r.Right, r.Y + 12);
+            Ui.LightLine(g, r.Right - 12 - Width * 0.4f, r.Right - 10, r.Y, 1.4f, 200);
             if (!string.IsNullOrEmpty(Title))
-                Ui.DrawText(g, Title, Ui.Zf(Ui.Bold), new Point(14, 8), Ui.Text, TextFormatFlags.NoPrefix);
+            {
+                float th = Ui.Zf(Ui.Bold).Height;
+                using (var p = new System.Drawing.Drawing2D.GraphicsPath())
+                {
+                    p.AddPolygon(new[] { new PointF(16, 8 + th * 0.22f), new PointF(19.5f, 8 + th * 0.22f), new PointF(17.5f, 8 + th * 0.82f), new PointF(14, 8 + th * 0.82f) });
+                    using (var b = new SolidBrush(Ui.Accent)) g.FillPath(b, p);
+                }
+                Ui.DrawText(g, Title.ToUpperInvariant(), Ui.Zf(Ui.Bold), new Point(24, 8), Ui.Text, TextFormatFlags.NoPrefix);
+            }
         }
     }
 
@@ -9547,15 +10564,23 @@ namespace MouseSettingsApp
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
+        // The edge lights up in the accent while you type in the box inside.
+        protected override void OnControlAdded(ControlEventArgs e)
+        {
+            base.OnControlAdded(e);
+            e.Control.GotFocus += delegate { Invalidate(); };
+            e.Control.LostFocus += delegate { Invalidate(); };
+        }
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
+            bool on = ContainsFocus;
             using (var p = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 10))
             {
                 using (var b = new SolidBrush(Ui.Input)) g.FillPath(b, p);
-                using (var pen = new Pen(Ui.Border)) g.DrawPath(pen, p);
+                using (var pen = new Pen(on ? Ui.Accent : Ui.Border, on ? 1.4f : 1f)) g.DrawPath(pen, p);
             }
         }
     }
@@ -9714,7 +10739,7 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             if (!Connected)
             {
                 Ui.DrawText(g, "No controller found. Plug in your controller or turn it on.", Ui.Zf(Ui.Base), ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -9939,7 +10964,7 @@ namespace MouseSettingsApp
     // Card with a controller's picture, a soft glow in its own color, its name and a line of text.
     class PadCard : Control
     {
-        static readonly Font TitleFont = new Font("Segoe UI", 15F, FontStyle.Bold);
+        static readonly Font TitleFont = new Font(Ui.FontName, 15F, FontStyle.Bold);
         Image photo;
         Color glow = Color.Empty;
         public string Title, Sub;
@@ -9977,7 +11002,7 @@ namespace MouseSettingsApp
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             using (var p = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 16))
             {
                 using (var b = new SolidBrush(Ui.Surface)) g.FillPath(b, p);
@@ -10017,7 +11042,7 @@ namespace MouseSettingsApp
         public RemapPad Pad;           // holds the button table
         int hover = -1;
         static readonly int[] Order = { 0, 1, 2, 3, 11, 12, 13, 14, 4, 5, 6, 7, 8, 9, 10, 15 };
-        static readonly Font DoesFont = new Font("Segoe UI Semibold", 9.5F);
+        static readonly Font DoesFont = new Font(Ui.SemiName, 9.5F);
         public RemapChips()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -10031,7 +11056,7 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             if (Pad == null) return;
             for (int k = 0; k < 16; k++)
             {
@@ -10095,7 +11120,7 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             if (Settings == null) return;
             for (int k = 0; k < Order.Length; k++)
             {
@@ -10153,22 +11178,42 @@ namespace MouseSettingsApp
     {
         protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) { using (var b = new SolidBrush(Ui.Input)) e.Graphics.FillRectangle(b, e.AffectedBounds); }
         protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { using (var b = new SolidBrush(Ui.Input)) e.Graphics.FillRectangle(b, e.AffectedBounds); }
-        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) { using (var p = new Pen(Ui.Border)) e.Graphics.DrawRectangle(p, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1); }
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using (var p = new Pen(Ui.Mix(Ui.Border, Ui.Accent, 0.35))) e.Graphics.DrawRectangle(p, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
+            using (var b = new SolidBrush(Ui.Accent)) e.Graphics.FillRectangle(b, 1, 1, e.ToolStrip.Width - 2, 2);   // accent strip along the top
+        }
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
         {
-            using (var b = new SolidBrush(e.Item.Selected && e.Item.Enabled ? Ui.Accent : Ui.Input)) e.Graphics.FillRectangle(b, 2, 0, e.Item.Width - 4, e.Item.Height);
+            var g = e.Graphics;
+            using (var b = new SolidBrush(Ui.Input)) g.FillRectangle(b, 0, 0, e.Item.Width, e.Item.Height);
+            if (!(e.Item.Selected && e.Item.Enabled)) return;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var p = Ui.Round(new RectangleF(4, 1, e.Item.Width - 8, e.Item.Height - 2), 6))
+            using (var b = new SolidBrush(Ui.Mix(Ui.Input, Ui.Accent, Ui.Dark ? 0.32 : 0.18))) g.FillPath(b, p);
+            using (var b = new SolidBrush(Ui.Accent)) g.FillRectangle(b, 6, e.Item.Height * 0.28f, 3, e.Item.Height * 0.44f);
+        }
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            int y = e.Item.Height / 2;
+            using (var p = new Pen(Ui.Border)) e.Graphics.DrawLine(p, 10, y, e.Item.Width - 10, y);
         }
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
-            if (e.Item is ToolStripMenuItem) e.TextColor = e.Item.Selected ? Color.White : Ui.Text;
+            if (e.Item is ToolStripMenuItem) e.TextColor = e.Item.Enabled ? Ui.Text : Ui.Muted;
             base.OnRenderItemText(e);
+        }
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = e.Item != null && e.Item.Selected ? Ui.Accent : Ui.Muted;
+            base.OnRenderArrow(e);
         }
         protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             float cx = e.ImageRectangle.X + e.ImageRectangle.Width / 2f, cy = e.ImageRectangle.Y + e.ImageRectangle.Height / 2f;
-            using (var pen = new Pen(e.Item.Selected ? Color.White : Ui.Accent, 2f))
+            using (var pen = new Pen(Ui.Accent, 2f))
                 g.DrawLines(pen, new[] { new PointF(cx - 5, cy), new PointF(cx - 1.5f, cy + 3.5f), new PointF(cx + 5, cy - 4) });
         }
     }
@@ -10189,7 +11234,7 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             float h = Math.Min(Height - 4, Font.Height);
             float w = h * 2f;
             float y = (Height - h) / 2f;
@@ -10197,11 +11242,16 @@ namespace MouseSettingsApp
             Color on = Enabled ? Ui.Accent : Ui.Mix(Ui.Accent, Ui.Page, 0.55);
             Color off = Enabled ? Ui.ToggleOff : Ui.ToggleOffDisabled;
             using (var p = Ui.Round(track, h / 2f))
-            using (var b = new SolidBrush(Checked ? on : off))
-                g.FillPath(b, p);
+            {
+                if (Checked && Enabled) using (var b = Ui.AccentBrush(track, true, 0)) g.FillPath(b, p);
+                else using (var b = new SolidBrush(Checked ? on : off)) g.FillPath(b, p);
+                if (!Checked) using (var pen = new Pen(Ui.Mix(off, Ui.Text, 0.12))) g.DrawPath(pen, p);
+            }
             float k = h - 6;
             float kx = Checked ? track.Right - k - 3 : track.X + 3;
+            using (var sh = new SolidBrush(Color.FromArgb(50, Color.Black))) g.FillEllipse(sh, kx, y + 4, k, k);
             g.FillEllipse(Brushes.White, kx, y + 3, k, k);
+            if (Checked && Enabled) using (var b = new SolidBrush(Ui.Mix(Ui.Accent, Color.White, 0.55))) g.FillEllipse(b, kx + k * 0.34f, y + 3 + k * 0.34f, k * 0.32f, k * 0.32f);
             Ui.DrawText(g, Text, Ui.Zf(Font), new Rectangle((int)(w + 12), 0, Width - (int)w - 12, Height), Enabled ? ForeColor : Ui.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
@@ -10233,12 +11283,13 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             float s = Math.Min(Height - 4, Font.Height + 2);
             var box = new RectangleF(2, (Height - s) / 2f, s, s);
             using (var p = Ui.Round(box, 4))
             {
-                if (Checked) using (var b = new SolidBrush(Enabled ? Ui.Accent : Ui.Mix(Ui.Accent, Ui.Page, 0.55))) g.FillPath(b, p);
+                if (Checked && Enabled) using (var b = Ui.AccentBrush(box, false, 0)) g.FillPath(b, p);
+                else if (Checked) using (var b = new SolidBrush(Ui.Mix(Ui.Accent, Ui.Page, 0.55))) g.FillPath(b, p);
                 else using (var pen = new Pen(Ui.Muted, 1.6f)) g.DrawPath(pen, p);
             }
             if (Checked)
@@ -10440,7 +11491,7 @@ namespace MouseSettingsApp
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             var area = new Rectangle(0, 0, Width - 1, Height - 20);
             using (var b = new SolidBrush(Ui.ButtonBg)) g.FillRectangle(b, area);
             using (var pen = new Pen(Ui.ButtonBorder)) g.DrawRectangle(pen, area);
@@ -10527,7 +11578,7 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             if (!Connected)
             {
                 Ui.DrawText(g, "No controller found. Plug in your controller or turn it on.", Ui.Zf(Ui.Base), ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -10733,12 +11784,12 @@ namespace MouseSettingsApp
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
-        static readonly Font LabelFont = new Font("Segoe UI", 8.5F), ValueFont = new Font("Segoe UI Semibold", 11F);
+        static readonly Font LabelFont = new Font(Ui.FontName, 8.5F), ValueFont = new Font(Ui.SemiName, 11F);
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            var bg = Parent != null ? Parent.BackColor : Ui.Page;
-            g.Clear(bg);
+            var bg = Backdrop.BackOf(this);
+            Backdrop.Under(g, this);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             int n = Math.Max(1, Labels.Length), gap = 8;
             float w = (Width - gap * (n - 1)) / (float)n;
@@ -10772,8 +11823,8 @@ namespace MouseSettingsApp
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            var bg = Parent != null ? Parent.BackColor : Ui.Page;
-            g.Clear(bg);
+            var bg = Backdrop.BackOf(this);
+            Backdrop.Under(g, this);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             var box = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             using (var p = Ui.Round(box, 10))
@@ -11763,7 +12814,7 @@ namespace MouseSettingsApp
             ShowInTaskbar = false;
             KeyPreview = true;
             BackColor = Color.Black;
-            Text = "GearDeck monitor test";
+            Text = "Axiontune monitor test";
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             hintTimer.Tick += delegate { if (DateTime.Now > hintUntil) { hintTimer.Stop(); Cursor.Hide(); cursorHidden = true; Invalidate(); } };
             ShowHint();
@@ -11945,7 +12996,7 @@ namespace MouseSettingsApp
             ShowInTaskbar = false;
             KeyPreview = true;
             BackColor = Color.Black;
-            Text = "GearDeck motion test";
+            Text = "Axiontune motion test";
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
         }
 
@@ -12074,7 +13125,7 @@ namespace MouseSettingsApp
             TopMost = true;
             ShowInTaskbar = false;
             KeyPreview = true;
-            Text = "GearDeck stuck pixel fixer";
+            Text = "Axiontune stuck pixel fixer";
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
             timer.Tick += delegate { Invalidate(); };
         }
@@ -12112,13 +13163,13 @@ namespace MouseSettingsApp
     // A small colored tag like "INPUT RANGE".
     class TagChip : Control
     {
-        static readonly Font TagFont = new Font("Segoe UI Semibold", 7.5F);
+        static readonly Font TagFont = new Font(Ui.SemiName, 7.5F);
         public TagChip(string text) { Text = text; SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true); Size = new Size(TextRenderer.MeasureText(text, TagFont).Width + 14, 20); }
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            var bg = Parent != null ? Parent.BackColor : Ui.Page;
-            g.Clear(bg);
+            var bg = Backdrop.BackOf(this);
+            Backdrop.Under(g, this);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             using (var p = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 5))
             {
@@ -12144,7 +13195,7 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             if (Keys == null)
             {
                 Ui.DrawText(g, "Waiting for the keyboard...", Ui.Zf(Ui.Base), ClientRectangle, Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -12210,7 +13261,7 @@ namespace MouseSettingsApp
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Page);
+            Backdrop.Under(g, this);
             if (Selected) using (var pen = new Pen(Ui.Accent, 3f)) g.DrawEllipse(pen, 2, 2, Width - 5, Height - 5);
             using (var b = new SolidBrush(Enabled ? Dot : Ui.Gray)) g.FillEllipse(b, 7, 7, Width - 15, Height - 15);
             using (var pen = new Pen(Ui.Border)) g.DrawEllipse(pen, 7, 7, Width - 15, Height - 15);
@@ -12227,7 +13278,7 @@ namespace MouseSettingsApp
             var flags = TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis;
             if (TextAlign == ContentAlignment.TopRight || TextAlign == ContentAlignment.MiddleRight || TextAlign == ContentAlignment.BottomRight) flags |= TextFormatFlags.Right;
             else if (TextAlign == ContentAlignment.TopCenter || TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.BottomCenter) flags |= TextFormatFlags.HorizontalCenter;
-            Ui.DrawText(e.Graphics, Text, Ui.Zf(Font), ClientRectangle, Ui.Mix(Ui.Muted, BackColor.A == 0 && Parent != null ? Parent.BackColor : BackColor, 0.35), flags);
+            Ui.DrawText(e.Graphics, Text, Ui.Zf(Font), ClientRectangle, Ui.Mix(Ui.Muted, BackColor.A < 255 ? Backdrop.BackOf(this) : BackColor, 0.35), flags);
         }
     }
 
@@ -12311,8 +13362,8 @@ namespace MouseSettingsApp
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            var bg = Parent != null ? Parent.BackColor : Ui.Page;
-            g.Clear(bg);
+            var bg = Backdrop.BackOf(this);
+            Backdrop.Under(g, this);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             float y = TrackY, x0 = Pad, x1 = Width - Pad, xv = XFor(val);
             var accent = Enabled ? Ui.Accent : Ui.Mix(Ui.Muted, bg, 0.45);
@@ -12331,13 +13382,25 @@ namespace MouseSettingsApp
             using (var p = Ui.Round(new RectangleF(x0, y, x1 - x0, 4), 2))
             using (var b = new SolidBrush(track)) g.FillPath(b, p);
             if (xv > x0 + 0.5f)
-                using (var p = Ui.Round(new RectangleF(x0, y, xv - x0, 4), 2))
-                using (var b = new SolidBrush(accent)) g.FillPath(b, p);
+            {
+                var fillR = new RectangleF(x0, y, xv - x0, 4);
+                using (var p = Ui.Round(fillR, 2))
+                {
+                    if (Enabled)
+                    {
+                        // a soft glow under the filled part, then the lit accent fill
+                        using (var gp = Ui.Round(new RectangleF(x0, y - 2, xv - x0, 8), 4))
+                        using (var gb = new SolidBrush(Color.FromArgb(Ui.Dark ? 45 : 28, Ui.Accent))) g.FillPath(gb, gp);
+                        using (var b = Ui.AccentBrush(fillR, true, 0)) g.FillPath(b, p);
+                    }
+                    else using (var b = new SolidBrush(accent)) g.FillPath(b, p);
+                }
+            }
 
             float r = dragging ? 10f : hover || Focused ? 9.5f : 9f;
             float cy = y + 2;
-            if (Enabled && (hover || dragging || Focused))
-                using (var halo = new SolidBrush(Color.FromArgb(Ui.Dark ? 60 : 45, Ui.Accent)))
+            if (Enabled)
+                using (var halo = new SolidBrush(Color.FromArgb(hover || dragging || Focused ? (Ui.Dark ? 60 : 45) : (Ui.Dark ? 24 : 16), Ui.Accent)))
                     g.FillEllipse(halo, xv - r - 5, cy - r - 5, (r + 5) * 2, (r + 5) * 2);
             using (var b = new SolidBrush(Ui.Dark ? Color.FromArgb(245, 246, 248) : Color.White)) g.FillEllipse(b, xv - r, cy - r, r * 2, r * 2);
             using (var pen = new Pen(accent, 3f)) g.DrawEllipse(pen, xv - r + 1.5f, cy - r + 1.5f, r * 2 - 3, r * 2 - 3);
@@ -12395,7 +13458,7 @@ namespace MouseSettingsApp
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27, PageDelay = 28, PageOpt = 29, PageGames = 30, PageApps = 32, PageStream = 33, PageDns = 34, PageMouseRgb = 35, PageKbRgb = 36, PagePadRgb = 37, PageLag = 38;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27, PageDelay = 28, PageOpt = 29, PageGames = 30, PageApps = 32, PageStream = 33, PageDns = 34, PageMouseRgb = 35, PageKbRgb = 36, PagePadRgb = 37, PageLag = 38, PageLook = 39, PageBg = 40;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -12448,7 +13511,7 @@ namespace MouseSettingsApp
             SuspendLayout();
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "GearDeck";
+            Text = "Axiontune";
             Font = Ui.Base;
             BackColor = Ui.Page;
             ForeColor = Ui.Text;
@@ -12462,6 +13525,11 @@ namespace MouseSettingsApp
             BuildNav();
             BuildPages();
             BuildBottomBar();
+            // The page sits on a raised card drawn on the window (see PaintCanvas).
+            BackColor = Ui.Canvas;
+            Backdrop.Cards.Add(tabBar);
+            foreach (var pg in pages) if (pg != null) Backdrop.Cards.Add(pg);
+            Paint += (s, e) => PaintCanvas(e.Graphics);
             BuildTray();
             ResumeLayout(false);
 
@@ -12483,7 +13551,7 @@ namespace MouseSettingsApp
                 ? "Move a slider or tick a box. It changes right away and is saved for next time."
                 : "Tip: open the \"App\" page and click \"Install on this PC\" to add it to your Start menu.");
 
-            try { if (File.Exists(Path.Combine(Store.AppDir, "Publish-GearDeck.ps1"))) Store.PublishDir = Store.AppDir; } catch { }
+            try { if (Updater.IsPublishFolder(Store.AppDir)) Store.PublishDir = Store.AppDir; } catch { }
             CheckWhatsNew();
             Shown += delegate { BeginInvoke((Action)OfferInstall); };
             batteryTimer = new System.Windows.Forms.Timer { Interval = 15000 };
@@ -12540,7 +13608,7 @@ namespace MouseSettingsApp
             logo = new PictureBox { Bounds = new Rectangle(20, 22, 28, 28), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Ui.Sidebar };
             logo.Image = DrawLogo(56);
             nav.Controls.Add(logo);
-            navTitle = new Label { Text = "GearDeck", Font = new Font("Segoe UI", 13F, FontStyle.Bold), ForeColor = Ui.SidebarTitle, Location = new Point(54, 22), Size = new Size(150, 30), BackColor = Ui.Sidebar };
+            navTitle = new Label { Text = "Axiontune", Font = new Font(Ui.FontName, 13F, FontStyle.Bold), ForeColor = Ui.SidebarTitle, Location = new Point(54, 22), Size = new Size(150, 30), BackColor = Ui.Sidebar };
             nav.Controls.Add(navTitle);
             string[] names = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "Input delay", "Apps", "App" };
             string[] icons = { "\uE962", "\uE765", "\uE7FC", "\uE7F4", "\uE839", "\uE916", "\uE71D", "\uE713" };
@@ -12557,10 +13625,10 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 35, 10 }, new[] { 6, 20, 7, 8, 36, 9 }, new[] { 16, 22, 19, 37, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27, 38, 34, 30 }, new[] { 28, 29 }, new[] { 32, 33 }, new[] { 13, 26 } };   // page 31 was Discord (now a row on Apps)   // pages 11 and 12 were Profiles and Auto switch
-        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "GravaStar", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters", "Input delay", "Optimization", "Game profiles", "Discord", "Apps", "Streaming", "DNS", "Lights", "Lights", "Lights", "Lag test" };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 35, 10 }, new[] { 6, 20, 7, 8, 36, 9 }, new[] { 16, 22, 19, 37, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27, 38, 34, 30 }, new[] { 28, 29 }, new[] { 32, 33 }, new[] { 13, 39, 40, 26 } };   // page 31 was Discord (now a row on Apps)   // pages 11 and 12 were Profiles and Auto switch
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "GravaStar", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters", "Input delay", "Optimization", "Game profiles", "Discord", "Apps", "Streaming", "DNS", "Lights", "Lights", "Lights", "Lag test", "Look", "Background" };
         readonly int[] groupLast = { 0, 6, 16, 23, 27, 28, 32, 13 };
-        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839", "\uE916", "\uE945", "\uE7FC", "\uE720", "\uE71D", "\uE714", "\uE774", "\uEA80", "\uEA80", "\uEA80", "\uE916" };
+        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839", "\uE916", "\uE945", "\uE7FC", "\uE720", "\uE71D", "\uE714", "\uE774", "\uEA80", "\uEA80", "\uEA80", "\uE916", "\uE790", "\uE91B" };
         Panel tabBar;
         int curPage = -1;
         Devices devs;
@@ -12576,7 +13644,7 @@ namespace MouseSettingsApp
             if (page == PageKr || page == PageKt || page == PageKl) return devs.KeyboardGrava;
             if (page == PageCs || page == PageSticks) return devs.PadTarantula && !devs.PadSony;
             if (page == PagePs) return devs.PadSony;
-            if (page == PageCal) return devs.PadTarantula || devs.PadSony;
+            if (page == PageCal) return devs.PadTarantula || devs.PadSony || devs.PadXInput || devs.PadSwitch;   // others get the check
             if (page == PageVib) return devs.PadXInput || devs.PadSony || devs.PadSwitch;
             if (page == PagePt) return devs.PadXInput || devs.PadOther;
             return true;
@@ -12676,10 +13744,16 @@ namespace MouseSettingsApp
                 var r = Ui.Zr((Rectangle)tabBar.Tag);
                 var g = e.Graphics;
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                using (var p = Ui.Round(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1), r.Height / 2f))
+                // HUD tabs sit on one thin line that fades out at both ends
+                float ly = Ui.Zr(new Rectangle(0, 37, 1, 1)).Y - 0.5f;
+                using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(r.X - 1, ly, r.Width + 2, 1), Color.Transparent, Color.Transparent, 0f))
                 {
-                    using (var b = new SolidBrush(TabButton.Track)) g.FillPath(b, p);
-                    using (var pen = new Pen(Ui.Mix(TabButton.Track, Ui.Border, 0.45))) g.DrawPath(pen, p);
+                    var line = Ui.Mix(Ui.Page, Ui.Border, Ui.Dark ? 0.9 : 1);
+                    var cb = new System.Drawing.Drawing2D.ColorBlend(4);
+                    cb.Colors = new[] { Color.FromArgb(0, line), line, line, Color.FromArgb(0, line) };
+                    cb.Positions = new[] { 0f, 0.15f, 0.85f, 1f };
+                    lg.InterpolationColors = cb;
+                    g.FillRectangle(lg, r.X, ly, r.Width, 1);
                 }
             };
             tabBtns = new Button[TabNames.Length];
@@ -12730,7 +13804,7 @@ namespace MouseSettingsApp
         void BuildPages()
         {
             BuildTabBar();
-            pages = new Panel[39];
+            pages = new Panel[41];
             for (int i = 0; i < pages.Length; i++)
             {
                 pages[i] = new Panel { Bounds = new Rectangle(238, 56, 662, 582), Visible = false, BackColor = Ui.Page };
@@ -12759,6 +13833,8 @@ namespace MouseSettingsApp
             TravelGrid.NameOf = KeyName;
             BuildAppPage(pages[PageApp]);
             BuildLayoutPage(pages[PageLayout]);
+            BuildLookPage(pages[PageLook]);
+            BuildBackgroundPage(pages[PageBg]);
             BuildNetworkPage(pages[PageNet]);
             BuildDelayPage(pages[PageDelay]);
             BuildOptPage(pages[PageOpt]);
@@ -12783,7 +13859,7 @@ namespace MouseSettingsApp
             AddTitle(p, "Mouse DPI & polling rate");
             p.Controls.Add(new Label
             {
-                Text = "These are stored inside your mouse. Works with Logitech, Razer, SteelSeries, Corsair and GravaStar mice: GearDeck uses the one you are moving.",
+                Text = "These are stored inside your mouse. Works with Logitech, Razer, SteelSeries, Corsair and GravaStar mice: Axiontune uses the one you are moving.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
             });
 
@@ -12838,7 +13914,7 @@ namespace MouseSettingsApp
             p.Controls.Add(new Label
             {
                 Text = "Logitech: newer mice (PRO X 2, Superlight 2) save these in the mouse itself; older ones switch to software mode, and \"Back to onboard memory\" (top right) undoes it. " +
-                       "Razer: saved in the mouse. GearDeck puts your choices back if the mouse resets. Close G HUB, Synapse, GG or iCUE while changing them.",
+                       "Razer: saved in the mouse. Axiontune puts your choices back if the mouse resets. Close G HUB, Synapse, GG or iCUE while changing them.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 404), Size = new Size(650, 64)
             });
             BuildBestCard(p);
@@ -12879,7 +13955,7 @@ namespace MouseSettingsApp
 
         void StartBest()
         {
-            if (rateBusy || logiSearching) { SetStatus("Wait a moment: GearDeck is talking to your mouse."); return; }
+            if (rateBusy || logiSearching) { SetStatus("Wait a moment: Axiontune is talking to your mouse."); return; }
             bestMouse = logi;
             undoSpeed = speed.Value; undoPrecision = chkPrecision.Checked;
             undoRate = 0; undoDpi = 0; undoOnboard = false;
@@ -13020,7 +14096,7 @@ namespace MouseSettingsApp
                 string who = activeMouseName ?? "this mouse";
                 sb.Append("Windows pointer set to speed 10 with acceleration off. ");
                 if (otherHz > 0) sb.Append("Your mouse sends about " + RoundHz(otherHz) + " readings a second. ");
-                sb.Append("GearDeck can't change DPI or polling rate on " + who + " (only Logitech, Razer, SteelSeries, Corsair and GravaStar), so set them in its own app: ");
+                sb.Append("Axiontune can't change DPI or polling rate on " + who + " (only Logitech, Razer, SteelSeries, Corsair and GravaStar), so set them in its own app: ");
                 sb.Append(otherHz > 0 && otherHz < 900 ? "raise the polling rate to 1000 Hz or more, " : "polling rate 1000 Hz or more, ");
                 sb.Append("and 1600 DPI (or 800 if it can't do 1600).");
             }
@@ -13170,7 +14246,7 @@ namespace MouseSettingsApp
                 b.BackColor = on ? Ui.Accent : (ok ? Ui.ButtonBg : Ui.Gray);
                 b.ForeColor = on ? Color.White : Ui.ButtonText;
                 b.FlatAppearance.BorderColor = on ? Ui.Accent : Ui.ButtonBorder;
-                b.Font = on ? new Font("Segoe UI", 9.5F, FontStyle.Bold) : Ui.Small;
+                b.Font = on ? new Font(Ui.FontName, 9.5F, FontStyle.Bold) : Ui.Small;
             }
             if (current > 0) kbRateNow.Text = "Now: " + (current >= 1000 ? (current / 1000) + "000" : current.ToString()) + " Hz";
         }
@@ -13527,51 +14603,127 @@ namespace MouseSettingsApp
             });
         }
 
-        // ---------------- Controller calibration (GameSir Tarantula CE)
+        // ---------------- Controller calibration
+        // Built like the common calibration tools put together:
+        //   1 Check   - a health check first, like the gamepad testers: drift and noise at rest, how round the edge is,
+        //               how far the sticks and triggers reach
+        //   2 Center  - hands off while the controller learns its center (DualShock Calibration GUI, Switch, 8BitDo:
+        //               center before range)
+        //   3 Edges   - the sticks go all the way round the edge a few times, the triggers all the way down
+        //   4 Verify  - the same check again, side by side with the first one, and a game deadzone to use. On a
+        //               PlayStation pad the new calibration is only saved into the controller after that, and only if
+        //               it came out better (that save can't be undone).
+        // Controllers that can't be calibrated from the PC get the check and the advice only.
 
         CheckBox calSticks, calTriggers;
-        Button calStartBtn, calCancelBtn;
+        Button calStartBtn, calCancelBtn, calSaveBtn;
         Label calStepLabel, calHelp;
         Label[] calChips;
         PadView calView;
+        CalTable calTable;
         System.Windows.Forms.Timer calTimer;
         GameSirPad calPad;
-        PsPad calPs;
-        ToggleSwitch calKeep;
+        PsPad calPs, calPsDone;
+        ToggleSwitch calKeep;   // kept for older code paths; the save now happens after the check
         // PlayStation range calibration: edge directions reached in the current lap (16 per stick), laps done, last direction
         int[] calBins = new int[2], calLaps = new int[2], calLastBin = { -1, -1 };
-        const int CalLapsNeeded = 3;
+        const int CalLapsNeeded = 3, CheckLapsNeeded = 2;
         bool calEdge;        // DualSense Edge: its stick calibration can't be stored (it lives in the stick modules)
         bool calBusy;
         int calStep, calMask, calPassed;
+        int calHw;           // 0 check only, 1 GameSir, 2 PlayStation
         DateTime calStepStarted, calLastBeat;
+        CalStats calBefore, calAfter;
+        // what the current check has seen
+        double[] calRestMax = new double[2], calLo = new double[4], calHi = new double[4];
+        double[][] calRing = { new double[72], new double[72] };
+        int[] calTrigMax = new int[2], calTrigRest = new int[2];
+
+        public class CalStats
+        {
+            public double[] Drift = new double[2], Noise = new double[2], Err = { -1, -1 }, Cover = new double[2], Reach = new double[2];
+            public int[] TrigMax = { -1, -1 }, TrigRest = { -1, -1 };
+            public double Deadzone { get { return Math.Max(0.02, Math.Max(Drift[0] + Noise[0] / 2, Drift[1] + Noise[1] / 2) + 0.02); } }
+        }
+
+        // Before / after table at the end.
+        public class CalTable : Control
+        {
+            public CalStats Before, After;
+            public string Verdict = "";
+            public Color VerdictColor = Ui.Text;
+            public CalTable() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); }
+            static string P(double v) { return v < 0 ? "—" : (v * 100 < 10 ? (v * 100).ToString("0.0") : Math.Round(v * 100).ToString()) + "%"; }
+            static string T(int v) { return v < 0 ? "—" : (v * 100 / 255) + "%"; }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                Backdrop.Under(g, this);
+                if (Before == null) return;
+                if (Ui.Zoom != 1f) g.ScaleTransform(Ui.Zoom, Ui.Zoom);
+                int w = (int)(Width / Ui.Zoom);
+                using (var path = Ui.Round(new RectangleF(0.5f, 0.5f, w - 1.5f, 236), 10))
+                {
+                    using (var b = new SolidBrush(Ui.Surface)) g.FillPath(b, path);
+                    using (var pen = new Pen(Ui.Border)) g.DrawPath(pen, path);
+                }
+                bool two = After != null;
+                int c1 = 250, c2 = two ? 420 : 250;
+                var rows = new List<string[]>
+                {
+                    new[] { "", two ? "Before" : "Now", two ? "After" : "" },
+                    new[] { "Drift at rest (left / right)", P(Before.Drift[0]) + " / " + P(Before.Drift[1]), two ? P(After.Drift[0]) + " / " + P(After.Drift[1]) : "" },
+                    new[] { "Shaky at rest (left / right)", P(Before.Noise[0]) + " / " + P(Before.Noise[1]), two ? P(After.Noise[0]) + " / " + P(After.Noise[1]) : "" },
+                    new[] { "Off a round edge (left / right)", P(Before.Err[0]) + " / " + P(Before.Err[1]), two ? P(After.Err[0]) + " / " + P(After.Err[1]) : "" },
+                    new[] { "Edge reach (left / right)", P(Before.Reach[0]) + " / " + P(Before.Reach[1]), two ? P(After.Reach[0]) + " / " + P(After.Reach[1]) : "" },
+                };
+                if (Before.TrigMax[0] >= 0 || (two && After.TrigMax[0] >= 0))
+                    rows.Add(new[] { "Trigger travel (left / right)", T(Before.TrigMax[0]) + " / " + T(Before.TrigMax[1]), two ? T(After.TrigMax[0]) + " / " + T(After.TrigMax[1]) : "" });
+                rows.Add(new[] { "Game deadzone to use", P(Before.Deadzone), two ? P(After.Deadzone) : "" });
+                int y = 12;
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    var f = i == 0 ? Ui.Zf(Ui.Bold) : Ui.Zf(Ui.Small);
+                    var col = i == 0 ? Ui.Muted : Ui.Text;
+                    Ui.DrawText(g, rows[i][0], f, new Rectangle(16, y, 230, 24), i == 0 ? Ui.Muted : Ui.BodyText, TextFormatFlags.VerticalCenter);
+                    Ui.DrawText(g, rows[i][1], f, new Rectangle(c1, y, 160, 24), col, TextFormatFlags.VerticalCenter);
+                    if (two) Ui.DrawText(g, rows[i][2], i == 0 ? f : Ui.Zf(Ui.Bold), new Rectangle(c2, y, 180, 24), i == 0 ? Ui.Muted : Ui.Accent, TextFormatFlags.VerticalCenter);
+                    if (i == 0) using (var pen = new Pen(Ui.Border)) g.DrawLine(pen, 12, y + 27, w - 12, y + 27);
+                    y += i == 0 ? 32 : 26;
+                }
+                Ui.DrawText(g, Verdict, Ui.Zf(Ui.Bold), new Rectangle(16, 244, w - 32, 26), VerdictColor, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            }
+        }
 
         void BuildCalibratePage(Panel p)
         {
             AddTitle(p, "Calibrate");
             p.Controls.Add(new Label
             {
-                Text = "Use this if a stick drifts, doesn't reach the edges, or a trigger doesn't press all the way.",
+                Text = "Checks your sticks and triggers, calibrates them, then checks again so you can see the difference. Use it if a stick drifts, doesn't reach the edges, or a trigger doesn't press all the way.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40)
             });
-            calSticks = new ToggleSwitch { Text = "Sticks", Font = Ui.Bold, Location = new Point(0, 84), Size = new Size(300, 28), Checked = true };
-            calTriggers = new ToggleSwitch { Text = "Triggers", Font = Ui.Bold, Location = new Point(330, 84), Size = new Size(300, 28) };
+            calSticks = new ToggleSwitch { Text = "Sticks", Font = Ui.Bold, Location = new Point(0, 84), Size = new Size(200, 28), Checked = true };
+            calTriggers = new ToggleSwitch { Text = "Triggers", Font = Ui.Bold, Location = new Point(220, 84), Size = new Size(200, 28) };
             p.Controls.Add(calSticks); p.Controls.Add(calTriggers);
             calSticks.CheckedChanged += delegate { UpdateCalChips(); };
             calTriggers.CheckedChanged += delegate { UpdateCalChips(); };
-            calStartBtn = Ui.MakeButton("Start calibration", new Rectangle(0, 126, 220, 42), true);
+            calStartBtn = Ui.MakeButton("Start", new Rectangle(0, 126, 180, 42), true);
             calStartBtn.Click += delegate { StartCalibration(); };
-            calCancelBtn = Ui.MakeButton("Cancel", new Rectangle(232, 126, 140, 42), false);
+            calCancelBtn = Ui.MakeButton("Cancel", new Rectangle(192, 126, 120, 42), false);
             calCancelBtn.Click += delegate { CancelCalibration(true); };
             calCancelBtn.Enabled = false;
-            p.Controls.Add(calStartBtn); p.Controls.Add(calCancelBtn);
-            calKeep = new ToggleSwitch { Text = "Keep it after unplugging", Font = Ui.Bold, Location = new Point(390, 133), Size = new Size(260, 28), Checked = true, Visible = false };
-            p.Controls.Add(calKeep);
+            calSaveBtn = Ui.MakeButton("Save into controller", new Rectangle(324, 126, 200, 42), false);
+            calSaveBtn.Visible = false;
+            calSaveBtn.Click += delegate { SaveCalibration(); };
+            p.Controls.Add(calStartBtn); p.Controls.Add(calCancelBtn); p.Controls.Add(calSaveBtn);
+            calKeep = new ToggleSwitch { Visible = false };
             calStepLabel = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(0, 182), Size = new Size(650, 26), UseMnemonic = false };
             calHelp = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 208), Size = new Size(650, 40), UseMnemonic = false,
-                Text = "Pick what to calibrate, then click Start. Keep the controller plugged in with its cable." };
+                Text = "Pick what to check, then click Start. Keep the controller plugged in with its cable." };
             p.Controls.Add(calStepLabel); p.Controls.Add(calHelp);
-            string[] names = { "Left stick", "Right stick", "Left trigger", "Right trigger" };
+            string[] names = { "1  Check", "2  Center", "3  Edges", "4  Verify" };
             calChips = new Label[4];
             for (int i = 0; i < 4; i++)
             {
@@ -13580,24 +14732,38 @@ namespace MouseSettingsApp
             }
             calView = new PadView { Bounds = new Rectangle(0, 282, 642, 270) };
             p.Controls.Add(calView);
+            calTable = new CalTable { Bounds = new Rectangle(0, 282, 642, 276), Visible = false };
+            p.Controls.Add(calTable);
             calTimer = new System.Windows.Forms.Timer { Interval = 100 };
             calTimer.Tick += delegate { CalibrationTick(); };
             UpdateCalChips();
         }
 
+        // Which kind of calibration this controller gets.
+        int CalKind()
+        {
+            if (devs != null && devs.PadSony && !devs.PadTarantula) return 2;
+            if (devs != null && devs.PadTarantula) return 1;
+            return 0;
+        }
+
+        // The four steps at the top: done, now, to come (a check-only controller skips 2 and 3).
         void UpdateCalChips()
         {
-            string[] names = { "Left stick", "Right stick", "Left trigger", "Right trigger" };
-            bool ps = devs != null && devs.PadSony && !devs.PadTarantula;
-            calKeep.Visible = ps && !(psLive != null && psLive.Model == PsPad.Kind.Edge);
-            if (ps && calTriggers.Checked) calTriggers.Checked = false;
-            calTriggers.Enabled = !ps && calStep == 0;
+            string[] names = { "1  Check", "2  Center", "3  Edges", "4  Verify" };
+            bool ps = CalKind() == 2;
+            if (ps && calTriggers.Checked) calTriggers.Checked = false;   // PlayStation triggers can't be calibrated
+            calTriggers.Enabled = calStep == 0;
+            calSticks.Enabled = calStep == 0;
+            int now = calStep == 0 ? -1 : calStep >= 20 ? 3 : calStep >= 10 ? 0 : calStep == 1 ? 1 : 2;
+            bool checkOnly = (calStep > 0 ? calHw : CalKind()) == 0;
             for (int i = 0; i < 4; i++)
             {
-                bool used = calStep > 0 ? (calMask & (1 << i)) != 0 : (i < 2 ? calSticks.Checked : calTriggers.Checked);
-                bool done = (calPassed & (1 << i)) != 0 && calStep >= 2;
-                calChips[i].Text = (done ? "✔ " : used ? "○ " : "– ") + names[i];
-                calChips[i].ForeColor = done ? Color.FromArgb(60, 170, 70) : used ? Ui.Text : Ui.Muted;
+                bool skip = checkOnly && (i == 1 || i == 2);
+                bool done = now > i || (calStep == 0 && calTable != null && calTable.Visible && !skip);
+                calChips[i].Text = (skip ? "–  " : done ? "✔  " : i == now ? "▶  " : "○  ") + names[i].Substring(3);
+                calChips[i].ForeColor = skip ? Ui.Muted : done ? Color.FromArgb(60, 170, 70) : i == now ? Ui.Accent : Ui.Text;
+                calChips[i].Font = i == now ? Ui.Bold : Ui.Small;
             }
         }
 
@@ -13606,34 +14772,187 @@ namespace MouseSettingsApp
             if (calStep > 0) return;
             calMask = (calSticks.Checked ? 3 : 0) | (calTriggers.Checked ? 12 : 0);
             if (calMask == 0) { calHelp.Text = "Turn on Sticks, Triggers, or both first."; return; }
-            if (devs != null && devs.PadSony && !devs.PadTarantula)
+            calHw = CalKind();
+            calPad = null; calPs = null; calPsDone = null; calEdge = false;
+            if (calHw == 2)
             {
                 PsConnect();
                 if (psLive == null || !psLive.Usb) { calStepLabel.Text = "Plug in the controller with a USB cable"; calHelp.Text = "Calibration only works over the cable. Close Steam or DS4Windows if they're open."; return; }
                 calPs = psLive;
-                calMask = 3; calPassed = 0;
-                calBins = new int[2]; calLaps = new int[2]; calLastBin = new[] { -1, -1 };
+                calMask = 3;
                 calEdge = calPs.Model == PsPad.Kind.Edge;
-                calStep = 1;
-                calStepStarted = DateTime.Now;
-                calStartBtn.Enabled = false; calCancelBtn.Enabled = true;
-                calSticks.Enabled = calTriggers.Enabled = calKeep.Enabled = false;
-                calStepLabel.Text = "Step 1 of 2: hands off";
-                UpdateCalChips();
-                calTimer.Start();
-                return;
             }
-            try { calPad = GameSirPad.Open(); } catch { calPad = null; }
-            if (calPad == null) { calStepLabel.Text = "No supported GameSir found"; calHelp.Text = "Plug in your GameSir (cable or its 2.4G dongle) and close GameSir Connect, then try again."; return; }
-            try { calPad.HeartBeat(); } catch { }
+            else if (calHw == 1)
+            {
+                try { calPad = GameSirPad.Open(); } catch { calPad = null; }
+                if (calPad == null) { calStepLabel.Text = "No supported GameSir found"; calHelp.Text = "Plug in your GameSir (cable or its 2.4G dongle) and close GameSir Connect, then try again."; return; }
+                try { calPad.HeartBeat(); } catch { }
+            }
+            calBefore = calAfter = null;
+            calTable.Visible = false; calView.Visible = true;
+            calSaveBtn.Visible = false;
             calPassed = 0;
-            calStep = 1;
-            calStepStarted = calLastBeat = DateTime.Now;
             calStartBtn.Enabled = false; calCancelBtn.Enabled = true;
-            calSticks.Enabled = calTriggers.Enabled = false;
-            calStepLabel.Text = "Step 1 of 2: hands off";
+            BeginCheck(10);
+        }
+
+        // A check: hands off for 3 seconds (step 10 / 20), then round the edges and the triggers down (11 / 21).
+        void BeginCheck(int step)
+        {
+            calStep = step;
+            calStepStarted = calLastBeat = DateTime.Now;
+            for (int i = 0; i < 2; i++) { calRestMax[i] = 0; Array.Clear(calRing[i], 0, 72); calTrigMax[i] = 0; calTrigRest[i] = 0; }
+            for (int i = 0; i < 4; i++) { calLo[i] = 2; calHi[i] = -2; }
+            calBins = new int[2]; calLaps = new int[2]; calLastBin = new[] { -1, -1 };
+            calView.ClearRange();
+            calStepLabel.Text = step == 10 ? "Checking first: hands off" : "Checking again: hands off";
             UpdateCalChips();
             calTimer.Start();
+        }
+
+        // Every reading of the controller while a check runs (from PollPad).
+        void CalFeed(Pad.Gamepad p)
+        {
+            if (calStep == 10 || calStep == 20)
+            {
+                double[] ax = { p.LX / 32767.0, p.LY / 32767.0, p.RX / 32767.0, p.RY / 32767.0 };
+                for (int i = 0; i < 4; i++) { calLo[i] = Math.Min(calLo[i], ax[i]); calHi[i] = Math.Max(calHi[i], ax[i]); }
+                calRestMax[0] = Math.Max(calRestMax[0], Math.Sqrt(ax[0] * ax[0] + ax[1] * ax[1]));
+                calRestMax[1] = Math.Max(calRestMax[1], Math.Sqrt(ax[2] * ax[2] + ax[3] * ax[3]));
+                calTrigRest[0] = Math.Max(calTrigRest[0], p.LT); calTrigRest[1] = Math.Max(calTrigRest[1], p.RT);
+            }
+            else if (calStep == 11 || calStep == 21)
+            {
+                CalRing(0, p.LX, p.LY); CalRing(1, p.RX, p.RY);
+                CalLap(0, p.LX, p.LY); CalLap(1, p.RX, p.RY);
+                calTrigMax[0] = Math.Max(calTrigMax[0], p.LT); calTrigMax[1] = Math.Max(calTrigMax[1], p.RT);
+            }
+        }
+
+        void CalRing(int s, short x, short y)
+        {
+            double fx = x / 32767.0, fy = y / 32767.0, r = Math.Sqrt(fx * fx + fy * fy);
+            if (r < 0.5) return;
+            int bin = (int)((Math.Atan2(fy, fx) + Math.PI) / (2 * Math.PI) * 72) % 72;
+            if (r > calRing[s][bin]) calRing[s][bin] = r;
+        }
+
+        CalStats CalCollect()
+        {
+            var st = new CalStats();
+            bool sticks = (calMask & 3) != 0, trig = (calMask & 12) != 0;
+            for (int s = 0; s < 2; s++)
+            {
+                st.Drift[s] = calRestMax[s];
+                st.Noise[s] = Math.Max(0, Math.Max(calHi[s * 2] - calLo[s * 2], calHi[s * 2 + 1] - calLo[s * 2 + 1]));
+                int n = 0; double err = 0, reach = 0;
+                foreach (var r in calRing[s]) if (r > 0) { n++; err += Math.Abs(Math.Min(r, 1.5) - 1); reach += Math.Min(r, 1.5); }
+                st.Cover[s] = n / 72.0;
+                st.Err[s] = sticks && n >= 36 ? err / n : -1;
+                st.Reach[s] = sticks && n > 0 ? reach / n : -1;
+                if (trig) { st.TrigMax[s] = calTrigMax[s]; st.TrigRest[s] = calTrigRest[s]; }
+            }
+            if (!sticks) { st.Err[0] = st.Err[1] = -1; st.Reach[0] = st.Reach[1] = -1; }
+            return st;
+        }
+
+        // The check's timing; true while the check is still running.
+        bool CheckTick()
+        {
+            double secs = (DateTime.Now - calStepStarted).TotalSeconds;
+            bool sticks = (calMask & 3) != 0, trig = (calMask & 12) != 0;
+            if (calStep == 10 || calStep == 20)
+            {
+                calHelp.Text = "Don't touch the sticks or triggers... " + Math.Max(1, (int)Math.Ceiling(3 - secs));
+                if (secs < 3) return true;
+                calStep++;
+                calStepStarted = DateTime.Now;
+                calStepLabel.Text = (calStep == 11 ? "Checking first" : "Checking again") + ": move them";
+                return true;
+            }
+            bool sticksDone = !sticks || (calLaps[0] >= CheckLapsNeeded && calLaps[1] >= CheckLapsNeeded);
+            bool trigDone = !trig || (calTrigMax[0] >= 153 && calTrigMax[1] >= 153);
+            calHelp.Text = (sticks ? "Roll both sticks slowly around the edge, " + CheckLapsNeeded + " times each.   Left " + Math.Min(calLaps[0], CheckLapsNeeded) + "/" + CheckLapsNeeded + ", right " + Math.Min(calLaps[1], CheckLapsNeeded) + "/" + CheckLapsNeeded + "   " : "") +
+                           (trig ? "Press both triggers all the way down." + (trigDone ? " ✔" : "") : "");
+            if (!(sticksDone && trigDone && secs >= 2) && secs < 30) return true;
+            return false;
+        }
+
+        void CalibrationTick()
+        {
+            try { if (calPad != null && (DateTime.Now - calLastBeat).TotalSeconds >= 1) { calLastBeat = DateTime.Now; calPad.HeartBeat(); } } catch { }
+            if (calStep >= 10)
+            {
+                if (CheckTick()) return;
+                if (calStep == 11)
+                {
+                    calBefore = CalCollect();
+                    if (calHw == 0) { ShowCalResults(); return; }
+                    // on to the calibration itself
+                    calStep = 1;
+                    calStepStarted = DateTime.Now;
+                    calStepLabel.Text = "Calibrating: hands off";
+                    UpdateCalChips();
+                    return;
+                }
+                calAfter = CalCollect();
+                ShowCalResults();
+                return;
+            }
+            if (calPs != null) { PsCalibrationTick(); return; }
+            if (calPad == null) return;
+            double secs = (DateTime.Now - calStepStarted).TotalSeconds;
+            try
+            {
+                if (calStep == 1)
+                {
+                    calHelp.Text = "Centering... don't touch the sticks or triggers. " + Math.Max(1, (int)Math.Ceiling(3 - secs));
+                    if (secs >= 3)
+                    {
+                        calPad.CalibrationStart(calMask);
+                        calStep = 2;
+                        calStepStarted = DateTime.Now;
+                        calStepLabel.Text = "Calibrating: move them";
+                        calHelp.Text = ((calMask & 3) != 0 ? "Roll both sticks slowly around the edge three times. " : "") +
+                                       ((calMask & 12) != 0 ? "Press both triggers gently all the way down three times." : "");
+                        UpdateCalChips();
+                    }
+                }
+                else if (calStep == 2)
+                {
+                    int bits = calPad.CalibrationPassed(20);
+                    if (bits >= 0 && bits != calPassed) calPassed = bits;
+                    var parts = new List<string>();
+                    if ((calMask & 1) != 0) parts.Add(((calPassed & 1) != 0 ? "✔ " : "") + "left stick");
+                    if ((calMask & 2) != 0) parts.Add(((calPassed & 2) != 0 ? "✔ " : "") + "right stick");
+                    if ((calMask & 4) != 0) parts.Add(((calPassed & 4) != 0 ? "✔ " : "") + "left trigger");
+                    if ((calMask & 8) != 0) parts.Add(((calPassed & 8) != 0 ? "✔ " : "") + "right trigger");
+                    calHelp.Text = ((calMask & 3) != 0 ? "Roll both sticks slowly around the edge three times. " : "") +
+                                   ((calMask & 12) != 0 ? "Press both triggers gently all the way down three times. " : "") + "  " + string.Join(",  ", parts.ToArray());
+                    if ((calPassed & calMask) == calMask)
+                    {
+                        calStep = 3;
+                        calStepStarted = DateTime.Now;
+                        calHelp.Text = "All done, saving...";
+                    }
+                    else if (secs > 60)
+                    {
+                        calPad.CalibrationCancel();
+                        EndCalibration("Calibration didn't finish", "It timed out, so nothing was changed. Click Start to try again, and move the sticks all the way to the edge.");
+                    }
+                }
+                else if (calStep == 3 && secs >= 0.5)
+                {
+                    calPad.CalibrationFinish();
+                    var k = calPad; calPad = null; k.Dispose();
+                    SetStatus("Controller calibrated. Checking it again...");
+                    BeginCheck(20);
+                }
+            }
+            catch
+            {
+                EndCalibration("Lost the controller", "The controller stopped answering. Plug it back in and try again.");
+            }
         }
 
         void PsCalibrationTick()
@@ -13666,8 +14985,9 @@ namespace MouseSettingsApp
                     if (!ok) { EndCalibration("The controller said no", "It didn't accept the calibration commands. Unplug it and plug it back in, close Steam or DS4Windows, then try again. Nothing was saved."); return; }
                     calStep = 2;
                     calStepStarted = DateTime.Now;
-                    calStepLabel.Text = "Step 2 of 2: move them";
-                    calHelp.Text = "Rotate both sticks slowly all the way around the edge, " + CalLapsNeeded + " times each.";
+                    calBins = new int[2]; calLaps = new int[2]; calLastBin = new[] { -1, -1 };
+                    calStepLabel.Text = "Calibrating: move them";
+                    UpdateCalChips();
                 });
             }
             else if (calStep == 2)
@@ -13676,33 +14996,29 @@ namespace MouseSettingsApp
                 CalLap(0, s.LX, s.LY);
                 CalLap(1, s.RX, s.RY);
                 int bits = (calLaps[0] >= CalLapsNeeded ? 1 : 0) | (calLaps[1] >= CalLapsNeeded ? 2 : 0);
-                if (bits != calPassed) { calPassed = bits; UpdateCalChips(); }
-                calHelp.Text = "Rotate both sticks slowly all the way around the edge.   Left " + Math.Min(calLaps[0], CalLapsNeeded) + "/" + CalLapsNeeded +
+                calPassed = bits;
+                calHelp.Text = "Roll both sticks slowly all the way around the edge.   Left " + Math.Min(calLaps[0], CalLapsNeeded) + "/" + CalLapsNeeded +
                                " laps,  right " + Math.Min(calLaps[1], CalLapsNeeded) + "/" + CalLapsNeeded + " laps";
                 bool done = calPassed == 3 && secs >= 8;
                 if (!done && secs < 60) return;
                 if (!done && calLaps[0] >= 1 && calLaps[1] >= 1) done = true;   // slow, but each stick went all the way round at least once
                 calBusy = true;
                 calStep = 3;
-                calHelp.Text = done ? "All done, saving..." : "Finishing...";
-                bool ok = false, kept = false, keep = done && calKeep.Checked && !calEdge;
+                calHelp.Text = "Finishing...";
+                bool ok = false;
                 RunInBackground(() =>
                 {
-                    try
-                    {
-                        ok = pad.RangeEnd();
-                        if (ok && keep) { Thread.Sleep(300); kept = pad.SaveToController(); }
-                    }
+                    try { ok = pad.RangeEnd(); }
                     catch { ok = false; }
                 }, () =>
                 {
                     calBusy = false;
-                    if (!done) EndCalibration("Calibration didn't finish", "Both sticks need to reach the edge all the way around. Unplug the controller and plug it back in to undo, then try again.");
-                    else if (!ok) EndCalibration("The controller said no", "Unplug it and plug it back in to undo, then try again.");
-                    else if (calEdge) { EndCalibration("Calibrated \u2714", "This lasts until you unplug the controller. The DualSense Edge keeps its stick calibration inside the swappable stick modules, which can't be written over USB."); SetStatus("Controller calibrated until it's unplugged."); }
-                    else if (keep && kept) { EndCalibration("Calibration saved ✔", "Saved inside the controller. Check the sticks on the Test tab."); SetStatus("Controller calibrated and saved."); }
-                    else if (keep) EndCalibration("Calibrated, but not saved", "It works until you unplug the controller. Saving into the controller didn't go through.");
-                    else { EndCalibration("Calibrated ✔", "This lasts until you unplug the controller. Turn on \"Keep it after unplugging\" to store it."); SetStatus("Controller calibrated until it's unplugged."); }
+                    if (calStep == 0) return;
+                    if (!done) { EndCalibration("Calibration didn't finish", "Both sticks need to reach the edge all the way around. Unplug the controller and plug it back in to undo, then try again."); return; }
+                    if (!ok) { EndCalibration("The controller said no", "Unplug it and plug it back in to undo, then try again."); return; }
+                    calPsDone = pad;
+                    calPs = null;
+                    BeginCheck(20);
                 });
             }
         }
@@ -13727,54 +15043,78 @@ namespace MouseSettingsApp
             if (count >= 15) { calLaps[i]++; calBins[i] = 1 << bin; }
         }
 
-        void CalibrationTick()
+        // Better, about the same, or worse: from drift and how round the edge is.
+        static int CalCompare(CalStats a, CalStats b)
         {
-            if (calPs != null) { PsCalibrationTick(); return; }
-            if (calPad == null) return;
-            double secs = (DateTime.Now - calStepStarted).TotalSeconds;
-            try
+            double da = Math.Max(a.Drift[0], a.Drift[1]), db = Math.Max(b.Drift[0], b.Drift[1]);
+            double ea = Math.Max(a.Err[0], a.Err[1]), eb = Math.Max(b.Err[0], b.Err[1]);
+            bool worse = db > da + 0.03 || (ea >= 0 && eb >= 0 && eb > ea + 0.03);
+            bool better = db < da - 0.01 || (ea >= 0 && eb >= 0 && eb < ea - 0.01);
+            return worse ? -1 : better ? 1 : 0;
+        }
+
+        static string CalAdvice(CalStats s)
+        {
+            double drift = Math.Max(s.Drift[0], s.Drift[1]), err = Math.Max(s.Err[0], s.Err[1]);
+            if (drift >= 0.20) return "A stick still drifts a lot: it likely needs cleaning or a new stick module.";
+            if (err >= 0.15) return "The edge is well off round: likely worn hardware rather than calibration.";
+            if (s.TrigMax[0] >= 0 && Math.Min(s.TrigMax[0], s.TrigMax[1]) < 230) return "A trigger doesn't reach 100%: in games, set its max (or outer deadzone) a bit lower.";
+            return "Set your games' stick deadzone to about " + (int)Math.Round(s.Deadzone * 100) + "%.";
+        }
+
+        void ShowCalResults()
+        {
+            calTimer.Stop();
+            int hw = calHw;
+            var before = calBefore ?? calAfter;
+            calTable.Before = before;
+            calTable.After = calAfter;
+            if (calAfter == null)
             {
-                if ((DateTime.Now - calLastBeat).TotalSeconds >= 1) { calLastBeat = DateTime.Now; calPad.HeartBeat(); }
-                if (calStep == 1)
-                {
-                    calHelp.Text = "Centering... don't touch the sticks or triggers. " + Math.Max(1, (int)Math.Ceiling(3 - secs)) + "";
-                    if (secs >= 3)
-                    {
-                        calPad.CalibrationStart(calMask);
-                        calStep = 2;
-                        calStepStarted = DateTime.Now;
-                        calStepLabel.Text = "Step 2 of 2: move them";
-                        calHelp.Text = ((calMask & 3) != 0 ? "Rotate both sticks slowly around the edge three times. " : "") +
-                                       ((calMask & 12) != 0 ? "Press both triggers gently all the way down three times." : "");
-                    }
-                }
-                else if (calStep == 2)
-                {
-                    int bits = calPad.CalibrationPassed(20);
-                    if (bits >= 0 && bits != calPassed) { calPassed = bits; UpdateCalChips(); }
-                    if ((calPassed & calMask) == calMask)
-                    {
-                        calStep = 3;
-                        calStepStarted = DateTime.Now;
-                        calHelp.Text = "All done, saving...";
-                    }
-                    else if (secs > 60)
-                    {
-                        calPad.CalibrationCancel();
-                        EndCalibration("Calibration didn't finish", "It timed out, so nothing was changed. Click Start to try again, and move the sticks all the way to the edge.");
-                    }
-                }
-                else if (calStep == 3 && secs >= 0.5)
-                {
-                    calPad.CalibrationFinish();
-                    EndCalibration("Calibration saved ✔", "Your controller is calibrated. Check it on the Test tab.");
-                    SetStatus("Controller calibrated.");
-                }
+                calTable.Verdict = CalAdvice(before);
+                calTable.VerdictColor = Ui.Text;
+                string how = devs != null && devs.Controller != null && Regex.IsMatch(devs.Controller, "8bitdo", RegexOptions.IgnoreCase)
+                    ? " To calibrate an 8BitDo: hold LB + RB + View + Menu for 8 seconds, roll both sticks around the edge 2-3 times, then press the same buttons again."
+                    : devs != null && devs.Controller != null && Regex.IsMatch(devs.Controller, "switch|pro controller|joy-?con", RegexOptions.IgnoreCase)
+                    ? " A Switch controller is calibrated on the Switch: System Settings, Controllers and Sensors, Calibrate Control Sticks."
+                    : " Axiontune can calibrate GameSir Tarantula and PlayStation controllers on a cable; this one only gets the check.";
+                EndCalibration("Check done", "Your controller's health is below." + how);
             }
-            catch
+            else
             {
-                EndCalibration("Lost the controller", "The controller stopped answering. Plug it back in and try again.");
+                int cmp = CalCompare(before, calAfter);
+                calTable.Verdict = (cmp > 0 ? "Better after calibrating. " : cmp < 0 ? "Worse after calibrating. " : "About the same. ") + CalAdvice(calAfter);
+                calTable.VerdictColor = cmp > 0 ? Color.FromArgb(60, 170, 70) : cmp < 0 ? Ui.Danger : Ui.Text;
+                if (hw == 1) EndCalibration("Calibration saved ✔", "Saved inside the controller. Before and after are below.");
+                else if (calEdge) EndCalibration("Calibrated ✔", "This lasts until you unplug the controller: the DualSense Edge keeps its stick calibration in its swappable stick modules, which can't be written over USB.");
+                else if (cmp < 0) EndCalibration("Not saved", "It came out worse, so it isn't saved: unplug the controller and plug it back in to go back to how it was, then try again.");
+                else
+                {
+                    EndCalibration("Calibrated: try it, then save", "Until you save, it lasts only until you unplug the controller. Saving writes over the factory calibration and can't be undone.");
+                    calSaveBtn.Visible = calPsDone != null;
+                    calSaveBtn.Enabled = true;
+                }
+                try { Store.AddDrift(devs != null ? devs.Controller : null, calAfter.Drift[0], calAfter.Drift[1]); } catch { }
             }
+            calView.Visible = false;
+            calTable.Visible = true;
+            calTable.Invalidate();
+            UpdateCalChips();
+        }
+
+        void SaveCalibration()
+        {
+            var pad = calPsDone;
+            if (pad == null || !pad.Alive) { calStepLabel.Text = "Lost the controller"; calHelp.Text = "Plug it back in and calibrate again before saving."; calSaveBtn.Visible = false; return; }
+            calSaveBtn.Enabled = false;
+            calHelp.Text = "Saving into the controller...";
+            bool kept = false;
+            RunInBackground(() => { try { kept = pad.SaveToController(); } catch { kept = false; } }, () =>
+            {
+                calSaveBtn.Visible = !kept; calSaveBtn.Enabled = true;
+                if (kept) { calPsDone = null; calStepLabel.Text = "Calibration saved ✔"; calHelp.Text = "Saved inside the controller: it stays after unplugging."; SetStatus("Controller calibration saved."); }
+                else { calStepLabel.Text = "Not saved"; calHelp.Text = "Saving into the controller didn't go through. The calibration still works until you unplug it."; }
+            });
         }
 
         void EndCalibration(string title, string help)
@@ -13784,28 +15124,31 @@ namespace MouseSettingsApp
             calPad = null;
             if (k != null) k.Dispose();
             calPs = null;
-            calKeep.Enabled = true;
             calStep = 0;
             calStepLabel.Text = title;
             calHelp.Text = help;
             calStartBtn.Enabled = true; calCancelBtn.Enabled = false;
-            calSticks.Enabled = calTriggers.Enabled = true;
+            calStartBtn.Text = "Start again";
             UpdateCalChips();
         }
 
         void CancelCalibration(bool show)
         {
             if (calStep == 0) return;
-            try { if (calPad != null && calStep >= 2) calPad.CalibrationCancel(); } catch { }
-            if (calPs != null)
+            bool hwStarted = calStep >= 2 && calStep < 10 || calStep >= 20;
+            try { if (calPad != null && calStep >= 2 && calStep < 10) calPad.CalibrationCancel(); } catch { }
+            if (calHw == 2 && (calPs != null || calPsDone != null))
             {
-                var pad = calPs;
-                bool started = calStep >= 2 || calBusy;
-                if (started) ThreadPool.QueueUserWorkItem(delegate { try { pad.RangeEnd(); } catch { } });
+                var pad = calPs ?? calPsDone;
+                bool started = hwStarted || calBusy;
+                if (calPs != null && calStep >= 2 && calStep < 10) ThreadPool.QueueUserWorkItem(delegate { try { pad.RangeEnd(); } catch { } });
+                calPsDone = null;
+                calView.Visible = true; calTable.Visible = false;
                 EndCalibration(show ? "Calibration cancelled" : "", started ? "Nothing was saved. Unplug the controller and plug it back in to undo the part that ran." : "Nothing was changed.");
                 return;
             }
-            EndCalibration(show ? "Calibration cancelled" : "", show ? "Nothing was changed." : "Pick what to calibrate, then click Start.");
+            calView.Visible = true; calTable.Visible = false;
+            EndCalibration(show ? "Calibration cancelled" : "", show ? (calStep >= 20 ? "The calibration was saved; only the second check was skipped." : "Nothing was changed.") : "Pick what to check, then click Start.");
         }
 
         // ---------------- Controller settings saved inside the GameSir (Tarantula CE)
@@ -14429,7 +15772,7 @@ namespace MouseSettingsApp
             psNote = new Label
             {
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 462), Size = new Size(650, 80), UseMnemonic = false,
-                Text = "GearDeck remembers these and sets them again whenever the controller is plugged in. Games and Steam can change them while they run. " +
+                Text = "Axiontune remembers these and sets them again whenever the controller is plugged in. Games and Steam can change them while they run. " +
                        "Works by cable with DualSense, DualSense Edge, DualShock 4, and Battle Beaver or other modded versions of them."
             };
             p.Controls.Add(psNote);
@@ -14592,10 +15935,10 @@ namespace MouseSettingsApp
             {
                 if (monFilling) return;
                 try { Store.MonAuto = monAuto.Checked; } catch { }
-                SetStatus(monAuto.Checked ? "Auto: GearDeck keeps every display at its fastest refresh rate (not while a game is open)." : "Auto is off: GearDeck leaves the refresh rate alone.");
+                SetStatus(monAuto.Checked ? "Auto: Axiontune keeps every display at its fastest refresh rate (not while a game is open)." : "Auto is off: Axiontune leaves the refresh rate alone.");
                 if (monAuto.Checked) AutoKeepBest();
             };
-            new ToolTip().SetToolTip(monAuto, "Keeps every display at its fastest refresh rate, for example after a driver update puts it back to 60 Hz.");
+            Ui.Tip().SetToolTip(monAuto, "Keeps every display at its fastest refresh rate, for example after a driver update puts it back to 60 Hz.");
             card.Controls.Add(monAuto);
             var best = Ui.MakeButton("Best settings", new Rectangle(484, 6, 164, 30), true);
             best.Font = Ui.Small;
@@ -16027,7 +17370,7 @@ namespace MouseSettingsApp
             RefreshSwitchLights();
             bool ok = false;
             RunInBackground(() => { try { ok = pad.SetLights(); } catch { } }, () =>
-                SetStatus(ok ? "Controller lights changed. GearDeck puts them back each time the controller connects." : "The controller didn't answer. Close Steam if it's open, then try again."));
+                SetStatus(ok ? "Controller lights changed. Axiontune puts them back each time the controller connects." : "The controller didn't answer. Close Steam if it's open, then try again."));
         }
 
         void PsDisconnect()
@@ -16358,6 +17701,7 @@ namespace MouseSettingsApp
                 if (btnEdgePanel.Visible && btnPad.Visible) btnPad.Invalidate();
             }
             calView.State = s;
+            if (ok && calStep >= 10) CalFeed(s.Pad);
             if (pages[PageCal].Visible) calView.Invalidate();
             if (pages[PageCt].Visible) padView.Invalidate();
             if (!ok)
@@ -17032,12 +18376,12 @@ namespace MouseSettingsApp
                     if (activeMouseName != null) mouseLabel.Text = "Your mouse: " + activeMouseName;
                     bool logitech = ports != null && ports.Count > 0;
                     SetStatus(want == "1532" ? "Your Razer mouse didn't answer. Move it, and close Razer Synapse if it is open."
-                        : want == "1038" ? "GearDeck doesn't know this SteelSeries mouse yet, so set DPI and polling rate in SteelSeries GG."
+                        : want == "1038" ? "Axiontune doesn't know this SteelSeries mouse yet, so set DPI and polling rate in SteelSeries GG."
                         : want == "1b1c" ? "Your Corsair mouse didn't answer. Close iCUE if it is open, then move the mouse."
                         : want == "3554" || want == "362d" || want == "391d" ? "Your mouse didn't answer. If it's a GravaStar mouse, move it (it may be asleep) and close GravaStar's software if it is open."
                         : logitech && want == "046d" ? "Your Logitech mouse didn't answer - it may be asleep. Move it over the box below and the buttons will turn on."
-                        : want != null && want != "046d" ? "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries, Corsair and GravaStar mice. This mouse is a different brand."
-                        : "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries, Corsair and GravaStar mice.");
+                        : want != null && want != "046d" ? "Axiontune can change DPI and polling rate on Logitech, Razer, SteelSeries, Corsair and GravaStar mice. This mouse is a different brand."
+                        : "Axiontune can change DPI and polling rate on Logitech, Razer, SteelSeries, Corsair and GravaStar mice.");
                     return;
                 }
                 Store.MouseKey = logi.Vendor == "046d" ? "" : "_" + logi.Vendor;
@@ -17093,7 +18437,7 @@ namespace MouseSettingsApp
                 b.BackColor = on ? Ui.Accent : (ok ? Ui.ButtonBg : Ui.Gray);
                 b.ForeColor = on ? Color.White : Ui.ButtonText;
                 b.FlatAppearance.BorderColor = on ? Ui.Accent : Ui.Border;
-                b.Font = on ? new Font("Segoe UI", 9.5F, FontStyle.Bold) : Ui.Small;
+                b.Font = on ? new Font(Ui.FontName, 9.5F, FontStyle.Bold) : Ui.Small;
             }
             if (current > 0) rateLabel.Text = "Polling rate:";
             if (current > 0) rateNow.Text = "Now: " + current + " Hz";
@@ -17111,7 +18455,7 @@ namespace MouseSettingsApp
                 b.Enabled = fits;
                 b.BackColor = on ? Ui.Accent : (fits ? Ui.ButtonBg : Ui.Gray);
                 b.ForeColor = on ? Color.White : Ui.ButtonText;
-                b.Font = on ? new Font("Segoe UI", 9.5F, FontStyle.Bold) : Ui.Small;
+                b.Font = on ? new Font(Ui.FontName, 9.5F, FontStyle.Bold) : Ui.Small;
             }
             dpiBox.Enabled = dpiSetBtn.Enabled = ok;
             if (current > 0)
@@ -17643,7 +18987,7 @@ namespace MouseSettingsApp
             AddTitle(p, "Network adapters");
             netInfo = new Label
             {
-                Text = "GearDeck looks at every network adapter in this PC (cable and Wi-Fi) and picks the best gaming setting for each one from what its driver offers.",
+                Text = "Axiontune looks at every network adapter in this PC (cable and Wi-Fi) and picks the best gaming setting for each one from what its driver offers.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 44), UseMnemonic = false
             };
             p.Controls.Add(netInfo);
@@ -17794,7 +19138,7 @@ namespace MouseSettingsApp
             Action<string, Font, Color, int> line = (t, font, col, h) => { netList.Controls.Add(new Label { Text = t, Font = font, ForeColor = col, Location = new Point(0, y), Size = new Size(630, h), AutoEllipsis = true, UseMnemonic = false }); y += h; };
             if (netTestSets != null && netTestSets.Count > 0)
             {
-                line("Set to GearDeck's pick" + (setDone >= 0 ? " ✓" : setting >= 0 ? "  (setting...)" : ""), Ui.Bold, Ui.Text, 24);
+                line("Set to Axiontune's pick" + (setDone >= 0 ? " ✓" : setting >= 0 ? "  (setting...)" : ""), Ui.Bold, Ui.Text, 24);
                 string names = string.Join(", ", netTestSets.Select(c => c.Prop.Display + " → " + c.ToDisp).Distinct());
                 var l = new Label { Text = names, Font = Ui.Small, ForeColor = setDone >= 0 ? Ui.Accent : Ui.Muted, Location = new Point(0, y), Size = new Size(630, 60), UseMnemonic = false };
                 using (var g = netList.CreateGraphics()) l.Height = Math.Min(120, (int)Math.Ceiling(g.MeasureString(names, l.Font, 630).Height) + 6);
@@ -17819,7 +19163,7 @@ namespace MouseSettingsApp
             {
                 string cur = "";
                 if (now != null) { var f = now.Split('\t'); var it = itemOf(f[0]); if (it != null) cur = it.Name + ": " + labelOf(it, f[1]); }
-                netInfo.Text = total == 0 && setting < 0 ? "Waiting for Windows... click Yes when it asks for GearDeck."
+                netInfo.Text = total == 0 && setting < 0 ? "Waiting for Windows... click Yes when it asks for Axiontune."
                     : at == 0 ? "Setting " + Math.Max(0, setting) + " settings... the internet drops for a few seconds."
                     : "Try " + at + " of " + total + (cur.Length > 0 ? ":  " + cur : "") + ". The internet drops for a few seconds each time.";
                 return;
@@ -17881,7 +19225,7 @@ namespace MouseSettingsApp
                            (a.FasterPossible() != null ? "can do " + a.FasterPossible() + " (check the router port and cable)  ·  " : "") +
                            (!a.WiFi && a.Up && a.RxErrors > 0 || !a.WiFi && a.Up && a.TxErrors > 0 ? (Math.Max(0, a.RxErrors) + a.TxErrors) + " cable errors since it connected: try another cable  ·  "
                             : !a.WiFi && a.Up && a.RxErrors == 0 && a.RxPackets > 1000 ? "cable OK, no errors  ·  " : "") +
-                           (plan.Count == 0 ? (ok > 0 ? "all " + ok + " settings GearDeck checks are already set for gaming ✓" : "no settings GearDeck can tune on this adapter")
+                           (plan.Count == 0 ? (ok > 0 ? "all " + ok + " settings Axiontune checks are already set for gaming ✓" : "no settings Axiontune can tune on this adapter")
                                             : plan.Count + " to change, " + ok + " already right"),
                     Font = Ui.Small, ForeColor = plan.Count == 0 ? Ui.Accent : Ui.Muted, Location = new Point(0, y + 26), Size = new Size(630, a.FasterPossible() != null ? 40 : 22), UseMnemonic = false
                 });
@@ -17931,7 +19275,7 @@ namespace MouseSettingsApp
             netInfo.Text = netChanges.Count > 0 && picked == 0
                 ? "Only unticked settings are left (" + off + "), so they stay as they are." + testText
                 : netChanges.Count == 0
-                ? "Everything GearDeck sets is already right for gaming." + testText + (netUndoBtn.Enabled ? " Undo puts back how it was." : "")
+                ? "Everything Axiontune sets is already right for gaming." + testText + (netUndoBtn.Enabled ? " Undo puts back how it was." : "")
                 : picked + " setting" + (picked == 1 ? "" : "s") + " ticked to change" + (off > 0 ? " (" + off + " unticked, left alone)" : "") +
                   ". Untick any you don't want." + (tests > 0 ? testText : " Test settings sets them.") + " The internet drops briefly.";
         }
@@ -17990,7 +19334,7 @@ namespace MouseSettingsApp
             netBusy = true;
             netUndoBtn.Enabled = netDefBtn.Enabled = netCheckBtn.Enabled = netTestBtn.Enabled = false;
             netInfo.Text = busyText + " Click Yes when Windows asks.";
-            SetStatus(busyText + " Click Yes when Windows asks for GearDeck.");
+            SetStatus(busyText + " Click Yes when Windows asks for Axiontune.");
             string err = null;
             List<NetAdapter> after = null;
             RunInBackground(() =>
@@ -18334,7 +19678,7 @@ namespace MouseSettingsApp
             u.All.Enabled = on && devs.Count > 1;
             if (!on)
             {
-                u.Info.Text = rgbScanning ? "Looking for lights..." : rgbScanned ? "No " + word + " with lights GearDeck can drive was found." : "";
+                u.Info.Text = rgbScanning ? "Looking for lights..." : rgbScanned ? "No " + word + " with lights Axiontune can drive was found." : "";
                 u.How.Text = "Works with Razer, Logitech G" + (u.Kind == 1 ? ", GravaStar" : "") + (u.Kind == 2 ? ", PlayStation (USB)" : "") +
                              " and any " + word + " that has the standard Windows lighting protocol.";
                 foreach (var b in u.Fx) RgbMark(b, false);
@@ -18708,7 +20052,7 @@ namespace MouseSettingsApp
             AddTitle(p, "DNS");
             p.Controls.Add(new Label
             {
-                Text = "DNS turns names like twitch.tv into addresses. GearDeck times the big DNS services from your PC and connection and sets the fastest.",
+                Text = "DNS turns names like twitch.tv into addresses. Axiontune times the big DNS services from your PC and connection and sets the fastest.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 40), Size = new Size(650, 36), UseMnemonic = false
             });
             dnsNow = new Label { Font = Ui.Small, Location = new Point(0, 80), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true };
@@ -18873,7 +20217,7 @@ namespace MouseSettingsApp
             AddTitle(p, "Streaming");
             p.Controls.Add(new Label
             {
-                Text = "The best streaming settings for this PC and your internet. GearDeck sets them in OBS for you.",
+                Text = "The best streaming settings for this PC and your internet. Axiontune sets them in OBS for you.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 40), Size = new Size(650, 22), UseMnemonic = false
             });
             stPc = new Label { Font = Ui.Small, Location = new Point(0, 66), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true };
@@ -19043,15 +20387,15 @@ namespace MouseSettingsApp
             stState.Text = stApp == null ? "No streaming app found" : stApp.Name + (stAppOpen ? " (open)" : "") + (obs ? "  ·  " + (stService ?? "no site yet") : "");
             string others = stApps.Count > 1 ? " Also on this PC: " + string.Join(", ", stApps.Skip(1).Select(a => a.Name)) + "." : "";
             stNote.Text = stApp == null ? "No streaming app found (OBS, Streamlabs, XSplit, PRISM, Meld, TikTok LIVE Studio). These settings work in any of them."
-                : !stApp.Obs ? "GearDeck can only change OBS by itself. In " + stApp.Name + ", set these under Settings (Output and Video)." + others
+                : !stApp.Obs ? "Axiontune can only change OBS by itself. In " + stApp.Name + ", set these under Settings (Output and Video)." + others
                 : !obs ? "Open OBS once so it makes its settings, then come back." + others
                 : !sameSite ? "OBS is set to stream to " + stService + ". Pick " + stService + " above, or change the service in OBS first."
                 : change == 0 ? "OBS already has the best settings."
-                : !auto ? change + " setting" + (change == 1 ? "" : "s") + " differ from the best (in orange). Click Change OBS for me to have GearDeck set them." + others
-                : sp == null ? "Testing your internet first, then GearDeck sets OBS for you." + others
-                : stPending ? "GearDeck sets these in OBS as soon as you close it (OBS saves over its settings when it closes)." + others
+                : !auto ? change + " setting" + (change == 1 ? "" : "s") + " differ from the best (in orange). Click Change OBS for me to have Axiontune set them." + others
+                : sp == null ? "Testing your internet first, then Axiontune sets OBS for you." + others
+                : stPending ? "Axiontune sets these in OBS as soon as you close it (OBS saves over its settings when it closes)." + others
                 : change + " setting" + (change == 1 ? "" : "s") + " OBS didn't keep." + others;
-            if (change == 0 && obs) stNote.Text = (auto ? "OBS has the best settings. GearDeck keeps them up to date when your internet changes." : "OBS already has the best settings.") + others;
+            if (change == 0 && obs) stNote.Text = (auto ? "OBS has the best settings. Axiontune keeps them up to date when your internet changes." : "OBS already has the best settings.") + others;
         }
 
         static readonly Color DiscOrange = Color.FromArgb(232, 150, 60);
@@ -19087,7 +20431,7 @@ namespace MouseSettingsApp
             string err;
             try { err = StreamTune.Apply(stObsDir, stPlan, stSpecs); } catch (Exception ex) { err = "Couldn't change OBS's settings: " + ex.Message; }
             if (err != null) { SetStatus(err); return false; }
-            SetStatus("GearDeck put the best streaming settings in OBS (" + stPlan.Width + "x" + stPlan.Height + " " + stPlan.Fps + " fps, " + stPlan.Bitrate + " kbps).");
+            SetStatus("Axiontune put the best streaming settings in OBS (" + stPlan.Width + "x" + stPlan.Height + " " + stPlan.Fps + " fps, " + stPlan.Bitrate + " kbps).");
             ShowStream();
             return true;
         }
@@ -19102,13 +20446,13 @@ namespace MouseSettingsApp
                 try { StreamTune.Undo(stObsDir); } catch (Exception ex) { err = ex.Message; }
                 if (err != null) { SetStatus("Couldn't put OBS back: " + err); return; }
                 try { Store.StreamAuto = false; } catch { }
-                SetStatus("OBS has your old settings back. GearDeck won't change it until you click Change OBS for me.");
+                SetStatus("OBS has your old settings back. Axiontune won't change it until you click Change OBS for me.");
             }
             else
             {
                 try { Store.StreamAuto = true; } catch { }
                 stApplied = false;
-                SetStatus("GearDeck sets OBS for you again.");
+                SetStatus("Axiontune sets OBS for you again.");
             }
             ShowStream();
         }
@@ -19334,7 +20678,7 @@ namespace MouseSettingsApp
                     : "Normal use: every app runs at full speed.";
                 appState.ForeColor = appGamingNow ? Ui.Green : Ui.Muted;
                 int found = have.Count(h => h);
-                appNote.Text = (found == 0 ? "None of the browsers or game launchers GearDeck knows are on this PC." : found + " found on this PC, " + open + " open now. GearDeck keeps this going while it runs.");
+                appNote.Text = (found == 0 ? "None of the browsers or game launchers Axiontune knows are on this PC." : found + " found on this PC, " + open + " open now. Axiontune keeps this going while it runs.");
             });
         }
 
@@ -19507,7 +20851,7 @@ namespace MouseSettingsApp
             gnInfo.Text = changed ? "Click Save to keep your changes. Windows will ask for your OK."
                 : playing >= 0 ? games[playing].Name + " is open" + (gnActive.Contains(games[playing].Key) ? ": its traffic has top priority right now ✓" : ". Turn it on and Save to give it priority.")
                 : on == 0 ? "Pick your games and click Save. Windows gives them top network priority, also after a restart."
-                : on + " game" + (on == 1 ? " has" : "s have") + " top network priority, also after a restart (GearDeck can be closed).";
+                : on + " game" + (on == 1 ? " has" : "s have") + " top network priority, also after a restart (Axiontune can be closed).";
         }
 
         void BuildDelayPage(Panel p)
@@ -19518,7 +20862,7 @@ namespace MouseSettingsApp
                 Text = "Shows how much delay each device adds before your PC gets what you do. Turn it on, then use your gear with this window open: move the mouse, move the controller sticks.",
                 Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 38), Size = new Size(650, 40), UseMnemonic = false
             });
-            delaySwitch = MakeToggle(p, "Check input delay", "Off: nothing is measured. On: GearDeck measures live while its window is open.", 84);
+            delaySwitch = MakeToggle(p, "Check input delay", "Off: nothing is measured. On: Axiontune measures live while its window is open.", 84);
             delaySwitch.Checked = Store.DelayCheck;
             delaySwitch.CheckedChanged += delegate
             {
@@ -19708,7 +21052,7 @@ namespace MouseSettingsApp
             else
             {
                 dlValue[1].Text = kbReadDone ? "≈ 0.50 ms" : "Checking..."; dlValue[1].ForeColor = Ui.Muted;
-                dlDetail[1].Text = kbReadDone ? "GearDeck can't read this keyboard's rate. Most keyboards send 1000 readings a second (about 0.5 ms)." : "";
+                dlDetail[1].Text = kbReadDone ? "Axiontune can't read this keyboard's rate. Most keyboards send 1000 readings a second (about 0.5 ms)." : "";
             }
 
             // Controller
@@ -19874,7 +21218,7 @@ namespace MouseSettingsApp
         bool navRight = Store.NavRight, navCompact = Store.NavCompact;
         int navHidden = Store.NavHidden;
         const int NavCompactWidth = 68;
-        readonly ToolTip navTips = new ToolTip();
+        readonly ToolTip navTips = Ui.Tip();
         Button[] layoutSideBtns, layoutStyleBtns, layoutShowBtns, layoutStartBtns;
         static readonly string[] SectionNames = { "Mouse", "Keyboard", "Controller", "Monitor", "Network", "Input delay", "Apps" };
 
@@ -19888,9 +21232,14 @@ namespace MouseSettingsApp
         }
 
         // Puts the sidebar buttons in place for the chosen style and sections, then lays the window out again.
+        // Sidebar headings (text, top in normal-size units); an empty text is a plain divider line.
+        readonly List<KeyValuePair<string, int>> navLabels = new List<KeyValuePair<string, int>>();
+        static readonly int[] NavGroupStart = { 0, 4 };
+        static readonly string[] NavGroupName = { "DEVICES", "SYSTEM" };
         void ApplyNavLayout(bool relayout)
         {
-            int y = 70;
+            navLabels.Clear();
+            int y = 66;
             for (int i = 0; i < navButtons.Length; i++)
             {
                 var b = navButtons[i];
@@ -19898,12 +21247,28 @@ namespace MouseSettingsApp
                 b.Visible = show;
                 b.Compact = navCompact;
                 navTips.SetToolTip(b, navCompact ? b.Text : null);
+                int gi = Array.IndexOf(NavGroupStart, i);
+                if (gi >= 0)
+                {
+                    int end = gi + 1 < NavGroupStart.Length ? NavGroupStart[gi + 1] : navButtons.Length - 1;
+                    bool any = false;
+                    for (int k = i; k < end; k++) if (!GroupHidden(k)) any = true;
+                    if (any) { navLabels.Add(new KeyValuePair<string, int>(navCompact ? "" : NavGroupName[gi], y)); y += navCompact ? 12 : 26; }
+                }
                 if (!show) continue;
+                if (i == navButtons.Length - 1)
+                {
+                    // App sits at the foot of the sidebar, under a divider
+                    int foot = (int)(navPanel.ClientSize.Height / Math.Max(0.1f, Ui.Zoom)) - (navCompact ? 48 : 54) - 16;
+                    y = Math.Max(y + 16, foot);
+                    navLabels.Add(new KeyValuePair<string, int>("", y - 10));
+                }
                 Place(b, navCompact ? new Rectangle(10, y, 48, 48) : new Rectangle(12, y, 186, 54));
                 y += navCompact ? 56 : 58;
                 b.Invalidate();
             }
             navTitle.Visible = !navCompact;
+            navPanel.Invalidate();
             if (!relayout) return;
             ApplyLayout();
             Invalidate(true);
@@ -19913,7 +21278,7 @@ namespace MouseSettingsApp
         void BuildLayoutPage(Panel p)
         {
             AddTitle(p, "Layout");
-            p.Controls.Add(new Label { Text = "Change how GearDeck's window is laid out. Changes show right away and are saved.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 46), Size = new Size(650, 22) });
+            p.Controls.Add(new Label { Text = "Change how Axiontune's window is laid out. Changes show right away and are saved.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 46), Size = new Size(650, 22) });
 
             p.Controls.Add(new Label { Text = "Sidebar side", Font = Ui.Bold, Location = new Point(0, 84), Size = new Size(300, 26) });
             layoutSideBtns = new Button[2];
@@ -19953,13 +21318,13 @@ namespace MouseSettingsApp
             }
             p.Controls.Add(new Label { Text = "Highlighted ones show. App always stays, so you can get back here.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 342), Size = new Size(650, 22) });
 
-            p.Controls.Add(new Label { Text = "Open GearDeck on", Font = Ui.Bold, Location = new Point(0, 380), Size = new Size(300, 26) });
+            p.Controls.Add(new Label { Text = "Open Axiontune on", Font = Ui.Bold, Location = new Point(0, 380), Size = new Size(300, 26) });
             layoutStartBtns = new Button[SectionNames.Length + 1];
             for (int i = 0; i < layoutStartBtns.Length; i++)
             {
                 int sg = i;
                 var b = Ui.MakeButton(i == 0 ? "Last page" : SectionNames[i - 1], new Rectangle(i * 83, 410, 78, 42), false);
-                b.Click += delegate { try { Store.StartGroup = sg; } catch { } UpdateLayoutButtons(); SetStatus("GearDeck will open on " + (sg == 0 ? "the last page you used" : SectionNames[sg - 1]) + " - saved."); };
+                b.Click += delegate { try { Store.StartGroup = sg; } catch { } UpdateLayoutButtons(); SetStatus("Axiontune will open on " + (sg == 0 ? "the last page you used" : SectionNames[sg - 1]) + " - saved."); };
                 layoutStartBtns[i] = b; p.Controls.Add(b);
             }
 
@@ -20007,12 +21372,12 @@ namespace MouseSettingsApp
             chkStartup = MakeToggle(p, "Start with Windows", StartupText, 172);
             startupDesc = p.Controls[p.Controls.Count - 1] as Label;   // MakeToggle adds the description last
             chkTray = MakeToggle(p, "Keep running in the tray when I close the window", "Closing the window hides it next to the clock instead of quitting.", 222);
-            chkCount = MakeToggle(p, "Count me as a GearDeck user", "Adds 1 to an anonymous count every few minutes. No name, id or settings are sent.", 272);
+            chkCount = MakeToggle(p, "Count me as a Axiontune user", "Adds 1 to an anonymous count every few minutes. No name, id or settings are sent.", 272);
             chkCount.Checked = !Store.CountOff;
             chkCount.CheckedChanged += delegate
             {
                 try { Store.CountOff = !chkCount.Checked; } catch { }
-                SetStatus(chkCount.Checked ? "GearDeck counts you as a user again." : "GearDeck won't count you anymore.");
+                SetStatus(chkCount.Checked ? "Axiontune counts you as a user again." : "Axiontune won't count you anymore.");
             };
             chkStartup.CheckedChanged += delegate
             {
@@ -20027,53 +21392,20 @@ namespace MouseSettingsApp
                 try { Store.TrayMode = chkTray.Checked; } catch { }
             };
 
-            p.Controls.Add(new Label { Text = "Light or dark", Font = Ui.Bold, Location = new Point(0, 326), Size = new Size(300, 26) });
-            modeBtns = new Button[Ui.ModeNames.Length];
-            for (int i = 0; i < modeBtns.Length; i++)
-            {
-                var b = Ui.MakeButton(Ui.ModeNames[i], new Rectangle(i * 172, 352, 160, 40), false);
-                int idx = i;
-                b.Click += delegate { ChangeMode(idx); };
-                modeBtns[i] = b;
-                p.Controls.Add(b);
-            }
+            p.Controls.Add(new Label { Text = "Light, dark, Galaxy, colors, corners, size and font are on the Look tab; moving backgrounds on Background.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 330), Size = new Size(662, 22), UseMnemonic = false });
 
-            p.Controls.Add(new Label { Text = "App color", Font = Ui.Bold, Location = new Point(0, 400), Size = new Size(300, 26) });
-            colorWheel = new ColorWheel { Bounds = new Rectangle(0, 426, 112, 112) };
-            colorWheel.SetColor(Ui.Accent);
-            colorBar = new BrightBar { Wheel = colorWheel, Bounds = new Rectangle(156, 474, 380, 30) };
-            colorText = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(164, 508), Size = new Size(480, 26), UseMnemonic = false };
-            colorWheel.Changing += delegate { colorBar.Invalidate(); ShowPickedColor(false); };
-            colorBar.Changing += delegate { ShowPickedColor(false); };
-            colorWheel.Picked += delegate { UseWheelColor(); };
-            colorBar.Picked += delegate { UseWheelColor(); };
-            p.Controls.AddRange(new Control[] { colorWheel, colorBar, colorText });
-
-            swatches = new ThemeSwatch[Ui.ThemeNames.Length];
-            var tips = new ToolTip();
-            for (int i = 0; i < swatches.Length; i++)
-            {
-                var sw = new ThemeSwatch { Index = i, Bounds = new Rectangle(160 + i * 46, 426, 42, 42), Selected = i == Ui.Theme };
-                int idx = i;
-                sw.Click += delegate { ChangeTheme(idx); };
-                tips.SetToolTip(sw, Ui.ThemeNames[i]);
-                swatches[i] = sw;
-                p.Controls.Add(sw);
-            }
-            ShowPickedColor(true);
-
-            var quit = Ui.MakeButton("Quit GearDeck", new Rectangle(0, 544, 130, 34), false);
+            var quit = Ui.MakeButton("Quit Axiontune", new Rectangle(0, 380, 130, 34), false);
             quit.Click += delegate { QuitApp(); };
             p.Controls.Add(quit);
-            var backup = Ui.MakeButton("Back up settings...", new Rectangle(140, 544, 145, 34), false);
-            var restore = Ui.MakeButton("Restore backup...", new Rectangle(295, 544, 135, 34), false);
+            var backup = Ui.MakeButton("Back up settings...", new Rectangle(140, 380, 145, 34), false);
+            var restore = Ui.MakeButton("Restore backup...", new Rectangle(295, 380, 135, 34), false);
             backup.Click += delegate { BackupSettings(); };
             restore.Click += delegate { RestoreSettings(); };
             p.Controls.Add(backup); p.Controls.Add(restore);
-            appUpdateBtn = Ui.MakeButton("Check for updates", new Rectangle(442, 544, 208, 34), false);
+            appUpdateBtn = Ui.MakeButton("Check for updates", new Rectangle(442, 380, 208, 34), false);
             appUpdateBtn.Click += delegate { if (updateReady) { RestartAfterExit = true; QuitApp(); } else CheckUpdates(true); };
             p.Controls.Add(appUpdateBtn);
-            versionLabel = new Label { Text = "Version " + Updater.Version + (Updater.TestSource() != null ? "  (test copy)" : ""), Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(442, 552), Size = new Size(208, 24), UseMnemonic = false };
+            versionLabel = new Label { Text = "Version " + Updater.Version + (Updater.TestSource() != null ? "  (test copy)" : ""), Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(442, 420), Size = new Size(208, 24), UseMnemonic = false };
             p.Controls.Add(versionLabel);
             publishBtn = Ui.MakeButton("Publish update", new Rectangle(508, 100, 142, 46), false);
             publishBtn.Visible = false;
@@ -20094,8 +21426,8 @@ namespace MouseSettingsApp
             {
                 string dir = Store.PublishDir;
                 if (string.IsNullOrEmpty(dir)) return null;
-                string s = Path.Combine(dir, "Publish-GearDeck.ps1");
-                return File.Exists(s) && File.Exists(Path.Combine(dir, "GearDeck.cs")) ? s : null;
+                string s = Updater.PublishScriptIn(dir);
+                return s != null && File.Exists(Store.CodeIn(dir)) ? s : null;
             }
         }
 
@@ -20105,7 +21437,7 @@ namespace MouseSettingsApp
             {
                 string script = PublishScript;
                 if (script == null) return null;
-                var m = Regex.Match(File.ReadAllText(Path.Combine(Path.GetDirectoryName(script), "GearDeck.cs")), "public const string Version = \"([0-9.]+)\";");
+                var m = Regex.Match(File.ReadAllText(Store.CodeIn(Path.GetDirectoryName(script))), "public const string Version = \"([0-9.]+)\";");
                 return m.Success ? m.Groups[1].Value : null;
             }
             catch { return null; }
@@ -20165,7 +21497,7 @@ namespace MouseSettingsApp
             }, () =>
             {
                 if (cur < 0 && all < 0) { liveText = "Live count: couldn't reach the counter"; ShowUsers(); return; }
-                liveText = "Live: " + Math.Max(Math.Max(cur, prev), 0) + " using GearDeck now  ·  " + Math.Max(today, 0) + " today  ·  " + Math.Max(all, 0) + " in all";
+                liveText = "Live: " + Math.Max(Math.Max(cur, prev), 0) + " using Axiontune now  ·  " + Math.Max(today, 0) + " today  ·  " + Math.Max(all, 0) + " in all";
                 ShowUsers();
             });
         }
@@ -20288,16 +21620,16 @@ namespace MouseSettingsApp
             string liveNow = Updater.LiveVersion(), srcNow = SourceVersion();
             if (srcNow != null && liveNow != null && !Updater.Newer(srcNow, liveNow))
             {
-                ShowPublishBox("Nothing new to publish", "Everyone already has GearDeck " + liveNow + ".", false, "Close");
+                ShowPublishBox("Nothing new to publish", "Everyone already has Axiontune " + liveNow + ".", false, "Close");
                 RefreshPublishButton();
                 return;
             }
-            string code = File.ReadAllText(Path.Combine(Path.GetDirectoryName(script), "GearDeck.cs"));
+            string code = File.ReadAllText(Store.CodeIn(Path.GetDirectoryName(script)));
             var vm = Regex.Match(code, "public const string Version = \"([0-9.]+)\";");
             var wm = Regex.Match(code, "public const string WhatsNew = \"((?:[^\"\\\\]|\\\\.)*)\";");
             publishVer = vm.Success ? vm.Groups[1].Value : "?";
             string notes = wm.Success ? Regex.Unescape(wm.Groups[1].Value) : "";
-            ShowPublishBox("Send GearDeck " + publishVer + " to everyone?",
+            ShowPublishBox("Send Axiontune " + publishVer + " to everyone?",
                 (liveNow != null ? "Everyone has " + liveNow + " now.  " : "") + "What's new:\n" + notes, true, "Cancel");
         }
 
@@ -20308,8 +21640,8 @@ namespace MouseSettingsApp
             publishing = true;
             publishBtn.Enabled = false;
             publishBtn.Text = "Publishing...";
-            ShowPublishBox("Sending GearDeck " + ver + " to everyone...", "This takes about a minute. You can keep using GearDeck.", false, null);
-            SetStatus("Sending GearDeck " + ver + " to everyone...");
+            ShowPublishBox("Sending Axiontune " + ver + " to everyone...", "This takes about a minute. You can keep using Axiontune.", false, null);
+            SetStatus("Sending Axiontune " + ver + " to everyone...");
             var output = new StringBuilder();
             int exit = -1;
             RunInBackground(() =>
@@ -20334,9 +21666,9 @@ namespace MouseSettingsApp
                 string text = output.ToString();
                 if (exit == 0 && text.Contains("released"))
                 {
-                    SetStatus("GearDeck " + ver + " is published.");
-                    ShowPublishBox("GearDeck " + ver + " is published ✓",
-                        "Everyone's GearDeck picks it up within an hour, or right away with \"Check for updates\".\n\nDownload link: https://github.com/zythe27/GearDeck/releases/latest/download/GearDeck.zip",
+                    SetStatus("Axiontune " + ver + " is published.");
+                    ShowPublishBox("Axiontune " + ver + " is published ✓",
+                        "Everyone's Axiontune picks it up within an hour, or right away with \"Check for updates\".\n\nDownload link: https://github.com/zythe27/GearDeck/releases/latest/download/Axiontune.zip",
                         false, "Close");
                 }
                 else
@@ -20348,7 +21680,7 @@ namespace MouseSettingsApp
                     bool updateOut = text.Contains("uploaded update.txt");
                     SetStatus(updateOut ? "The update went out, but the download zip wasn't made." : "Publishing didn't finish.");
                     ShowPublishBox("Publishing didn't finish",
-                        (updateOut ? "The update went out: copies of GearDeck get " + ver + ". Only the GearDeck.zip download for new people wasn't made."
+                        (updateOut ? "The update went out: copies of Axiontune get " + ver + ". Only the Axiontune.zip download for new people wasn't made."
                                    : "Nothing new was sent.") + "\n\n" + why, false, "Close");
                 }
                 RefreshPublishButton();
@@ -20386,13 +21718,13 @@ namespace MouseSettingsApp
                     appUpdateBtn.Text = "Restart to update";
                     appUpdateBtn.BackColor = Ui.Accent; appUpdateBtn.ForeColor = Color.White; appUpdateBtn.FlatAppearance.BorderColor = Ui.Accent;
                     versionLabel.Text = "Version " + Updater.Version + " → " + r.NewVersion + " ready";
-                    SetStatus("GearDeck " + r.NewVersion + " is downloaded" + (string.IsNullOrEmpty(r.Notes) ? "" : " (" + r.Notes + ")") + ". Click \"Restart to update\" on the App page.");
+                    SetStatus("Axiontune " + r.NewVersion + " is downloaded" + (string.IsNullOrEmpty(r.Notes) ? "" : " (" + r.Notes + ")") + ". Click \"Restart to update\" on the App page.");
                     // Tell the user: a bar on every page, and a Windows notice once per new version (click it to open GearDeck).
                     ShowUpdateBar(r.NewVersion, r.Notes);
                     if (r.NewVersion != updateTold)
                     {
                         updateTold = r.NewVersion;
-                        try { tray.ShowBalloonTip(6000, "GearDeck " + r.NewVersion + " is ready", "Click here, then \"Restart to update\".", ToolTipIcon.Info); } catch { }
+                        try { tray.ShowBalloonTip(6000, "Axiontune " + r.NewVersion + " is ready", "Click here, then \"Restart to update\".", ToolTipIcon.Info); } catch { }
                     }
                 }
                 else if (r.Error != null) { if (manual) SetStatus(r.Error); }
@@ -20460,10 +21792,647 @@ namespace MouseSettingsApp
         void ChangeMode(int mode)
         {
             try { Store.Mode = mode; } catch { }
-            bool dark = Ui.ModeIsDark(mode);
-            if (dark != Ui.Dark) ApplyPalette(() => { Ui.ApplyMode(dark); Ui.ApplyTheme(Ui.Theme); });
+            bool dark = Ui.ModeIsDark(mode), galaxy = mode == Ui.GalaxyMode;
+            if (dark != Ui.Dark || galaxy != Ui.Galaxy) ApplyPalette(() => { Ui.ApplyMode(dark, galaxy); Ui.ApplyTheme(Ui.Theme); });
             UpdateModeButtons();
             SetStatus((mode == 2 ? "Following Windows (" + (dark ? "dark" : "light") + " right now)" : Ui.ModeNames[mode] + " mode") + " - saved.");
+        }
+
+        // ------------------------------------------------------------------ Look tab
+        Button[] cornerBtns, sizeBtns, fontBtns;
+        Button fontRestart;
+        Label fontNote;
+        readonly int fontAtStart = Store.UiFont;
+        static readonly int[] SizeOrder = { 1, 0, 2, 3 };   // buttons 90%, 100%, 115%, 130% -> Ui.SizeChoices
+        static readonly int[] CornerOrder = { 0, 3, 1, 2 }; // buttons Angled, Rounded, Square, Extra round -> saved number
+
+        static Label Heading(Panel p, string text, int y)
+        {
+            var l = new Label { Text = text.ToUpperInvariant(), Font = Ui.Bold, Location = new Point(0, y), Size = new Size(640, 26), UseMnemonic = false };
+            p.Controls.Add(l);
+            return l;
+        }
+
+        static Button[] ChoiceRow(Panel p, string[] names, int y, int width, Action<int> pick)
+        {
+            var row = new Button[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                int idx = i;
+                var b = Ui.MakeButton(names[i], new Rectangle(i * (width + 12), y, width, 40), false);
+                b.Click += delegate { pick(idx); };
+                row[i] = b;
+                p.Controls.Add(b);
+            }
+            return row;
+        }
+
+        void BuildLookPage(Panel p)
+        {
+            AddTitle(p, "Look");
+            Heading(p, "Mode", 40);
+            modeBtns = new Button[Ui.ModeNames.Length];
+            int[] order = { 0, 1, 3, 2 };                     // Light, Dark, Galaxy, Match Windows
+            for (int k = 0; k < order.Length; k++)
+            {
+                int idx = order[k];
+                var b = Ui.MakeButton(Ui.ModeNames[idx], new Rectangle(k * 162, 68, 150, 40), false);
+                b.Click += delegate { ChangeMode(idx); };
+                modeBtns[idx] = b;
+                p.Controls.Add(b);
+            }
+
+            Heading(p, "App color", 124);
+            colorWheel = new ColorWheel { Bounds = new Rectangle(0, 152, 112, 112) };
+            colorWheel.SetColor(Ui.Accent);
+            colorBar = new BrightBar { Wheel = colorWheel, Bounds = new Rectangle(156, 204, 380, 30) };
+            colorText = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(164, 240), Size = new Size(480, 26), UseMnemonic = false };
+            colorWheel.Changing += delegate { colorBar.Invalidate(); ShowPickedColor(false); };
+            colorBar.Changing += delegate { ShowPickedColor(false); };
+            colorWheel.Picked += delegate { UseWheelColor(); };
+            colorBar.Picked += delegate { UseWheelColor(); };
+            p.Controls.AddRange(new Control[] { colorWheel, colorBar, colorText });
+            swatches = new ThemeSwatch[Ui.ThemeNames.Length];
+            var tips = Ui.Tip();
+            for (int i = 0; i < swatches.Length; i++)
+            {
+                var sw = new ThemeSwatch { Index = i, Bounds = new Rectangle(160 + i * 46, 152, 42, 42), Selected = i == Ui.Theme };
+                int idx = i;
+                sw.Click += delegate { ChangeTheme(idx); };
+                tips.SetToolTip(sw, Ui.ThemeNames[i]);
+                swatches[i] = sw;
+                p.Controls.Add(sw);
+            }
+            ShowPickedColor(true);
+
+            Heading(p, "Corners", 286);
+            cornerBtns = ChoiceRow(p, new[] { "Angled", "Rounded", "Square", "Extra round" }, 314, 150, i =>
+            {
+                try { Store.Corners = CornerOrder[i]; } catch { }
+                Ui.SetCorners(CornerOrder[i]);
+                UpdateLookButtons();
+                Refresh();
+                SetStatus("Corners: " + cornerBtns[i].Text + " - saved.");
+            });
+
+            Heading(p, "App size", 370);
+            sizeBtns = ChoiceRow(p, new[] { "90%", "100%", "115%", "130%" }, 398, 150, i =>
+            {
+                int idx = SizeOrder[i];
+                try { Store.UiSize = idx; } catch { }
+                Ui.SizeScale = Ui.SizeChoices[idx];
+                ApplyMinSize();
+                ApplyLayout();
+                UpdateLookButtons();
+                SetStatus("App size " + sizeBtns[i].Text + " - saved. A bigger window makes it a little bigger still.");
+            });
+
+            Heading(p, "Font", 454);
+            fontBtns = ChoiceRow(p, new[] { "Clean", "Gamer" }, 482, 150, i =>
+            {
+                try { Store.UiFont = i; } catch { }
+                UpdateLookButtons();
+                SetStatus(i == fontAtStart ? "Font kept as it is." : "Font saved. It changes when Axiontune restarts.");
+            });
+            for (int i = 0; i < fontBtns.Length; i++) fontBtns[i].Font = new Font(Ui.FontChoices[i], 10F);
+            fontRestart = Ui.MakeButton("Restart now", new Rectangle(324, 482, 150, 40), true);
+            fontRestart.Click += delegate { RestartAfterExit = true; QuitApp(); };
+            p.Controls.Add(fontRestart);
+            fontNote = new Label { Text = "The new font shows after Axiontune restarts.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 530), Size = new Size(640, 22), UseMnemonic = false };
+            p.Controls.Add(fontNote);
+            UpdateLookButtons();
+        }
+
+        void UpdateLookButtons()
+        {
+            if (cornerBtns == null) return;
+            int cn = Store.Corners, sz = Store.UiSize, fn = Store.UiFont;
+            for (int i = 0; i < cornerBtns.Length; i++) StyleChoice(cornerBtns[i], CornerOrder[i] == cn);
+            for (int i = 0; i < sizeBtns.Length; i++) StyleChoice(sizeBtns[i], SizeOrder[i] == sz);
+            for (int i = 0; i < fontBtns.Length; i++) StyleChoice(fontBtns[i], i == fn);
+            fontRestart.Visible = fontNote.Visible = fn != fontAtStart;
+        }
+
+        // ------------------------------------------------------------------ Background tab
+        Button[] bgStyleBtns, bgAreaBtns, bgSpeedBtns, bgStrengthBtns, bgFpsBtns;
+        static readonly int[] BgFpsValues = { 20, 30, 45, 60 };
+        Label bgFpsWarn;
+        Button bgPickBtn;
+        Label bgPicLabel;
+        CheckBox chkBgAlways;
+        System.Windows.Forms.Timer bgTimer;
+        readonly Stopwatch bgClock = new Stopwatch();
+        volatile bool bgGame, bgGameChecking;
+        int bgTicks;
+        readonly List<Control> bgSeeThrough = new List<Control>();
+
+        void BuildBackgroundPage(Panel p)
+        {
+            AddTitle(p, "Background");
+            p.Controls.Add(new Label { Text = "A moving background behind the sidebar or the whole window. It pauses while a game is open and when Axiontune is minimized, so it never costs you frames.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 40), Size = new Size(650, 40), UseMnemonic = false });
+            Heading(p, "Style", 84);
+            bgStyleBtns = new Button[Backdrop.Names.Length];
+            for (int i = 0; i < bgStyleBtns.Length; i++)
+            {
+                int idx = i;
+                var b = Ui.MakeButton(Backdrop.Names[i], new Rectangle((i % 4) * 162, 112 + (i / 4) * 48, 150, 40), false);
+                b.Click += delegate { SetBgStyle(idx); };
+                bgStyleBtns[i] = b;
+                p.Controls.Add(b);
+            }
+            bgPickBtn = Ui.MakeButton("Pick a picture or GIF...", new Rectangle(0, 216, 220, 38), false);
+            bgPickBtn.Click += delegate { PickBgPicture(); };
+            var weBtn = Ui.MakeButton("Wallpaper Engine...", new Rectangle(232, 216, 200, 38), false);
+            weBtn.Click += delegate { PickWallpaperEngine(); };
+            bgPicLabel = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(444, 216), Size = new Size(210, 40), UseMnemonic = false, AutoEllipsis = true };
+            p.Controls.Add(bgPickBtn); p.Controls.Add(weBtn); p.Controls.Add(bgPicLabel);
+
+            Heading(p, "Where", 270);
+            bgAreaBtns = ChoiceRow(p, new[] { "Sidebar only", "Whole window" }, 298, 200, i =>
+            {
+                try { Store.BgArea = i; } catch { }
+                Backdrop.Area = i;
+                RestartBackdrop();
+                SetStatus(i == 0 ? "The background moves behind the sidebar - saved." : "The background moves behind the whole window - saved.");
+            });
+            // Speed and Strength side by side, so Frame rate fits on the card too
+            Heading(p, "Speed", 352).Width = 300;
+            bgSpeedBtns = ChoiceRow(p, new[] { "Slow", "Normal", "Fast" }, 380, 98, i =>
+            {
+                try { Store.BgSpeed = i; } catch { }
+                Backdrop.Speed = i;
+                UpdateBgButtons();
+            });
+            var strHead = Heading(p, "Strength", 352); strHead.Left = 336; strHead.Width = 300;
+            bgStrengthBtns = ChoiceRow(p, new[] { "Subtle", "Medium", "Strong" }, 380, 98, i =>
+            {
+                try { Store.BgStrength = i; } catch { }
+                Backdrop.Strength = i;
+                RestartBackdrop();
+            });
+            foreach (var sb in bgStrengthBtns) sb.Left += 336;
+            Heading(p, "Frame rate", 434);
+            bgFpsBtns = ChoiceRow(p, new[] { "20 fps", "30 fps", "45 fps", "60 fps" }, 462, 150, i =>
+            {
+                try { Store.BgFps = i; } catch { }
+                RestartBackdrop();
+                UpdateBgButtons();
+                SetStatus("Background at " + BgFpsValues[i] + " frames a second - saved.");
+            });
+            bgFpsWarn = new Label { Font = Ui.Small, Location = new Point(0, 506), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true };
+            p.Controls.Add(bgFpsWarn);
+            chkBgAlways = MakeToggle(p, "Keep moving when Axiontune isn't in front", "Normally it pauses when you click another window. An open game always pauses it.", 536);
+            chkBgAlways.Checked = Store.BgAlways;
+            chkBgAlways.CheckedChanged += delegate
+            {
+                try { Store.BgAlways = chkBgAlways.Checked; } catch { }
+                Backdrop.Always = chkBgAlways.Checked;
+            };
+        }
+
+        void UpdateBgButtons()
+        {
+            if (bgStyleBtns == null) return;
+            for (int i = 0; i < bgStyleBtns.Length; i++) StyleChoice(bgStyleBtns[i], i == Backdrop.Style);
+            for (int i = 0; i < bgAreaBtns.Length; i++) StyleChoice(bgAreaBtns[i], i == Backdrop.Area);
+            for (int i = 0; i < bgSpeedBtns.Length; i++) StyleChoice(bgSpeedBtns[i], i == Backdrop.Speed);
+            for (int i = 0; i < bgStrengthBtns.Length; i++) StyleChoice(bgStrengthBtns[i], i == Backdrop.Strength);
+            int fps = Store.BgFps;
+            for (int i = 0; i < bgFpsBtns.Length; i++) StyleChoice(bgFpsBtns[i], i == fps);
+            bool high = fps >= 2;
+            bgFpsWarn.ForeColor = high ? Ui.Danger : Ui.Muted;
+            bgFpsWarn.Text = high
+                ? "⚠ Warning: " + BgFpsValues[fps] + " fps uses a lot more CPU and can make Axiontune laggy. 30 fps is recommended."
+                : "Higher frame rates look smoother but use more CPU. 30 fps is recommended.";
+            string img = Store.BgImage;
+            bgPicLabel.Text = string.IsNullOrEmpty(img) || !File.Exists(img) ? "No picture yet. GIFs play, others drift slowly."
+                : (Backdrop.PictureMoves ? "Moving picture" : "Still picture") + (Backdrop.Style == Backdrop.Picture ? " is on." : " saved: click \"Your picture\" to use it.");
+        }
+
+        void SetBgStyle(int style)
+        {
+            if (style == Backdrop.Picture && Backdrop.Style != Backdrop.Picture)
+            {
+                string img = Store.BgImage;
+                string err = string.IsNullOrEmpty(img) || !File.Exists(img) ? "none" : Backdrop.LoadPicture(img);
+                if (err != null) { PickBgPicture(); return; }   // nothing usable yet: ask for one
+            }
+            try { Store.BgStyle = style; } catch { }
+            Backdrop.Style = style;
+            RestartBackdrop();
+            SetStatus(style == 0 ? "Moving background turned off." : "Background: " + Backdrop.Names[style] + " - saved.");
+        }
+
+        // Copies the picked picture next to GearDeck's settings (so moving or deleting the original is fine) and turns it on.
+        void PickBgPicture()
+        {
+            string src;
+            using (var dlg = new OpenFileDialog { Title = "Pick a picture or GIF for the background", Filter = "Pictures and GIFs|*.gif;*.png;*.jpg;*.jpeg;*.bmp|All files|*.*" })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                src = dlg.FileName;
+            }
+            string err = Backdrop.LoadPicture(src);   // check it opens before keeping it
+            if (err != null) { SetStatus(err); RestoreBackdropPicture(); return; }
+            try
+            {
+                Directory.CreateDirectory(Store.DataDir);
+                string dest = Path.Combine(Store.DataDir, "background" + Path.GetExtension(src).ToLowerInvariant());
+                if (!string.Equals(Path.GetFullPath(src), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (var old in Directory.GetFiles(Store.DataDir, "background.*")) try { File.Delete(old); } catch { }
+                    File.Copy(src, dest, true);
+                }
+                Store.BgImage = dest;
+            }
+            catch (Exception ex) { SetStatus("Could not keep a copy of the picture: " + ex.Message); }
+            try { Store.BgStyle = Backdrop.Picture; } catch { }
+            Backdrop.Style = Backdrop.Picture;
+            RestartBackdrop();
+            SetStatus("Your " + (Backdrop.PictureMoves ? "GIF" : "picture") + " is the background now - saved.");
+        }
+
+        // ---------------- Wallpaper Engine
+        // The wallpapers you have in Wallpaper Engine (Steam workshop items). Axiontune can't run Wallpaper Engine's own
+        // scenes or videos, so it uses each wallpaper's preview: a moving GIF for most, a still picture for the rest.
+        class WeItem { public string Title, Kind, Preview, Folder; }
+
+        static List<WeItem> FindWallpaperEngine()
+        {
+            var list = new List<WeItem>();
+            var libs = new List<string>();
+            try
+            {
+                string steam = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) as string;
+                if (!string.IsNullOrEmpty(steam))
+                {
+                    steam = steam.Replace('/', '\\');
+                    libs.Add(steam);
+                    string vdf = Path.Combine(steam, @"steamapps\libraryfolders.vdf");
+                    if (File.Exists(vdf))
+                        foreach (Match m in Regex.Matches(File.ReadAllText(vdf), "\"path\"\\s*\"([^\"]+)\""))
+                            libs.Add(m.Groups[1].Value.Replace(@"\\", @"\"));
+                }
+            }
+            catch { }
+            foreach (var lib in libs.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                string ws = Path.Combine(lib, @"steamapps\workshop\content\431960");
+                if (!Directory.Exists(ws)) continue;
+                foreach (var d in Directory.GetDirectories(ws))
+                    try
+                    {
+                        string pj = Path.Combine(d, "project.json");
+                        if (!File.Exists(pj)) continue;
+                        string j = File.ReadAllText(pj, Encoding.UTF8);
+                        Func<string, string> key = k => { var m = Regex.Match(j, "\"" + k + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\""); return m.Success ? Regex.Unescape(m.Groups[1].Value) : ""; };
+                        string prev = key("preview"), file = key("file").ToLowerInvariant();
+                        string pp = Path.Combine(d, prev);
+                        if (prev.Length == 0 || !File.Exists(pp)) continue;
+                        string title = key("title"); if (title.Length == 0) title = Path.GetFileName(d);
+                        string kind = file.EndsWith(".mp4") || file.EndsWith(".webm") || file.EndsWith(".mov") ? "Video" : file.EndsWith(".html") || file.EndsWith(".htm") ? "Web" : "Scene";
+                        list.Add(new WeItem { Title = title, Kind = kind, Preview = pp, Folder = d });
+                    }
+                    catch { }
+            }
+            return list.OrderBy(i => i.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
+        }
+
+        void PickWallpaperEngine()
+        {
+            var items = FindWallpaperEngine();
+            if (items.Count == 0) { SetStatus("No Wallpaper Engine wallpapers found. Subscribe to some in Wallpaper Engine first."); return; }
+            WeItem picked = null;
+            using (var f = new Form { Text = "Wallpaper Engine wallpapers", StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false, MinimizeBox = false, MaximizeBox = false, BackColor = Ui.Page, ForeColor = Ui.Text, Font = Ui.Base, Icon = Icon })
+            {
+                f.ClientSize = Ui.Zr(new Rectangle(0, 0, 860, 600)).Size;
+                var head = new Label { Text = "Pick a wallpaper. Moving ones play their preview; the rest show as a still picture that drifts slowly.", Font = Ui.Zf(Ui.Small), ForeColor = Ui.Muted, Dock = DockStyle.Top, Height = (int)(34 * Ui.Zoom), Padding = new Padding((int)(14 * Ui.Zoom), (int)(10 * Ui.Zoom), 0, 0) };
+                var flow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Ui.Page, Padding = new Padding((int)(10 * Ui.Zoom)) };
+                Ui.ThemeScrollBars(flow);
+                int tw = (int)(196 * Ui.Zoom), th = (int)(150 * Ui.Zoom);
+                var boxes = new List<KeyValuePair<PictureBox, WeItem>>();
+                foreach (var it in items)
+                {
+                    var item = it;
+                    var tile = new Panel { Size = new Size(tw, th + (int)(46 * Ui.Zoom)), Margin = new Padding((int)(6 * Ui.Zoom)), BackColor = Ui.Surface, Cursor = Cursors.Hand };
+                    var pb = new PictureBox { Bounds = new Rectangle(4, 4, tw - 8, th - 8), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Ui.Input, Cursor = Cursors.Hand };
+                    bool moving = item.Preview.EndsWith(".gif", StringComparison.OrdinalIgnoreCase);
+                    var name = new Label { Text = item.Title, Font = Ui.Zf(Ui.Small), ForeColor = Ui.Text, Bounds = new Rectangle(6, th - 2, tw - 12, (int)(22 * Ui.Zoom)), AutoEllipsis = true, UseMnemonic = false, Cursor = Cursors.Hand };
+                    var kind = new Label { Text = item.Kind + (moving ? "  ·  moving" : "  ·  still"), Font = Ui.Zf(Ui.Small), ForeColor = moving ? Ui.Accent : Ui.Muted, Bounds = new Rectangle(6, th + (int)(18 * Ui.Zoom), tw - 12, (int)(20 * Ui.Zoom)), UseMnemonic = false, Cursor = Cursors.Hand };
+                    EventHandler choose = delegate { picked = item; f.DialogResult = DialogResult.OK; };
+                    EventHandler on = delegate { tile.BackColor = Ui.Mix(Ui.Surface, Ui.Accent, 0.3); }, off = delegate { if (!tile.ClientRectangle.Contains(tile.PointToClient(Cursor.Position))) tile.BackColor = Ui.Surface; };
+                    foreach (Control c in new Control[] { tile, pb, name, kind }) { c.Click += choose; c.MouseEnter += on; c.MouseLeave += off; }
+                    tile.Controls.AddRange(new Control[] { pb, name, kind });
+                    flow.Controls.Add(tile);
+                    boxes.Add(new KeyValuePair<PictureBox, WeItem>(pb, item));
+                }
+                f.Controls.Add(flow); f.Controls.Add(head);
+                // previews load in the background (first frame only, made small), so the list opens at once
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    foreach (var kv in boxes)
+                    {
+                        if (f.IsDisposed) return;
+                        Bitmap thumb = null;
+                        try
+                        {
+                            using (var ms = new MemoryStream(File.ReadAllBytes(kv.Value.Preview)))
+                            using (var img = Image.FromStream(ms))
+                            {
+                                float k = Math.Min(1f, 360f / Math.Max(img.Width, img.Height));
+                                thumb = new Bitmap(Math.Max(1, (int)(img.Width * k)), Math.Max(1, (int)(img.Height * k)));
+                                using (var g = Graphics.FromImage(thumb)) { g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear; g.DrawImage(img, 0, 0, thumb.Width, thumb.Height); }
+                            }
+                        }
+                        catch { }
+                        if (thumb == null) continue;
+                        var box = kv.Key; var bmp = thumb;
+                        try { if (!f.IsDisposed && f.IsHandleCreated) f.BeginInvoke((Action)(() => { if (!box.IsDisposed) box.Image = bmp; else bmp.Dispose(); })); else bmp.Dispose(); } catch { bmp.Dispose(); }
+                    }
+                });
+                var res = f.ShowDialog(this);
+                foreach (var kv in boxes) if (kv.Key.Image != null) { kv.Key.Image.Dispose(); kv.Key.Image = null; }
+                if (res != DialogResult.OK || picked == null) return;
+            }
+            string err = Backdrop.LoadPicture(picked.Preview);
+            if (err != null) { SetStatus(err); RestoreBackdropPicture(); return; }
+            try { Store.BgImage = picked.Preview; Store.BgStyle = Backdrop.Picture; } catch { }
+            Backdrop.Style = Backdrop.Picture;
+            RestartBackdrop();
+            SetStatus("\"" + picked.Title + "\" from Wallpaper Engine is the background now - saved." + (Backdrop.PictureMoves ? "" : " It has no moving preview, so it drifts as a still picture."));
+        }
+
+        // After a picture that wouldn't open: the saved one comes back if it was in use.
+        void RestoreBackdropPicture()
+        {
+            if (Backdrop.Style == Backdrop.Picture) Backdrop.LoadPicture(Store.BgImage);
+            RestartBackdrop();
+        }
+
+        // Loads the saved background settings and starts it (from OnLoad).
+        void InitBackdrop()
+        {
+            Backdrop.Root = this;
+            Backdrop.Buffer(this);
+            Backdrop.Buffer(navPanel);
+            Backdrop.Area = Store.BgArea;
+            Backdrop.Speed = Math.Max(0, Math.Min(2, Store.BgSpeed));
+            Backdrop.Strength = Math.Max(0, Math.Min(2, Store.BgStrength));
+            Backdrop.Always = Store.BgAlways;
+            int st = Store.BgStyle;
+            Backdrop.Style = st > 0 && st < Backdrop.Names.Length ? st : 0;
+            if (Backdrop.Style == Backdrop.Picture && Backdrop.LoadPicture(Store.BgImage) != null) Backdrop.Style = 0;
+            navPanel.Paint += (s, e) => { if (Backdrop.On) Backdrop.PaintOn(e.Graphics, navPanel, Ui.Sidebar); PaintNav(e.Graphics); };
+            navPanel.Resize += delegate { if (navButtons != null && WindowState != FormWindowState.Minimized) ApplyNavLayout(false); };
+            ApplyNavLayout(false);
+            Resize += delegate { if (Backdrop.On && WindowState != FormWindowState.Minimized) Backdrop.Step(ClientSize, 0); };
+            bgTimer = new System.Windows.Forms.Timer { Interval = 40 };
+            bgTimer.Tick += delegate { BackdropTick(); };
+            RestartBackdrop();
+        }
+
+        // Applies a change of style, area or strength: see-through controls, a fresh frame and the timer.
+        void RestartBackdrop()
+        {
+            if (bgTimer == null) return;
+            ApplyBackdropLook();
+            if (Backdrop.On)
+            {
+                Backdrop.Step(ClientSize, 0);
+                bgTimer.Interval = Math.Max(10, 1000 / BgFpsValues[Math.Max(0, Math.Min(3, Store.BgFps))]);
+                bgClock.Restart();
+                bgTimer.Start();
+            }
+            else bgTimer.Stop();
+            UpdateBgButtons();
+            Invalidate(true);
+        }
+
+        void BackdropTick()
+        {
+            if (!Backdrop.On) { bgTimer.Stop(); return; }
+            double dt = bgClock.Elapsed.TotalSeconds;
+            bgClock.Restart();
+            if (WindowState == FormWindowState.Minimized || !Visible) return;
+            // A game open: stop drawing (checked every few seconds, away from the window's thread).
+            if (bgTicks++ % 100 == 0 && !bgGameChecking)
+            {
+                bgGameChecking = true;
+                ThreadPool.QueueUserWorkItem(_ => { try { bgGame = GameNet.OpenGame() != null; } catch { bgGame = false; } finally { bgGameChecking = false; } });
+            }
+            if (bgGame) return;
+            if (!Backdrop.Always && Form.ActiveForm != this) return;
+            if (!Backdrop.Step(ClientSize, Math.Min(dt, 0.25))) return;   // nothing changed: no repaint
+            if (Backdrop.InPages)
+            {
+                if (bgTicks % 40 == 0 && curPage >= 0 && pages[curPage] != null) SeeThrough(pages[curPage]);   // controls a page added since
+                Invalidate(true);
+            }
+            else navPanel.Invalidate(true);
+        }
+
+        // ------------------------------------------------------------------ The page card
+        // The page sits on a raised card drawn on the window: soft shadow, rounded corners, and Axiontune's mark - the top
+        // right corner cut on a slant (the slash of the galaxy logo) glowing in the app color and fading along the edges.
+        // With a moving background behind the whole window the card is frosted glass over it.
+        Panel bottomBar;
+
+        RectangleF CardRect()
+        {
+            if (curPage < 0 || pages[curPage] == null) return RectangleF.Empty;
+            float z = Ui.Zoom;
+            var r = pages[curPage].Bounds;
+            int top = r.Top;
+            if (tabBar != null && tabBar.Visible) top = Math.Min(top, tabBar.Top);
+            float bottom = r.Bottom + 10 * z;
+            if (bottomBar != null) bottom = Math.Min(bottom, bottomBar.Top - 2 * z);
+            return RectangleF.FromLTRB(r.Left - 16 * z, top - 14 * z, r.Right + 16 * z, bottom);
+        }
+
+        static System.Drawing.Drawing2D.GraphicsPath CardPath(RectangleF r, float rad, float cut)
+        {
+            if (Ui.Angled) return Ui.Chamfer(r, rad, cut);
+            var p = new System.Drawing.Drawing2D.GraphicsPath();
+            float d = rad * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddLine(r.X + rad, r.Y, r.Right - cut, r.Y);
+            p.AddLine(r.Right - cut, r.Y, r.Right, r.Y + cut);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        // Sidebar: a hairline edge lit in the accent at the top, a slanted accent strip under the name, and the group headings.
+        static readonly Font NavLabelFont = new Font(Ui.FontName, 8F, FontStyle.Bold);
+        void PaintNav(Graphics g)
+        {
+            if (navPanel == null) return;
+            float z = Ui.Zoom; int w = navPanel.Width, h = navPanel.Height;
+            bool right = navPanel.Left > ClientSize.Width / 2;
+            var white = Ui.Sidebar.GetBrightness() > 0.6f ? Color.Black : Color.White;
+            var sm = g.SmoothingMode;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            float ex = right ? 0 : w - 1;
+            using (var b = new SolidBrush(Ui.Mix(Ui.Sidebar, white, 0.08))) g.FillRectangle(b, ex, 0, 1, h);
+            using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(0, -1, 2, h * 0.55f + 2), Color.FromArgb(230, Ui.Accent), Color.FromArgb(0, Ui.Accent), 90f))
+                g.FillRectangle(lg, right ? 0 : w - 2, 0, 2, h * 0.55f);
+            if (!navCompact)
+            {
+                float y = 56 * z, x0 = 20 * z, x1 = w - 24 * z, th = 3 * z;
+                var strip = new[] { new PointF(x0 + th, y), new PointF(x1 + th, y), new PointF(x1, y + th), new PointF(x0, y + th) };
+                using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new PointF(x0 - 1, y), new PointF(x1 + th + 1, y), Ui.Accent, Color.FromArgb(0, Ui.Accent)))
+                    g.FillPolygon(lg, strip);
+            }
+            var lineC = Ui.Mix(Ui.Sidebar, white, 0.12);
+            var textC = Ui.Mix(Ui.SidebarText, Ui.Sidebar, 0.4);
+            foreach (var l in navLabels)
+            {
+                float y = l.Value * z;
+                if (l.Key.Length == 0)
+                {
+                    using (var b = new SolidBrush(lineC)) g.FillRectangle(b, 16 * z, y + 2 * z, w - 32 * z, 1);
+                    continue;
+                }
+                var f = Ui.Zf(NavLabelFont);
+                var sz = TextRenderer.MeasureText(l.Key, f);
+                Ui.DrawText(g, l.Key, f, new Point((int)(22 * z), (int)(y + 4 * z)), textC, TextFormatFlags.NoPrefix);
+                float ly = y + 4 * z + sz.Height / 2f, lx = 22 * z + sz.Width + 6 * z;
+                using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new PointF(lx - 1, ly), new PointF(w - 14 * z + 1, ly), lineC, Color.FromArgb(0, lineC)))
+                    g.FillRectangle(lg, lx, ly, w - 14 * z - lx, 1);
+            }
+            g.SmoothingMode = sm;
+        }
+
+        // The window around the card: a faint dot grid and a few big slashes of accent light (the logo's slash), HUD style.
+        static Bitmap patternTile;
+        static int patternKey;
+        void PaintPattern(Graphics g)
+        {
+            float z = Ui.Zoom;
+            int step = Math.Max(8, (int)Math.Round(22 * z));
+            int key = step * 7919 + Ui.Canvas.ToArgb() + (Ui.Dark ? 1 : 0);
+            if (patternTile == null || patternKey != key)
+            {
+                if (patternTile != null) patternTile.Dispose();
+                patternTile = new Bitmap(step, step);
+                using (var tg = Graphics.FromImage(patternTile))
+                {
+                    tg.Clear(Ui.Canvas);
+                    using (var b = new SolidBrush(Ui.Mix(Ui.Canvas, Ui.Dark ? Color.White : Color.Black, Ui.Dark ? 0.09 : 0.08))) tg.FillRectangle(b, 0, 0, 2, 2);
+                }
+                patternKey = key;
+            }
+            bool navOn = navPanel != null && navPanel.Visible, navRight = navOn && navPanel.Left > ClientSize.Width / 2;
+            int left = navOn && !navRight ? navPanel.Right : 0;
+            int right = navRight ? navPanel.Left : ClientSize.Width;
+            using (var tb = new TextureBrush(patternTile)) g.FillRectangle(tb, left, 0, right - left, ClientSize.Height);
+            var sm = g.SmoothingMode;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            // slashes rising from the bottom-right corner and falling from the top-left, fading in toward the corner
+            float h = ClientSize.Height, w = right - left;
+            var slashes = new[] { new { x = 0.80f, wd = 90f, a = 16 }, new { x = 0.90f, wd = 28f, a = 26 }, new { x = 0.95f, wd = 10f, a = 34 } };
+            foreach (var s in slashes)
+            {
+                float x0 = left + w * s.x, ww = s.wd * z, rise = h * 0.42f;
+                var pts = new[] { new PointF(x0 + rise * 0.55f, h - rise), new PointF(x0 + rise * 0.55f + ww, h - rise), new PointF(x0 + ww, h), new PointF(x0, h) };
+                using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new PointF(0, h - rise - 1), new PointF(0, h + 1), Color.FromArgb(0, Ui.Accent), Color.FromArgb(Ui.Dark ? s.a : s.a / 2, Ui.Accent)))
+                    g.FillPolygon(lg, pts);
+            }
+            foreach (var s in slashes)
+            {
+                float x0 = left + w * (1.05f - s.x), ww = s.wd * z * 0.7f, drop = h * 0.3f;
+                var pts = new[] { new PointF(x0, 0), new PointF(x0 + ww, 0), new PointF(x0 + ww - drop * 0.55f, drop), new PointF(x0 - drop * 0.55f, drop) };
+                using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new PointF(0, -1), new PointF(0, drop + 1), Color.FromArgb(Ui.Dark ? s.a * 2 / 3 : s.a / 3, Ui.Accent), Color.FromArgb(0, Ui.Accent)))
+                    g.FillPolygon(lg, pts);
+            }
+            g.SmoothingMode = sm;
+        }
+
+        void PaintCanvas(Graphics g)
+        {
+            if (Backdrop.InPages) Backdrop.PaintOn(g, this, Ui.Canvas);
+            else PaintPattern(g);
+            var r = CardRect();
+            if (r.Width < 40 || r.Height < 40) return;
+            float z = Ui.Zoom, cut = 26 * z, rad = Math.Max(2f, Math.Min(16 * z * Ui.Corners, 30 * z));
+            var sm = g.SmoothingMode;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            // soft shadow under the card
+            for (int i = 4; i >= 1; i--)
+            {
+                var sr = new RectangleF(r.X - i * z, r.Y - i * z + 3 * z, r.Width + 2 * i * z, r.Height + 2 * i * z);
+                using (var sp = CardPath(sr, rad + i * z, cut + i * z * 0.4f))
+                using (var b = new SolidBrush(Color.FromArgb(Ui.Dark ? 26 : 9, 0, 0, 0))) g.FillPath(b, sp);
+            }
+            using (var path = CardPath(r, rad, cut))
+            {
+                if (Backdrop.InPages)
+                {
+                    var st = g.Save();
+                    g.SetClip(path, System.Drawing.Drawing2D.CombineMode.Intersect);
+                    Backdrop.PaintOn(g, this, Ui.Page);        // frosted glass: the background, veiled in the page color
+                    g.Restore(st);
+                }
+                else using (var b = new SolidBrush(Ui.Page)) g.FillPath(b, path);
+                using (var pen = new Pen(Ui.Mix(Ui.Page, Ui.Border, Ui.Dark ? 0.6 : 0.85), 1f)) g.DrawPath(pen, path);
+            }
+            // the mark: the cut corner glows, and the glow runs along the top and down the right edge, fading out
+            var a = new PointF(r.Right - cut, r.Y + 0.5f);
+            var b2 = new PointF(r.Right - 0.5f, r.Y + cut);
+            using (var pen = new Pen(Color.FromArgb(55, Ui.Accent), 8 * z) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round }) g.DrawLine(pen, a, b2);
+            using (var pen = new Pen(Ui.Mix(Ui.Accent, Color.White, Ui.Dark ? 0.25 : 0), 2.2f * z) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round }) g.DrawLine(pen, a, b2);
+            var topEnd = new PointF(Math.Max(r.X + rad, a.X - r.Width * 0.45f), a.Y);
+            using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new PointF(a.X + 1, a.Y), new PointF(topEnd.X - 1, a.Y), Color.FromArgb(220, Ui.Accent), Color.FromArgb(0, Ui.Accent)))
+            using (var pen = new Pen(lg, 1.6f * z)) g.DrawLine(pen, a, topEnd);
+            var sideEnd = new PointF(b2.X, Math.Min(r.Bottom - rad, b2.Y + r.Height * 0.35f));
+            using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(new PointF(b2.X, b2.Y - 1), new PointF(b2.X, sideEnd.Y + 1), Color.FromArgb(220, Ui.Accent), Color.FromArgb(0, Ui.Accent)))
+            using (var pen = new Pen(lg, 1.6f * z)) g.DrawLine(pen, b2, sideEnd);
+            g.SmoothingMode = sm;
+        }
+
+        // Makes the page- and sidebar-colored labels and panels see-through while a moving background is on, and puts them back after.
+        readonly Dictionary<Control, int> bgRole = new Dictionary<Control, int>();   // 0 page, 1 sidebar, 2 window
+        void ApplyBackdropLook()
+        {
+            foreach (var c in bgSeeThrough)
+                if (!c.IsDisposed)
+                {
+                    int role; bgRole.TryGetValue(c, out role);
+                    c.BackColor = role == 1 ? Ui.Sidebar : role == 2 ? Ui.Canvas : Ui.Page;
+                }
+            bgSeeThrough.Clear(); bgRole.Clear();
+            if (Backdrop.On)
+                foreach (Control c in new Control[] { logo, navTitle })
+                {
+                    c.BackColor = Color.Transparent;
+                    bgSeeThrough.Add(c);
+                    bgRole[c] = 1;
+                }
+            if (Backdrop.InPages)
+                foreach (Control c in Controls) if (c != navPanel) SeeThrough(c);
+        }
+
+        void SeeThrough(Control c)
+        {
+            if (c.IsDisposed) return;
+            bool box = c is Label || c is Panel || c is PictureBox || c is CheckBox || c is RadioButton;
+            if (!box) return;
+            if (c.BackColor.A == 255)
+            {
+                int argb = c.BackColor.ToArgb();
+                if (argb != Ui.Page.ToArgb() && argb != Ui.Canvas.ToArgb()) return;   // cards and colored boxes stay as they are
+                var sc = c as ScrollableControl;
+                if (sc != null && sc.AutoScroll) return;                          // scrolling lists don't redraw well see-through
+                // children that can't be see-through keep their own color
+                foreach (Control k in c.Controls)
+                    if (!(k is Label || k is Panel || k is PictureBox || k is CheckBox || k is RadioButton)) k.BackColor = k.BackColor;
+                bgRole[c] = argb == Ui.Page.ToArgb() ? 0 : 2;
+                c.BackColor = Color.Transparent;
+                bgSeeThrough.Add(c);
+                Backdrop.Buffer(c);
+            }
+            foreach (Control k in c.Controls) SeeThrough(k);
         }
 
         void OnWindowsThemeChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
@@ -20483,9 +22452,10 @@ namespace MouseSettingsApp
             var ob = Ui.BackSet(); var of = Ui.ForeSet(); var oe = Ui.EdgeSet(); int os = Ui.Sidebar.ToArgb();
             change();
             SuspendLayout();
-            BackColor = Ui.Page;
+            BackColor = Ui.Canvas;
             ForeColor = Ui.Text;
             Recolor(this, ob, Ui.BackSet(), of, Ui.ForeSet(), oe, Ui.EdgeSet(), os, false);
+            if (bottomBar != null && bottomBar.BackColor.A == 255) bottomBar.BackColor = Ui.Canvas;
             navPanel.BackColor = Ui.Sidebar;
             navTitle.ForeColor = Ui.SidebarTitle;
             logo.BackColor = Ui.Sidebar;
@@ -20493,8 +22463,11 @@ namespace MouseSettingsApp
             FixInputs(this);
             UpdateModeButtons();
             UpdateLayoutButtons();
+            UpdateLookButtons();
             UpdateButtons();
             SetDarkTitleBar();
+            ApplyBackdropLook();
+            UpdateBgButtons();
             ResumeLayout();
             Refresh();
         }
@@ -20586,8 +22559,8 @@ namespace MouseSettingsApp
 
         void BuildBottomBar()
         {
-            var bar = new Panel { Bounds = new Rectangle(210, 644, 710, 90), BackColor = Ui.Page };
-            bar.Controls.Add(new Panel { Bounds = new Rectangle(0, 0, 710, 1), BackColor = Ui.Gray });
+            var bar = new Panel { Bounds = new Rectangle(210, 644, 710, 90), BackColor = Color.Transparent };   // on the window, under the page card (the window's pattern shows through)
+            bottomBar = bar;
             keepBtn = Ui.MakeButton("Keep these settings", new Rectangle(24, 12, 250, 52), true);
             keepBtn.Visible = false;   // changes save by themselves now
             undoBtn = Ui.MakeButton("Undo my changes", new Rectangle(24, 12, 230, 52), false);
@@ -20617,7 +22590,7 @@ namespace MouseSettingsApp
                 baseline.ApplyToWindows(true);
                 ShowState(baseline);
                 UpdateButtons();
-                SetStatus("Changes undone. Back to how it was when you opened GearDeck.");
+                SetStatus("Changes undone. Back to how it was when you opened Axiontune.");
             };
             defaultsBtn.Click += delegate { Preview(new MouseState(), "Windows defaults"); };
 
@@ -20631,7 +22604,7 @@ namespace MouseSettingsApp
 
         void BuildTray()
         {
-            tray = new NotifyIcon { Icon = Icon ?? SystemIcons.Application, Text = "GearDeck", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
+            tray = new NotifyIcon { Icon = Icon ?? SystemIcons.Application, Text = "Axiontune", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
             tray.BalloonTipClicked += delegate { ShowFromTray(); };
             tray.ContextMenuStrip.Font = Ui.Base;
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
@@ -20641,7 +22614,7 @@ namespace MouseSettingsApp
         {
             var m = tray.ContextMenuStrip;
             m.Items.Clear();
-            var open = m.Items.Add("Open GearDeck", null, (s, e) => ShowFromTray());
+            var open = m.Items.Add("Open Axiontune", null, (s, e) => ShowFromTray());
             open.Font = Ui.Bold;
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("Quit", null, (s, e) => QuitApp());
@@ -20688,6 +22661,7 @@ namespace MouseSettingsApp
             groupLast[grpIdx] = index;
             for (int i = 0; i < navButtons.Length; i++) navButtons[i].Selected = i == grpIdx;
             UpdateTabBar(index);
+            Invalidate(false);   // the page card follows the page (and the tab bar)
             // Undo / Windows defaults only where they do something: the pages with Windows mouse and keyboard settings.
             bool winPage = index <= 2 || index == 10 || index == PageKb;
             if (undoBtn != null) undoBtn.Visible = defaultsBtn.Visible = winPage;
@@ -20839,7 +22813,7 @@ namespace MouseSettingsApp
         public static void ReportError(Exception ex)
         {
             Program.LogError(ex);
-            try { if (current != null && !current.IsDisposed) current.SetStatus("Something went wrong there, but GearDeck kept running. Try again; if it keeps happening, errors.txt has the details."); } catch { }
+            try { if (current != null && !current.IsDisposed) current.SetStatus("Something went wrong there, but Axiontune kept running. Try again; if it keeps happening, errors.txt has the details."); } catch { }
         }
 
         // ---------------- key test (any keyboard)
@@ -20892,7 +22866,7 @@ namespace MouseSettingsApp
             bool usedBefore = seen.Length > 0 || Store.LastPage != 0;
             try { Store.SeenVersion = Updater.Version; } catch { }
             if (!usedBefore || string.IsNullOrEmpty(Updater.WhatsNew)) return;
-            string title = "GearDeck updated to " + Updater.Version;
+            string title = "Axiontune updated to " + Updater.Version;
             ShowWhatsNewBox(title);
             try { tray.ShowBalloonTip(6000, title, Updater.WhatsNew.Split('\n')[0], ToolTipIcon.Info); } catch { }
         }
@@ -20951,13 +22925,31 @@ namespace MouseSettingsApp
         void PlaceX(Control c, int x) { Rectangle r; if (!zoomBase.TryGetValue(c, out r)) r = c.Bounds; r.X = x; Place(c, r); }
         void PlaceX(Control c, int x, int y) { Rectangle r; if (!zoomBase.TryGetValue(c, out r)) r = c.Bounds; r.X = x; r.Y = y; Place(c, r); }
 
+        Size baseMin;
+        // The smallest window fits the page at the App size picked on the Look tab (bigger sizes grow the window).
+        void ApplyMinSize()
+        {
+            if (baseMin.IsEmpty) return;
+            var area = Screen.FromControl(this).WorkingArea;
+            int ncW = baseMin.Width - baseClient.Width, ncH = baseMin.Height - baseClient.Height;
+            var min = new Size(Math.Min(area.Width, ncW + (int)Math.Ceiling(baseClient.Width * Ui.SizeScale)),
+                               Math.Min(area.Height, ncH + (int)Math.Ceiling(baseClient.Height * Ui.SizeScale)));
+            MinimumSize = min;
+            if (WindowState == FormWindowState.Normal && (Width < min.Width || Height < min.Height))
+                Size = new Size(Math.Max(Width, min.Width), Math.Max(Height, min.Height));
+        }
+
         float ZoomFor(Size client)
         {
             if (baseClient.IsEmpty) return 1f;
-            float z = Math.Min(client.Width / (float)baseClient.Width, client.Height / (float)baseClient.Height);
+            float s = Ui.SizeScale;
+            float fit = Math.Min(client.Width / (float)baseClient.Width, client.Height / (float)baseClient.Height);
             // Grow a bit slower than the window, and at most 60%, so a big window gets room around the page instead of huge text.
-            z = 1f + Math.Max(0f, z - 1f) * 0.7f;
-            z = (float)Math.Floor(Math.Min(1.6f, z) * 20) / 20f;   // steps of 5%
+            // the App size picked on the Look tab; growth counts from the smallest window for that size (90% stays smaller at the normal window size)
+            float z = 1f + Math.Max(0f, fit / Math.Max(1f, s) - 1f) * 0.7f;
+            z = Math.Min(1.6f, z) * s;
+            z = Math.Max(Math.Min(z, fit), Math.Min(1f, z));        // never bigger than the window (a small screen can't fit 130%)
+            z = (float)Math.Floor(z * 20) / 20f;                    // steps of 5%
             return z;
         }
 
@@ -20965,7 +22957,9 @@ namespace MouseSettingsApp
         {
             base.OnLoad(e);
             baseClient = ClientSize;                 // the normal size (after Windows scaling)
+            baseMin = Size;
             MinimumSize = Size;
+            ApplyMinSize();
             foreach (Control c in Controls) layoutBase[c] = c.Bounds;
             zoomApplying = true;
             try { foreach (Control c in Controls) ZoomTree(c, true); } finally { zoomApplying = false; }
@@ -20984,6 +22978,7 @@ namespace MouseSettingsApp
             catch { }
             sizeRestored = true;
             ApplyLayout();
+            InitBackdrop();
         }
 
         protected override void OnResize(EventArgs e)
@@ -21035,6 +23030,7 @@ namespace MouseSettingsApp
             finally { zoomApplying = false; }
             ResumeLayout();
             if (rezoom) Invalidate(true);
+            else Invalidate(false);   // the page card moved with the page
         }
 
         // A bar at the top of the window (no pop-up) when an update has been downloaded.
@@ -21044,7 +23040,7 @@ namespace MouseSettingsApp
 
         void ShowUpdateBar(string version, string notes)
         {
-            string text = "GearDeck " + version + " is ready to install";
+            string text = "Axiontune " + version + " is ready to install";
             if (updateBar != null)
             {
                 bool newer = updateBarText.Text != text;
@@ -21055,7 +23051,7 @@ namespace MouseSettingsApp
             }
             var bar = new Panel { Bounds = new Rectangle(238, 98, 662, 66), BackColor = Ui.Surface, BorderStyle = BorderStyle.FixedSingle };
             updateBarText = new Label { Text = text, Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(14, 8), Size = new Size(370, 26), UseMnemonic = false, AutoEllipsis = true };
-            var sub = new Label { Text = "It's downloaded. Restart GearDeck to start using it.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 34), Size = new Size(370, 24), UseMnemonic = false };
+            var sub = new Label { Text = "It's downloaded. Restart Axiontune to start using it.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 34), Size = new Size(370, 24), UseMnemonic = false };
             var go = Ui.MakeButton("Restart to update", new Rectangle(392, 13, 170, 38), true);
             go.Click += delegate { RestartAfterExit = true; QuitApp(); };
             var later = Ui.MakeButton("Later", new Rectangle(570, 13, 78, 38), false);
@@ -21948,7 +23944,7 @@ namespace MouseSettingsApp
         {
             btnNote.Visible = btnSub.Visible = true;
             UpdatePadPictures(devs != null ? devs.Controller : null);
-            btnNote.Text = "Here is your GameSir controller. Press a button to test it. Its settings can't be changed from GearDeck; use GameSir Connect.";
+            btnNote.Text = "Here is your GameSir controller. Press a button to test it. Its settings can't be changed from Axiontune; use GameSir Connect.";
         }
 
         void RefreshButtonsPage()
@@ -21971,7 +23967,7 @@ namespace MouseSettingsApp
                 else if (devs != null && devs.PadSony)
                     btnNote.Text = "Here is your PlayStation controller. Press a button to test it. It doesn't store button changes inside the controller, so they can't be changed here.";
                 else if (devs != null && (devs.PadXInput || devs.PadOther))
-                    btnNote.Text = "Here is your controller. Press a button to test it. It doesn't store button changes that GearDeck can edit.";
+                    btnNote.Text = "Here is your controller. Press a button to test it. It doesn't store button changes that Axiontune can edit.";
                 else
                     btnNote.Text = btnView.Connected ? "Here is your controller. Press a button to test it." : "No controller found. Plug one in with a cable.";
             });
@@ -22024,7 +24020,7 @@ namespace MouseSettingsApp
                 edEdit = pr != null && pr.S != null ? pr.S.Clone() : null;
                 ShowEdgeSticks();
                 if (pr == null) { btnInfo.Text = "Couldn't read this profile. Plug the controller in with the USB cable and click Read again."; btnReloadBtn.Enabled = true; return; }
-                btnInfo.Text = pr.Empty ? "This profile is empty. Saving creates it (as a copy of the default profile, named GearDeck)."
+                btnInfo.Text = pr.Empty ? "This profile is empty. Saving creates it (as a copy of the default profile, named Axiontune)."
                                         : "Profile \"" + pr.Name + "\". Click a button below to change it, then click Save to controller.";
                 ShowEdgeMap(pr.Map);
                 SetEdgeButtonsEnabled(true);
@@ -22080,7 +24076,7 @@ namespace MouseSettingsApp
             var sticks = EdgeSticksChanged() ? edEdit.Clone() : null;
             string err = null;
             btnInfo.Text = "Saving...";
-            RunInBackground(() => { try { err = EdgeProfiles.Write(slot, map, "GearDeck", sticks); } catch (Exception ex) { err = ex.Message; } }, () =>
+            RunInBackground(() => { try { err = EdgeProfiles.Write(slot, map, "Axiontune", sticks); } catch (Exception ex) { err = ex.Message; } }, () =>
             {
                 btnBusy = false;
                 if (err != null) { SetStatus("Buttons not saved: " + err); btnInfo.Text = err; SetEdgeButtonsEnabled(true); return; }
@@ -22150,7 +24146,7 @@ namespace MouseSettingsApp
         void BackupSettings()
         {
             if (saveTimer != null && saveTimer.Enabled) SaveNow();
-            using (var d = new SaveFileDialog { Filter = "GearDeck backup (*.txt)|*.txt", FileName = "GearDeck settings backup " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt" })
+            using (var d = new SaveFileDialog { Filter = "Axiontune backup (*.txt)|*.txt", FileName = "Axiontune settings backup " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt" })
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 try { File.WriteAllText(d.FileName, Store.MakeBackup(), new UTF8Encoding(false)); SetStatus("Settings backed up to " + d.FileName); }
@@ -22160,17 +24156,17 @@ namespace MouseSettingsApp
 
         void RestoreSettings()
         {
-            using (var d = new OpenFileDialog { Filter = "GearDeck backup (*.txt)|*.txt|All files (*.*)|*.*" })
+            using (var d = new OpenFileDialog { Filter = "Axiontune backup (*.txt)|*.txt|All files (*.*)|*.*" })
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 try
                 {
-                    if (new FileInfo(d.FileName).Length > 4 * 1024 * 1024) throw new InvalidDataException("That file is too big to be a GearDeck backup.");
+                    if (new FileInfo(d.FileName).Length > 4 * 1024 * 1024) throw new InvalidDataException("That file is too big to be a Axiontune backup.");
                     Store.RestoreBackup(File.ReadAllText(d.FileName));
                 }
                 catch (Exception ex) { SetStatus("Couldn't restore: " + ex.Message); return; }
                 if (saveTimer != null) saveTimer.Stop();
-                SetStatus("Settings restored. GearDeck is restarting to load them...");
+                SetStatus("Settings restored. Axiontune is restarting to load them...");
                 RestartAfterExit = true;
                 QuitApp();
             }
@@ -22188,13 +24184,13 @@ namespace MouseSettingsApp
                 adminBtn.Text = Store.AdminMode ? "Admin start: on" : "Stop admin prompts";
             }
             if (Store.IsRunningInstalled && Store.AdminMode)
-                installInfo.Text = "GearDeck is installed and starts as admin, so changing settings doesn't ask each time.";
+                installInfo.Text = "Axiontune is installed and starts as admin, so changing settings doesn't ask each time.";
             else if (Store.IsRunningInstalled)
-                installInfo.Text = "GearDeck is installed. It is in your Start menu and on your desktop.";
+                installInfo.Text = "Axiontune is installed. It is in your Start menu and on your desktop.";
             else if (inst)
-                installInfo.Text = "GearDeck is installed. It is in your Start menu and on your desktop. (This window is a separate copy.)";
+                installInfo.Text = "Axiontune is installed. It is in your Start menu and on your desktop. (This window is a separate copy.)";
             else
-                installInfo.Text = "GearDeck is not installed yet. Install it to get a Start menu and desktop shortcut.";
+                installInfo.Text = "Axiontune is not installed yet. Install it to get a Start menu and desktop shortcut.";
             // Installed: "Check for updates" takes the install button's place. Not installed: Install, and the check goes to the bottom.
             installBtn.Visible = !inst;
             installBtn.Text = "Install on this PC";
@@ -22218,11 +24214,11 @@ namespace MouseSettingsApp
                 Store.AskedInstall = true;
             }
             catch { return; }
-            ShowConfirmBox("Welcome! Install GearDeck on this PC? It adds it to your Start menu and desktop and keeps it up to date (Cancel to just try it from this folder).", "", "Install", () =>
+            ShowConfirmBox("Welcome! Install Axiontune on this PC? It adds it to your Start menu and desktop and keeps it up to date (Cancel to just try it from this folder).", "", "Install", () =>
             {
                 try { Installer.Install(); }
                 catch (Exception ex) { SetStatus("Could not install: " + ex.Message); return; }
-                SetStatus("Installed. Opening the installed GearDeck...");
+                SetStatus("Installed. Opening the installed Axiontune...");
                 LaunchInstalledAfterExit = true;
                 QuitApp();
             });
@@ -22233,7 +24229,7 @@ namespace MouseSettingsApp
             try { Installer.Install(); }
             catch (Exception ex) { SetStatus("Could not install: " + ex.Message); return; }
             RefreshAppPage();
-            ShowConfirmBox("Installed! GearDeck is in your Start menu and on your desktop. Switch to the installed app now?", "", "Switch", () =>
+            ShowConfirmBox("Installed! Axiontune is in your Start menu and on your desktop. Switch to the installed app now?", "", "Switch", () =>
             {
                 LaunchInstalledAfterExit = true;
                 QuitApp();
@@ -22247,7 +24243,7 @@ namespace MouseSettingsApp
         void AdminStartOn()
         {
             if (adminBusy) return;
-            ShowConfirmBox("Start as admin so settings stop asking? GearDeck moves to Program Files, and Windows asks once now.", "", "Turn on", () =>
+            ShowConfirmBox("Start as admin so settings stop asking? Axiontune moves to Program Files, and Windows asks once now.", "", "Turn on", () =>
             {
                 adminBusy = true;
                 adminBtn.Enabled = false;
@@ -22262,7 +24258,7 @@ namespace MouseSettingsApp
                             if (p != null && !p.WaitForExit(180000)) { err = "Windows took too long. Try again in a minute."; return; }
                         ok = Store.AdminMode && AdminStart.TaskExists(AdminStart.OpenTaskName);
                     }
-                    catch (System.ComponentModel.Win32Exception ex) { err = ex.NativeErrorCode == 1223 ? "Cancelled. Windows needs your OK once to set this up." : "Windows wouldn't start the admin part of GearDeck."; }
+                    catch (System.ComponentModel.Win32Exception ex) { err = ex.NativeErrorCode == 1223 ? "Cancelled. Windows needs your OK once to set this up." : "Windows wouldn't start the admin part of Axiontune."; }
                     catch (Exception ex) { err = ex.Message; }
                 }, () =>
                 {
@@ -22271,7 +24267,7 @@ namespace MouseSettingsApp
                     if (!ok) { SetStatus(err ?? "Couldn't set it up. Nothing was changed."); RefreshAppPage(); return; }
                     try { Installer.RefreshShortcuts(); } catch { }
                     try { if (File.Exists(Store.StartupLink)) File.Delete(Store.StartupLink); } catch { }
-                    SetStatus("Done. GearDeck is starting again as admin...");
+                    SetStatus("Done. Axiontune is starting again as admin...");
                     OpenTaskAfterExit = true;
                     QuitApp();
                 });
@@ -22281,8 +24277,8 @@ namespace MouseSettingsApp
         // Back to a normal start: GearDeck goes back to the user's folder and the tasks are removed (GearDeck is admin now).
         void AdminStartOff()
         {
-            if (!AdminStart.IsAdmin) { SetStatus("Open GearDeck from its shortcut first, then turn this off."); return; }
-            ShowConfirmBox("Stop starting as admin? GearDeck moves back to your folder and Windows asks again for admin changes.", "", "Turn off", () =>
+            if (!AdminStart.IsAdmin) { SetStatus("Open Axiontune from its shortcut first, then turn this off."); return; }
+            ShowConfirmBox("Stop starting as admin? Axiontune moves back to your folder and Windows asks again for admin changes.", "", "Turn off", () =>
             {
                 try
                 {
@@ -22299,7 +24295,7 @@ namespace MouseSettingsApp
                     Installer.DeleteFolderLater(Store.AdminDir);
                 }
                 catch (Exception ex) { Store.ForceUserMode = false; SetStatus("Couldn't turn it off: " + ex.Message); return; }
-                SetStatus("Done. GearDeck is starting again normally...");
+                SetStatus("Done. Axiontune is starting again normally...");
                 OpenUserCopyAfterExit = true;
                 QuitApp();
             });
@@ -22307,7 +24303,7 @@ namespace MouseSettingsApp
 
         void DoUninstall()
         {
-            ShowConfirmBox("Remove GearDeck from this PC? Your devices stay set up the way they are now.", "", "Remove", DoUninstallNow);
+            ShowConfirmBox("Remove Axiontune from this PC? Your devices stay set up the way they are now.", "", "Remove", DoUninstallNow);
         }
 
         void DoUninstallNow()
@@ -22317,7 +24313,7 @@ namespace MouseSettingsApp
             catch (Exception ex) { SetStatus("Could not remove: " + ex.Message); return; }
             if (later)
             {
-                SetStatus("Removed. GearDeck is closing...");
+                SetStatus("Removed. Axiontune is closing...");
                 DeleteInstallAfterExit = true;
                 QuitApp();
             }
@@ -22364,7 +24360,7 @@ namespace MouseSettingsApp
                 if (!trayHintShown)
                 {
                     trayHintShown = true;
-                    tray.ShowBalloonTip(3000, "GearDeck is still running", "Click the GearDeck gear icon next to the clock to open it.", ToolTipIcon.Info);
+                    tray.ShowBalloonTip(3000, "Axiontune is still running", "Click the Axiontune gear icon next to the clock to open it.", ToolTipIcon.Info);
                 }
             }
         }
@@ -22384,12 +24380,26 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.79";
+        public const string Version = "2.0.0";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Mouse: on newer Logitech mice (PRO X 2, Superlight 2) the DPI and polling rate you pick are now saved in the mouse itself, so they stay when it's switched off or used on another PC. Fixed: after the mouse was switched off, GearDeck put the polling rate back but left the DPI wrong for up to a minute. Monitor menu: an ASUS monitor's own settings now show ASUS's names (Trace Free, Crosshair, Shadow Boost, Blue light filter, ELMB and more) instead of \"Monitor-only E0\". Fixed: the HDR switch couldn't turn HDR off on displays where Windows' Automatic color management is on (GearDeck took that for HDR). It now reads and switches HDR on its own.\n\nMonitor: a new Auto switch next to Best settings keeps every display at its fastest refresh rate by itself, for example when a driver update or a game leaves it at 60 Hz (never while a game is open; picking a slower rate by hand turns it off). The sidebar now follows GearDeck when you move it to another display.\n\nMonitor tests: a Stuck pixel fixer (a fast flashing square you drag onto a stuck pixel) and a new Motion & overdrive test. Boxes glide across gray bands one step per screen refresh, so you can see smearing (turn overdrive up) or halos (turn it down), and it counts skipped frames.\n\nMonitor: the HDR box says how bright your monitor gets in HDR (from the monitor itself) and whether games look better with HDR on or off. Best settings now turns HDR off by itself on monitors too dim for it, and warns when the cable or port keeps the monitor below its top refresh rate.\n\nMonitor: a Connection box shows the cable (DisplayPort, HDMI, USB-C), the color depth and format, and which graphics chip the display is plugged into. It warns when a display is plugged into the motherboard instead of the graphics card, or when colors are squeezed (4:2:2 / 4:2:0), which makes text soft. The top line shows the monitor's variable refresh range (FreeSync / G-SYNC Compatible) and the FPS cap that keeps games inside it.\n\nNo more Windows admin prompts: Stop admin prompts on the App page moves GearDeck to Program Files (only admins can change it there) and starts it as admin through a Windows task, so changing settings doesn't ask each time. Windows asks once to set it up, and you can turn it off again.\n\nWith Smart App Control on, GearDeck no longer tries to start GearDeck.exe (Windows blocks it), so no more \"Part of this app has been blocked\" notifications.\n\nWhen Windows (Smart App Control) won't start GearDeck.exe, GearDeck now works fully inside PowerShell: no Terminal window, it opens without the long wait, and testing network settings works too.\n\nNetwork: a Lag test tab. It checks your ping at rest and while your connection is busy (bufferbloat), grades it, and says how to fix it on your router. If uploads make your ping jump, one click keeps this PC's uploads under your line speed.\n\nNetwork adapters: a cable health check (errors mean a bad cable), and Windows is kept from switching an adapter off to save power. Wi-Fi Throughput Booster now off (it holds up other traffic) and 5 GHz preferred; transmit buffers back to the driver's size so game packets don't wait behind uploads; receive coalescing off where the driver offers it; jumbo packets kept off on cable; a note when a cable adapter connects slower than it can.\n\nInput delay: your mouse, keyboard and controller each say if they're in the best USB port, one wired straight to the CPU. The labels update by themselves when you move a cable.\n\nDualSense Edge: stick curves, stick deadzones and trigger ranges for each profile on the Buttons tab, like Sony's PlayStation Accessories app. GameSir G7 Pro 8K and K2 8K: turbo, toggle, macros on all 4 back buttons, hair triggers and curves; lights on the G7 Pro 8K.\n\nMore GameSir settings for the Tarantula CE, at the bottom of the tabs they belong to: turbo, toggle and macros on Buttons; hair triggers, response curves, stick path and left stick as d-pad on Sticks; switching profiles and gyro on Settings; the controller lights on Lights.\n\nSmall fixes: the user count checks less often, and the Lights tabs read every lighting device fully.\n\nLive user count: GearDeck adds 1 to an anonymous count every few minutes (no name, id or settings), and the maker sees how many use it now, today and in all. Turn it off with Count me on the App tab.\n\nPublishing makes the GearDeck.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "Moving backgrounds are about 5 times lighter, so the window stays smooth, and the Background tab can use your Wallpaper Engine wallpapers (their moving previews).\n\nGearDeck is now Axiontune, with a whole new look: a galaxy logo, every page on a raised card with Axiontune's glowing cut corner, a deeper window and sidebar, and a slanted marker on the section you're in. Buttons, tabs, switches, sliders, drop-downs, menus and tips are redone to match, with lit accent colors and the same cut corner. Your settings stay; the app, its shortcuts and its Windows tasks move to the new name by themselves (pin it to the taskbar again if you had it pinned).\n\nA new Look tab (in App) to pick Light, Dark, Galaxy or Match Windows, the app color, square or round corners, the app size (90% to 130%) and a Clean or Gamer font.\n\nNew Background tab (in App): a moving background behind the sidebar or the whole window - Starfield, Galaxy, Nebula, Aurora, Fireflies, or your own picture or GIF - with speed and strength. It pauses while a game is open and when Axiontune is minimized or in the background, so it never costs you frames.\n\nCalibrate, rebuilt: it now checks your sticks and triggers first (drift, shake, how round the edge is, how far they reach), calibrates, then checks again and shows before and after side by side with the game deadzone to use. PlayStation controllers only save into the controller after you see it came out better. Other controllers get the check and advice. Mouse: on newer Logitech mice (PRO X 2, Superlight 2) the DPI and polling rate you pick are now saved in the mouse itself, so they stay when it's switched off or used on another PC. Fixed: after the mouse was switched off, Axiontune put the polling rate back but left the DPI wrong for up to a minute. Monitor menu: an ASUS monitor's own settings now show ASUS's names (Trace Free, Crosshair, Shadow Boost, Blue light filter, ELMB and more) instead of \"Monitor-only E0\". Fixed: the HDR switch couldn't turn HDR off on displays where Windows' Automatic color management is on (Axiontune took that for HDR). It now reads and switches HDR on its own.\n\nMonitor: a new Auto switch next to Best settings keeps every display at its fastest refresh rate by itself, for example when a driver update or a game leaves it at 60 Hz (never while a game is open; picking a slower rate by hand turns it off). The sidebar now follows Axiontune when you move it to another display.\n\nMonitor tests: a Stuck pixel fixer (a fast flashing square you drag onto a stuck pixel) and a new Motion & overdrive test. Boxes glide across gray bands one step per screen refresh, so you can see smearing (turn overdrive up) or halos (turn it down), and it counts skipped frames.\n\nMonitor: the HDR box says how bright your monitor gets in HDR (from the monitor itself) and whether games look better with HDR on or off. Best settings now turns HDR off by itself on monitors too dim for it, and warns when the cable or port keeps the monitor below its top refresh rate.\n\nMonitor: a Connection box shows the cable (DisplayPort, HDMI, USB-C), the color depth and format, and which graphics chip the display is plugged into. It warns when a display is plugged into the motherboard instead of the graphics card, or when colors are squeezed (4:2:2 / 4:2:0), which makes text soft. The top line shows the monitor's variable refresh range (FreeSync / G-SYNC Compatible) and the FPS cap that keeps games inside it.\n\nNo more Windows admin prompts: Stop admin prompts on the App page moves Axiontune to Program Files (only admins can change it there) and starts it as admin through a Windows task, so changing settings doesn't ask each time. Windows asks once to set it up, and you can turn it off again.\n\nWith Smart App Control on, Axiontune no longer tries to start GearDeck.exe (Windows blocks it), so no more \"Part of this app has been blocked\" notifications.\n\nWhen Windows (Smart App Control) won't start GearDeck.exe, Axiontune now works fully inside PowerShell: no Terminal window, it opens without the long wait, and testing network settings works too.\n\nNetwork: a Lag test tab. It checks your ping at rest and while your connection is busy (bufferbloat), grades it, and says how to fix it on your router. If uploads make your ping jump, one click keeps this PC's uploads under your line speed.\n\nNetwork adapters: a cable health check (errors mean a bad cable), and Windows is kept from switching an adapter off to save power. Wi-Fi Throughput Booster now off (it holds up other traffic) and 5 GHz preferred; transmit buffers back to the driver's size so game packets don't wait behind uploads; receive coalescing off where the driver offers it; jumbo packets kept off on cable; a note when a cable adapter connects slower than it can.\n\nInput delay: your mouse, keyboard and controller each say if they're in the best USB port, one wired straight to the CPU. The labels update by themselves when you move a cable.\n\nDualSense Edge: stick curves, stick deadzones and trigger ranges for each profile on the Buttons tab, like Sony's PlayStation Accessories app. GameSir G7 Pro 8K and K2 8K: turbo, toggle, macros on all 4 back buttons, hair triggers and curves; lights on the G7 Pro 8K.\n\nMore GameSir settings for the Tarantula CE, at the bottom of the tabs they belong to: turbo, toggle and macros on Buttons; hair triggers, response curves, stick path and left stick as d-pad on Sticks; switching profiles and gyro on Settings; the controller lights on Lights.\n\nSmall fixes: the user count checks less often, and the Lights tabs read every lighting device fully.\n\nLive user count: Axiontune adds 1 to an anonymous count every few minutes (no name, id or settings), and the maker sees how many use it now, today and in all. Turn it off with Count me on the App tab.\n\nPublishing makes the Axiontune.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: Axiontune drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): Axiontune times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (Axiontune finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when Axiontune had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. Axiontune only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (Axiontune reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. Axiontune now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: Axiontune never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and Axiontune shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting Axiontune tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or Axiontune's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when Axiontune isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: Axiontune finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (Axiontune remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: Axiontune asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section Axiontune opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): Axiontune now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, Axiontune keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and Axiontune finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from Axiontune, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. Axiontune asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
-        static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
+        // The app's files in the update place and the maker's folder: the GearDeck names (every copy before 1.8.81 looks
+        // for those), or the Axiontune names once that place has them. This copy saves them under its own folder's names.
+        static string[] FeedFiles(Func<string, bool> has)
+        {
+            string n = has(Store.AppName + ".cs") ? Store.AppName : Store.OldName;
+            return new[] { n + ".cs", n + ".ps1", "app.ico" };
+        }
+        static string LocalPath(string feedFile) { return Store.FileIn(Store.AppDir, feedFile.StartsWith(Store.OldName + ".") ? Store.AppName + feedFile.Substring(Store.OldName.Length) : feedFile); }
+        static string CodeOf(Dictionary<string, byte[]> got) { return Encoding.UTF8.GetString(got.First(kv => kv.Key.EndsWith(".cs")).Value); }
+        public static string PublishScriptIn(string dir)
+        {
+            foreach (var n in new[] { Store.AppName, Store.OldName }) { string s = Path.Combine(dir, "Publish-" + n + ".ps1"); if (File.Exists(s)) return s; }
+            return null;
+        }
+        public static bool IsPublishFolder(string dir) { try { return !string.IsNullOrEmpty(dir) && PublishScriptIn(dir) != null; } catch { return false; } }
 
         public static string Feed
         {
@@ -22408,7 +24418,7 @@ namespace MouseSettingsApp
         {
             try { System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12; } catch { }
             var w = new System.Net.WebClient();
-            w.Headers[System.Net.HttpRequestHeader.UserAgent] = "GearDeck-Updater";
+            w.Headers[System.Net.HttpRequestHeader.UserAgent] = "Axiontune-Updater";
             w.Headers[System.Net.HttpRequestHeader.CacheControl] = "no-cache";
             return w;
         }
@@ -22504,8 +24514,8 @@ namespace MouseSettingsApp
             try
             {
                 string dir = Store.PublishDir;
-                if (string.IsNullOrEmpty(dir) || !File.Exists(Path.Combine(dir, "Publish-GearDeck.ps1"))) return null;
-                if (Files.Any(n => !File.Exists(Path.Combine(dir, n)))) return null;
+                if (!IsPublishFolder(dir)) return null;
+                if (FeedFiles(n => File.Exists(Path.Combine(dir, n))).Any(n => !File.Exists(Path.Combine(dir, n)))) return null;
                 if (string.Equals(Path.GetFullPath(dir).TrimEnd('\\'), Path.GetFullPath(Store.AppDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return null;
                 return dir;
             }
@@ -22518,22 +24528,23 @@ namespace MouseSettingsApp
             try
             {
                 var got = new Dictionary<string, byte[]>();
-                foreach (var f in Files) got[f] = File.ReadAllBytes(Path.Combine(src, f));
-                string code = Encoding.UTF8.GetString(got["GearDeck.cs"]);
+                var files = FeedFiles(n => File.Exists(Path.Combine(src, n)));
+                foreach (var f in files) got[f] = File.ReadAllBytes(Path.Combine(src, f));
+                string code = CodeOf(got);
                 var m = Regex.Match(code, "public const string Version = \"([0-9.]+)\";");
                 if (!m.Success) return r;
                 string ver = m.Groups[1].Value;
                 if (Newer(Version, ver)) return r;                       // never go back to an older version
                 bool same = true;
-                foreach (var f in Files)
+                foreach (var f in files)
                 {
-                    string cur = Path.Combine(Store.AppDir, f);
+                    string cur = LocalPath(f);
                     if (!File.Exists(cur) || Sha256(File.ReadAllBytes(cur)) != Sha256(got[f])) { same = false; break; }
                 }
                 if (same) return r;
                 // Same number as now: it's a newer test build of this version, so say when it was saved.
                 string when = "";
-                try { when = File.GetLastWriteTime(Path.Combine(src, "GearDeck.cs")).ToShortTimeString(); } catch { }
+                try { when = File.GetLastWriteTime(Store.CodeIn(src)).ToShortTimeString(); } catch { }
                 r.NewVersion = ver == Version ? ver + " (new test build" + (when.Length > 0 ? " saved " + when : "") + ")" : ver;
                 r.Notes = "your test version";
                 if (!install) return r;
@@ -22550,11 +24561,10 @@ namespace MouseSettingsApp
 
         static void PutInPlace(Dictionary<string, byte[]> got)
         {
-            string dir = Store.AppDir;
-            foreach (var f in Files) File.WriteAllBytes(Path.Combine(dir, f + ".new"), got[f]);
-            foreach (var f in Files)
+            foreach (var f in got.Keys) File.WriteAllBytes(LocalPath(f) + ".new", got[f]);
+            foreach (var f in got.Keys)
             {
-                string cur = Path.Combine(dir, f), bak = cur + ".bak", nw = cur + ".new";
+                string cur = LocalPath(f), bak = cur + ".bak", nw = cur + ".new";
                 if (File.Exists(cur)) File.Copy(cur, bak, true);
                 File.Copy(nw, cur, true);
                 File.Delete(nw);
@@ -22587,7 +24597,7 @@ namespace MouseSettingsApp
                 if (!install) return r;
 
                 var got = new Dictionary<string, byte[]>();
-                foreach (var f in Files)
+                foreach (var f in FeedFiles(n => map.ContainsKey(n)))
                     {
                         string want;
                         if (!map.TryGetValue(f, out want)) { r.Error = "The update file doesn't list " + f + "."; return r; }
@@ -22595,13 +24605,13 @@ namespace MouseSettingsApp
                         if (Sha256(data) != want.ToLowerInvariant()) { r.Error = f + " didn't download correctly (checksum mismatch). Nothing was changed."; return r; }
                         got[f] = data;
                     }
-                string err = BuildError(Encoding.UTF8.GetString(got["GearDeck.cs"]));
+                string err = BuildError(CodeOf(got));
                 if (err != null) { r.Error = "Version " + ver + " didn't pass the safety build (" + err + "). Nothing was changed."; return r; }
 
                 PutInPlace(got);
                 r.Installed = true;
             }
-            catch (UnauthorizedAccessException) { r.Error = "GearDeck can't write to its own folder (" + Store.AppDir + "). Move it to a folder you own, or use App → Install on this PC."; }
+            catch (UnauthorizedAccessException) { r.Error = "Axiontune can't write to its own folder (" + Store.AppDir + "). Move it to a folder you own, or use App → Install on this PC."; }
             catch (IOException ex) { r.Error = "Couldn't save the update (" + ex.Message + "). Nothing important was changed; try again later."; }
             catch (Exception ex) { r.Error = "Couldn't reach the update place (" + ex.Message + ")."; }
             return r;
@@ -22645,6 +24655,49 @@ namespace MouseSettingsApp
             catch { return false; }
         }
 
+        // Copies from before 1.8.81 are called GearDeck. The installed copy moves to the Axiontune folder, file names,
+        // shortcuts and (started as admin) Windows tasks; everything new is in place before anything old goes, so a
+        // failure on the way leaves the old copy working. Returns "task" or the launcher to start instead, or null to carry on.
+        static string MoveToNewName(out string oldDir)
+        {
+            oldDir = null;
+            try
+            {
+                string dir = Path.GetFullPath(Store.AppDir).TrimEnd('\\');
+                Func<string, bool> same = d => string.Equals(dir, Path.GetFullPath(d).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+                if (same(Store.OldAdminDir))
+                {
+                    if (!AdminStart.MoveToNewName()) return null;
+                    oldDir = Store.OldAdminDir;
+                    Store.AppDir = Store.AdminDir;
+                    try { Installer.RefreshShortcuts(); } catch { }
+                    return "task";
+                }
+                if (same(Store.OldUserInstallDir) && File.Exists(Store.CodeIn(dir)))
+                {
+                    string to = Store.UserInstallDir;
+                    Directory.CreateDirectory(to);
+                    File.Copy(Store.CodeIn(dir), Path.Combine(to, Store.AppName + ".cs"), true);
+                    File.Copy(Store.LauncherIn(dir), Path.Combine(to, Store.LauncherName), true);
+                    foreach (var f in Directory.GetFiles(dir))
+                    {
+                        string n = Path.GetFileName(f);
+                        if (n.Equals("app.ico", StringComparison.OrdinalIgnoreCase) || n.StartsWith("icon-", StringComparison.OrdinalIgnoreCase))
+                            File.Copy(f, Path.Combine(to, n), true);
+                    }
+                    bool startup = false;
+                    try { startup = Store.StartWithWindows; } catch { }
+                    Store.AppDir = to;
+                    if (startup) try { Store.StartWithWindows = true; } catch { }
+                    Installer.RefreshShortcuts();
+                    oldDir = Store.OldUserInstallDir;
+                    return Store.InstalledLauncher;
+                }
+            }
+            catch { }
+            return null;
+        }
+
         const string ShowEventName = "MouseSettingsApp_Show", QuitEventName = "MouseSettingsApp_Quit";
 
         // Started as admin, Windows only lets admin programs open what GearDeck makes. These also let this user's normal
@@ -22682,7 +24735,7 @@ namespace MouseSettingsApp
                 string file = Path.Combine(Store.DataDir, "errors.txt");
                 Directory.CreateDirectory(Store.DataDir);
                 if (File.Exists(file) && new FileInfo(file).Length > 200000) File.Delete(file);
-                File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  GearDeck " + Updater.Version + "\r\n" + ex + "\r\n\r\n");
+                File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  Axiontune " + Updater.Version + "\r\n" + ex + "\r\n\r\n");
             }
             catch { }
         }
@@ -22732,6 +24785,24 @@ namespace MouseSettingsApp
                 }
                 catch { Store.AppDir = Store.OldInstallDir; }
             }
+            string movedFrom, next = MoveToNewName(out movedFrom);
+            if (next != null)
+            {
+                // Moved to the Axiontune names: start the new copy and remove the old folder once this one has closed.
+                try
+                {
+                    if (next == "task")
+                    {
+                        if (!AdminStart.RunTask(hiddenStart && AdminStart.LogonEnabled() ? AdminStart.TaskName : AdminStart.OpenTaskName)) throw new InvalidOperationException();
+                    }
+                    else Process.Start(new ProcessStartInfo(Store.LaunchExe, Store.LaunchArgs(next, hiddenStart ? "tray" : null)) { WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = true });
+                    var psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 8 > nul & rmdir /s /q \"" + movedFrom + "\"");
+                    psi.CreateNoWindow = true; psi.UseShellExecute = false;
+                    Process.Start(psi);
+                    return;
+                }
+                catch { Store.AppDir = movedFrom; }
+            }
 
             bool created;
             using (var mutex = SharedMutex("MouseSettingsApp_SingleInstance", out created))
@@ -22752,8 +24823,9 @@ namespace MouseSettingsApp
                 // shortcuts would start it).
                 try
                 {
-                    if (Store.AdminMode && AdminStart.IsAdmin && Store.IsRunningInstalled && Directory.Exists(Store.UserInstallDir))
-                        Directory.Delete(Store.UserInstallDir, true);
+                    if (Store.AdminMode && AdminStart.IsAdmin && Store.IsRunningInstalled)
+                        foreach (var old in new[] { Store.UserInstallDir, Store.OldUserInstallDir })
+                            if (Directory.Exists(old)) Directory.Delete(old, true);
                 }
                 catch { }
                 AdminStart.Repair();
@@ -22765,7 +24837,10 @@ namespace MouseSettingsApp
                 {
                     int cc = Store.CustomColor;
                     if (cc != 0) Ui.Custom = Color.FromArgb(255, Color.FromArgb(cc));
-                    Ui.ApplyMode(Ui.ModeIsDark(Store.Mode)); Ui.ApplyTheme(Store.Theme);
+                    Ui.ApplyMode(Ui.ModeIsDark(Store.Mode), Store.Mode == Ui.GalaxyMode); Ui.ApplyTheme(Store.Theme);
+                    int sz = Store.UiSize;
+                    Ui.SetCorners(Store.Corners);
+                    if (sz >= 0 && sz < Ui.SizeChoices.Length) Ui.SizeScale = Ui.SizeChoices[sz];
                 }
                 catch { }
                 var form = new MainForm(hidden);
@@ -22799,8 +24874,8 @@ namespace MouseSettingsApp
                 else if (form.OpenUserCopyAfterExit)
                     // Back to a normal start: open the user's copy as the user (through Explorer), not as admin.
                     try { AdminStart.OpenAsUser(Store.InstalledLauncherLink); } catch { }
-                else if (form.RestartAfterExit && File.Exists(Path.Combine(Store.AppDir, Store.LauncherName)))
-                    Process.Start(new ProcessStartInfo(Store.LaunchExe, Store.LaunchArgs(Path.Combine(Store.AppDir, Store.LauncherName), null))
+                else if (form.RestartAfterExit && File.Exists(Store.LauncherIn(Store.AppDir)))
+                    Process.Start(new ProcessStartInfo(Store.LaunchExe, Store.LaunchArgs(Store.LauncherIn(Store.AppDir), null))
                     { WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = true });
                 else if (form.LaunchInstalledAfterExit && File.Exists(Store.InstalledLauncher))
                     Process.Start(new ProcessStartInfo(Store.LaunchExe, Store.LaunchArgs(Store.InstalledLauncher, null))
