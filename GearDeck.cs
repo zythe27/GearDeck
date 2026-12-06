@@ -3616,6 +3616,47 @@ namespace MouseSettingsApp
         }
     }
 
+    // GearDeck's user count: no account, no server of our own. Each running copy adds 1 to public counters at
+    // abacus.jasoncameron.dev: one per 5-minute window (online now), one per day (today), and one ever (in all).
+    // Nothing else is sent: no id, no name, no settings. Turned off with "Count me" on the App tab.
+    static class Counter
+    {
+        const string Base = "https://abacus.jasoncameron.dev/", Ns = "geardeck-app-7f3c9a";
+
+        public static long Window(DateTime utc) { return (long)(utc - new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMinutes / 5; }
+        public static string Day(DateTime utc) { return utc.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture); }
+
+        static string Get(string what, string key)
+        {
+            try
+            {
+                System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+                var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(Base + what + "/" + Ns + "/" + key);
+                req.Timeout = 10000; req.ReadWriteTimeout = 10000;
+                req.UserAgent = "GearDeck";
+                using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream())) return sr.ReadToEnd();
+            }
+            catch (System.Net.WebException ex)
+            {
+                var r = ex.Response as System.Net.HttpWebResponse;
+                if (r != null && r.StatusCode == System.Net.HttpStatusCode.NotFound) return "{\"value\":0}";   // nobody counted yet
+                return null;
+            }
+            catch { return null; }
+        }
+
+        static long Value(string json)
+        {
+            if (json == null) return -1;
+            var m = Regex.Match(json, "\"value\"\\s*:\\s*(\\d+)");
+            long v;
+            return m.Success && long.TryParse(m.Groups[1].Value, out v) ? v : -1;
+        }
+
+        public static bool Hit(string key) { return Value(Get("hit", key)) >= 0; }
+        public static long Read(string key) { return Value(Get("get", key)); }
+    }
     // Streaming tab: what this PC can encode with, how fast the internet is, and the best OBS settings for both.
     static class StreamTune
     {
@@ -7413,6 +7454,14 @@ namespace MouseSettingsApp
         }
 
         public static bool TrayMode { get { return GetFlag("tray"); } set { SetFlag("tray", value); } }
+        // User count: turned off by the user; counted once ever; the last day counted (yyyyMMdd).
+        public static bool CountOff { get { return GetFlag("countoff"); } set { SetFlag("countoff", value); } }
+        public static bool CountedOnce { get { return GetFlag("countall"); } set { SetFlag("countall", value); } }
+        public static string CountDay
+        {
+            get { string v; return ReadOptions().TryGetValue("countday", out v) ? v.Trim() : ""; }
+            set { var d = ReadOptions(); d["countday"] = value; Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
         public static bool AskedInstall { get { return GetFlag("askedinstall"); } set { SetFlag("askedinstall", value); } }
         // One text file with every GearDeck setting, to keep or to move to another PC.
         const string BackupHeader = "GearDeck settings backup";
@@ -17370,7 +17419,7 @@ namespace MouseSettingsApp
             // Keeps the mode going: apps opened later get slowed down too, and Auto follows your games.
             // The first tick comes 2 seconds after start, once the window is there (a background job's result needs it).
             appTimer = new System.Windows.Forms.Timer { Interval = 2000 };
-            appTimer.Tick += delegate { appTimer.Interval = 10000; AppTick(false); StreamTick(); RgbTick(); };
+            appTimer.Tick += delegate { appTimer.Interval = 10000; AppTick(false); StreamTick(); RgbTick(); CountTick(); };
             appTimer.Start();
             ShowAppMode();
         }
@@ -18111,7 +18160,14 @@ namespace MouseSettingsApp
 
             chkStartup = MakeToggle(p, "Start with Windows", StartupText, 172);
             startupDesc = p.Controls[p.Controls.Count - 1] as Label;   // MakeToggle adds the description last
-            chkTray = MakeToggle(p, "Keep running in the tray when I close the window", "Closing the window hides it next to the clock instead of quitting.", 228);
+            chkTray = MakeToggle(p, "Keep running in the tray when I close the window", "Closing the window hides it next to the clock instead of quitting.", 222);
+            chkCount = MakeToggle(p, "Count me as a GearDeck user", "Adds 1 to an anonymous count every few minutes. No name, id or settings are sent.", 272);
+            chkCount.Checked = !Store.CountOff;
+            chkCount.CheckedChanged += delegate
+            {
+                try { Store.CountOff = !chkCount.Checked; } catch { }
+                SetStatus(chkCount.Checked ? "GearDeck counts you as a user again." : "GearDeck won't count you anymore.");
+            };
             chkStartup.CheckedChanged += delegate
             {
                 if (loading) return;
@@ -18125,22 +18181,22 @@ namespace MouseSettingsApp
                 try { Store.TrayMode = chkTray.Checked; } catch { }
             };
 
-            p.Controls.Add(new Label { Text = "Light or dark", Font = Ui.Bold, Location = new Point(0, 290), Size = new Size(300, 26) });
+            p.Controls.Add(new Label { Text = "Light or dark", Font = Ui.Bold, Location = new Point(0, 326), Size = new Size(300, 26) });
             modeBtns = new Button[Ui.ModeNames.Length];
             for (int i = 0; i < modeBtns.Length; i++)
             {
-                var b = Ui.MakeButton(Ui.ModeNames[i], new Rectangle(i * 172, 318, 160, 42), false);
+                var b = Ui.MakeButton(Ui.ModeNames[i], new Rectangle(i * 172, 352, 160, 40), false);
                 int idx = i;
                 b.Click += delegate { ChangeMode(idx); };
                 modeBtns[i] = b;
                 p.Controls.Add(b);
             }
 
-            p.Controls.Add(new Label { Text = "App color", Font = Ui.Bold, Location = new Point(0, 372), Size = new Size(300, 26) });
-            colorWheel = new ColorWheel { Bounds = new Rectangle(0, 400, 132, 132) };
+            p.Controls.Add(new Label { Text = "App color", Font = Ui.Bold, Location = new Point(0, 400), Size = new Size(300, 26) });
+            colorWheel = new ColorWheel { Bounds = new Rectangle(0, 426, 112, 112) };
             colorWheel.SetColor(Ui.Accent);
-            colorBar = new BrightBar { Wheel = colorWheel, Bounds = new Rectangle(156, 450, 380, 30) };
-            colorText = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(164, 488), Size = new Size(480, 26), UseMnemonic = false };
+            colorBar = new BrightBar { Wheel = colorWheel, Bounds = new Rectangle(156, 474, 380, 30) };
+            colorText = new Label { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(164, 508), Size = new Size(480, 26), UseMnemonic = false };
             colorWheel.Changing += delegate { colorBar.Invalidate(); ShowPickedColor(false); };
             colorBar.Changing += delegate { ShowPickedColor(false); };
             colorWheel.Picked += delegate { UseWheelColor(); };
@@ -18151,7 +18207,7 @@ namespace MouseSettingsApp
             var tips = new ToolTip();
             for (int i = 0; i < swatches.Length; i++)
             {
-                var sw = new ThemeSwatch { Index = i, Bounds = new Rectangle(160 + i * 46, 400, 42, 42), Selected = i == Ui.Theme };
+                var sw = new ThemeSwatch { Index = i, Bounds = new Rectangle(160 + i * 46, 426, 42, 42), Selected = i == Ui.Theme };
                 int idx = i;
                 sw.Click += delegate { ChangeTheme(idx); };
                 tips.SetToolTip(sw, Ui.ThemeNames[i]);
@@ -18177,6 +18233,8 @@ namespace MouseSettingsApp
             publishBtn.Visible = false;
             publishBtn.Click += delegate { DoPublish(); };
             p.Controls.Add(publishBtn);
+            usersLabel = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 148), Size = new Size(650, 22), UseMnemonic = false, AutoEllipsis = true, Visible = false };
+            p.Controls.Add(usersLabel);
             BuildPublishPanel(p);
         }
 
@@ -18207,12 +18265,125 @@ namespace MouseSettingsApp
             catch { return null; }
         }
 
-        bool publishChecking;
+        bool publishChecking, usersChecking, countBusy;
+        CheckBox chkCount;
+        long countWindow = -1;
+        DateTime liveChecked = DateTime.MinValue;
+        string liveText = "";
+
+        // Every 10 s: counts this copy once per 5-minute window, once a day and once ever (unless turned off).
+        void CountTick()
+        {
+            if (countBusy) return;
+            bool off = true;
+            try { off = Store.CountOff; } catch { }
+            var now = DateTime.UtcNow;
+            long w = Counter.Window(now);
+            string day = Counter.Day(now), lastDay = "";
+            bool once = true;
+            try { lastDay = Store.CountDay; once = Store.CountedOnce; } catch { }
+            if (!off && (w != countWindow || day != lastDay || !once))
+            {
+                countBusy = true;
+                bool okW = false, okD = false, okO = false;
+                RunInBackground(() =>
+                {
+                    if (w != countWindow) okW = Counter.Hit("on-" + w);
+                    if (day != lastDay) okD = Counter.Hit("day-" + day);
+                    if (!once) okO = Counter.Hit("all");
+                }, () =>
+                {
+                    countBusy = false;
+                    if (okW) countWindow = w;
+                    try { if (okD) Store.CountDay = day; if (okO) Store.CountedOnce = true; } catch { }
+                });
+            }
+            // the maker's App tab: the live numbers, every 30 s while it's open
+            if (usersLabel != null && usersLabel.Visible && pages[PageApp].Visible && (DateTime.Now - liveChecked).TotalSeconds >= 30) RefreshLive();
+        }
+
+        void RefreshLive()
+        {
+            liveChecked = DateTime.Now;
+            var now = DateTime.UtcNow;
+            long w = Counter.Window(now);
+            string day = Counter.Day(now);
+            long cur = -1, prev = -1, today = -1, all = -1;
+            RunInBackground(() =>
+            {
+                cur = Counter.Read("on-" + w);
+                prev = Counter.Read("on-" + (w - 1));
+                today = Counter.Read("day-" + day);
+                all = Counter.Read("all");
+            }, () =>
+            {
+                if (cur < 0 && all < 0) { liveText = "Live count: couldn't reach the counter"; ShowUsers(); return; }
+                liveText = "Live: " + Math.Max(Math.Max(cur, prev), 0) + " using GearDeck now  ·  " + Math.Max(today, 0) + " today  ·  " + Math.Max(all, 0) + " in all";
+                ShowUsers();
+            });
+        }
+
+        string ghText = "";
+        void ShowUsers()
+        {
+            if (usersLabel == null) return;
+            usersLabel.Text = liveText.Length > 0 && ghText.Length > 0 ? liveText + "  ·  " + ghText : liveText + ghText;
+        }
+        Label usersLabel;
+        DateTime usersChecked = DateTime.MinValue;
+
+        // How many people GearDeck reaches, from GitHub (only on the PC that publishes): GearDeck itself doesn't report
+        // who uses it, so this is the download count of every release and the visitors of the GitHub page (last 14 days).
+        void RefreshUsers()
+        {
+            if (usersLabel == null) return;
+            usersLabel.Visible = PublishScript != null;
+            if (usersLabel.Visible && (DateTime.Now - liveChecked).TotalSeconds >= 30) RefreshLive();
+            if (!usersLabel.Visible || usersChecking || (DateTime.Now - usersChecked).TotalMinutes < 10) return;
+            usersChecking = true;
+            string gh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GitHub CLI\\gh.exe");
+            string rel = null, views = null;
+            RunInBackground(() =>
+            {
+                if (!File.Exists(gh)) return;
+                rel = GhApi(gh, "repos/zythe27/GearDeck/releases?per_page=100");
+                views = GhApi(gh, "repos/zythe27/GearDeck/traffic/views");
+            }, () =>
+            {
+                usersChecking = false;
+                if (rel == null) { ghText = "GitHub: couldn't reach it"; ShowUsers(); return; }
+                usersChecked = DateTime.Now;
+                int total = 0, latest = -1, n;
+                foreach (Match m in Regex.Matches(rel, "\"download_count\"\\s*:\\s*(\\d+)"))
+                    if (int.TryParse(m.Groups[1].Value, out n)) { total += n; if (latest < 0) latest = n; }
+                var vu = views == null ? Match.Empty : Regex.Match(views, "^\\s*\\{\\s*\"count\"\\s*:\\s*(\\d+)\\s*,\\s*\"uniques\"\\s*:\\s*(\\d+)");
+                ghText = total + " downloads" + (vu.Success ? ", " + vu.Groups[2].Value + " page visitors in 14 days" : "");
+                ShowUsers();
+            });
+        }
+
+        static string GhApi(string gh, string path)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(gh, "api \"" + path + "\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                using (var pr = Process.Start(psi))
+                {
+                    pr.ErrorDataReceived += delegate { };
+                    pr.BeginErrorReadLine();
+                    string o = pr.StandardOutput.ReadToEnd();
+                    if (!pr.WaitForExit(20000)) { try { pr.Kill(); } catch { } return null; }
+                    return pr.ExitCode == 0 ? o : null;
+                }
+            }
+            catch { return null; }
+        }
 
         // Shows "Publish 1.5.2" when there is a newer version to send, or "Published ✓" when everyone has it.
         void RefreshPublishButton()
         {
             publishBtn.Visible = PublishScript != null;
+            RefreshUsers();
             if (!publishBtn.Visible || publishing || publishChecking) return;
             string src = SourceVersion(), live = null;
             publishChecking = true;
@@ -19712,9 +19883,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.44";
+        public const string Version = "1.8.46";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Publishing makes the GearDeck.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "Live user count: GearDeck adds 1 to an anonymous count every few minutes (no name, id or settings), and the maker sees how many use it now, today and in all. Turn it off with Count me on the App tab.\n\nPublishing makes the GearDeck.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
