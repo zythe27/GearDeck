@@ -1,4 +1,4 @@
-﻿// GearDeck - change, try and save your mouse, keyboard and controller settings.
+// GearDeck - change, try and save your mouse, keyboard and controller settings.
 // Build with build.ps1 (uses the C# compiler that ships with Windows).
 
 using System;
@@ -2022,6 +2022,444 @@ namespace MouseSettingsApp
         public NetAdapter Adapter;
         public NetProp Prop;
         public string ToDisp, ToReg, Why;
+    }
+
+    // Windows settings that make games run smoother, all per user (no admin, nothing to install), each one undoable.
+    static class WinOpt
+    {
+        public class Item
+        {
+            public string Key, Name, Desc;
+            public bool Best;                 // the setting's state that's best for games
+            public Func<bool?> Get;           // null = not on this PC
+            public Action<bool> Set;
+            public Func<string> Raw;          // what it is now, to put back with Restore
+            public Action<string> Restore;
+        }
+
+        const string GameBar = @"Software\Microsoft\GameBar", GameStore = @"System\GameConfigStore", Dvr = @"Software\Microsoft\Windows\CurrentVersion\GameDVR",
+                     Dx = @"Software\Microsoft\DirectX\UserGpuPreferences", DxName = "DirectXUserGlobalSettings",
+                     Personalize = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        const string HighPlan = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", BalancedPlan = "381b4222-f694-41f0-9685-ff5bb260df2e";
+        static string BackupFile { get { return Path.Combine(Store.DataDir, "optimize_backup.txt"); } }
+
+        static int? GetDword(string path, string name)
+        {
+            using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(path))
+            {
+                var v = k == null ? null : k.GetValue(name);
+                return v is int ? (int?)(int)v : null;
+            }
+        }
+        static void SetDword(string path, string name, int? v)
+        {
+            using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(path))
+            {
+                if (v == null) k.DeleteValue(name, false); else k.SetValue(name, v.Value, Microsoft.Win32.RegistryValueKind.DWord);
+            }
+        }
+        static string DwordRaw(string path, string name) { var v = GetDword(path, name); return v == null ? "-" : v.Value.ToString(); }
+        static void DwordRestore(string path, string name, string raw) { int n; SetDword(path, name, int.TryParse(raw, out n) ? (int?)n : null); }
+
+        // Optimizations for windowed games / VRR live in one string: "SwapEffectUpgradeEnable=1;VRROptimizeEnable=0;"
+        static List<KeyValuePair<string, string>> DxPairs()
+        {
+            var list = new List<KeyValuePair<string, string>>();
+            using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(Dx))
+            {
+                string s = k == null ? null : k.GetValue(DxName) as string;
+                if (s != null)
+                    foreach (var part in s.Split(';'))
+                    {
+                        int eq = part.IndexOf('=');
+                        if (eq > 0) list.Add(new KeyValuePair<string, string>(part.Substring(0, eq).Trim(), part.Substring(eq + 1).Trim()));
+                    }
+            }
+            return list;
+        }
+        static string DxGet(string key)
+        {
+            var kv = DxPairs().FirstOrDefault(p => string.Equals(p.Key, key, StringComparison.OrdinalIgnoreCase));
+            return kv.Key == null ? null : kv.Value;
+        }
+        static void DxSet(string key, string value)
+        {
+            var list = DxPairs().Where(p => !string.Equals(p.Key, key, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (value != null) list.Add(new KeyValuePair<string, string>(key, value));
+            using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(Dx))
+            {
+                if (list.Count == 0) k.DeleteValue(DxName, false);
+                else k.SetValue(DxName, string.Concat(list.Select(p => p.Key + "=" + p.Value + ";")));
+            }
+        }
+
+        // Power plans, by powercfg (switching plans needs no admin).
+        static string PowerCfg(string args)
+        {
+            var psi = new ProcessStartInfo("powercfg.exe", args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            using (var p = Process.Start(psi))
+            {
+                string o = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(10000);
+                return o;
+            }
+        }
+        static string ActivePlan()
+        {
+            var m = Regex.Match(PowerCfg("/getactivescheme"), "[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}");
+            return m.Success ? m.Value.ToLowerInvariant() : null;
+        }
+        // The plans that count as fast: High performance, and any plan named Ultimate / High performance (added by tools).
+        static List<string> FastPlans()
+        {
+            var fast = new List<string>();
+            foreach (Match m in Regex.Matches(PowerCfg("/list"), @"([0-9a-fA-F]{8}-[0-9a-fA-F-]{27})\s+\(([^)]*)\)"))
+            {
+                string guid = m.Groups[1].Value.ToLowerInvariant(), name = m.Groups[2].Value;
+                if (guid == HighPlan || name.IndexOf("Ultimate", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("High performance", StringComparison.OrdinalIgnoreCase) >= 0)
+                    fast.Add(guid);
+            }
+            return fast;
+        }
+        // The one to switch to: Windows' own High performance first, else the first fast plan. Null if none.
+        static string FastPlan(List<string> fast) { return fast.Contains(HighPlan) ? HighPlan : fast.FirstOrDefault(); }
+        static readonly Regex PlanId = new Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
+
+        // One setting of the active power plan (Power Options > Advanced). Plugged-in (AC) value, null if this PC doesn't have it.
+        const string UsbGroup = "2a737441-1930-4402-8d77-b2bebba308a3", UsbSuspend = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226",
+                     PciGroup = "501a4d13-42af-4429-9fd1-a8218c268e20", PciLinkPower = "ee12f906-d277-404b-b6da-e5fa1a576df5";
+        static int?[] PlanValues(string plan, string group, string setting)
+        {
+            string o = PowerCfg("/query " + plan + " " + group + " " + setting);
+            var ac = Regex.Match(o, @"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)");
+            var dc = Regex.Match(o, @"Current DC Power Setting Index:\s*0x([0-9a-fA-F]+)");
+            return new[] { ac.Success ? (int?)Convert.ToInt32(ac.Groups[1].Value, 16) : null, dc.Success ? (int?)Convert.ToInt32(dc.Groups[1].Value, 16) : null };
+        }
+        static void SetPlanValue(string plan, string group, string setting, int ac, int dc)
+        {
+            PowerCfg("/setacvalueindex " + plan + " " + group + " " + setting + " " + ac);
+            PowerCfg("/setdcvalueindex " + plan + " " + group + " " + setting + " " + dc);
+            if (plan == ActivePlan()) PowerCfg("/setactive " + plan);   // makes the change take effect now
+        }
+        static Item PlanItem(string key, string name, string desc, string group, string setting)
+        {
+            return new Item
+            {
+                Key = key, Name = name, Desc = desc, Best = false,
+                Get = () => { int? v = PlanValues("SCHEME_CURRENT", group, setting)[0]; return v == null ? (bool?)null : v.Value != 0; },
+                Set = on => { string plan = ActivePlan(); if (plan != null) SetPlanValue(plan, group, setting, on ? 1 : 0, on ? 1 : 0); },
+                // Kept with the plan it belongs to, so Undo fixes that plan even after the plan was switched.
+                Raw = () => { string plan = ActivePlan(); var v = PlanValues("SCHEME_CURRENT", group, setting); return plan == null || v[0] == null ? "-" : plan + "|" + v[0] + "|" + (v[1] ?? v[0]); },
+                Restore = r =>
+                {
+                    var f = r.Split('|'); int ac, dc;
+                    if (f.Length == 3 && PlanId.IsMatch(f[0]) && int.TryParse(f[1], out ac) && int.TryParse(f[2], out dc)) SetPlanValue(f[0], group, setting, ac, dc);
+                }
+            };
+        }
+        // Enhance pointer precision (mouse acceleration): SPI_GETMOUSE / SPI_SETMOUSE, Windows' own on values are 6, 10, 1.
+        static int[] MouseAccel() { var a = new int[3]; Native.SpiArr(0x03, 0, a, 0); return a; }
+        static void SetMouseAccel(int[] a) { Native.SpiArr(0x04, 0, a, 3); }
+        // The Sticky / Filter / Toggle keys shortcuts (Shift five times, holding right Shift, holding Num Lock).
+        static bool KeyShortcuts() { return MouseState.HotkeyOn(0x3A, 2) || MouseState.HotkeyOn(0x32, 6) || MouseState.HotkeyOn(0x34, 2); }
+        static void SetKeyShortcuts(bool sticky, bool filter, bool toggle)
+        {
+            MouseState.SetHotkey(0x3A, 0x3B, 2, sticky, 3);
+            MouseState.SetHotkey(0x32, 0x33, 6, filter, 3);
+            MouseState.SetHotkey(0x34, 0x35, 2, toggle, 3);
+        }
+        const string Content = @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
+
+        static bool Animations() { int v = 0; Native.SpiGetInt(0x1042, 0, ref v, 0); return v != 0; }   // SPI_GETCLIENTAREAANIMATION
+        static void SetAnimations(bool on) { Native.SpiSet(0x1043, 0, (IntPtr)(on ? 1 : 0), 3); }      // SPI_SETCLIENTAREAANIMATION, save + tell apps
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, string lParam, int flags, int timeout, out IntPtr result);
+        static void TellWindows(string area) { IntPtr r; SendMessageTimeout((IntPtr)0xFFFF, 0x1A, IntPtr.Zero, area, 2, 1000, out r); }
+
+        public static readonly Item[] Items =
+        {
+            new Item
+            {
+                Key = "gamemode", Name = "Game Mode", Best = true,
+                Desc = "Windows puts the game first: fewer background updates and tasks while you play.",
+                Get = () => (GetDword(GameBar, "AutoGameModeEnabled") ?? 1) != 0,
+                Set = on => SetDword(GameBar, "AutoGameModeEnabled", on ? 1 : 0),
+                Raw = () => DwordRaw(GameBar, "AutoGameModeEnabled"),
+                Restore = r => DwordRestore(GameBar, "AutoGameModeEnabled", r)
+            },
+            new Item
+            {
+                Key = "captures", Name = "Game Bar recording", Best = false,
+                Desc = "Records your games in the background. Off stops the small stutters it can cause.",
+                Get = () => (GetDword(GameStore, "GameDVR_Enabled") ?? 1) != 0 && (GetDword(Dvr, "AppCaptureEnabled") ?? 1) != 0,
+                Set = on => { SetDword(GameStore, "GameDVR_Enabled", on ? 1 : 0); SetDword(Dvr, "AppCaptureEnabled", on ? 1 : 0); },
+                Raw = () => DwordRaw(GameStore, "GameDVR_Enabled") + "|" + DwordRaw(Dvr, "AppCaptureEnabled"),
+                Restore = r => { var f = (r + "|").Split('|'); DwordRestore(GameStore, "GameDVR_Enabled", f[0]); DwordRestore(Dvr, "AppCaptureEnabled", f[1]); }
+            },
+            new Item
+            {
+                Key = "gamebarbutton", Name = "Controller button opens Game Bar", Best = false,
+                Desc = "The controller's home button pops Game Bar over your game. Off stops it opening by accident.",
+                Get = () => (GetDword(GameBar, "UseNexusForGameBarEnabled") ?? 1) != 0,
+                Set = on => SetDword(GameBar, "UseNexusForGameBarEnabled", on ? 1 : 0),
+                Raw = () => DwordRaw(GameBar, "UseNexusForGameBarEnabled"),
+                Restore = r => DwordRestore(GameBar, "UseNexusForGameBarEnabled", r)
+            },
+            new Item
+            {
+                Key = "windowed", Name = "Optimizations for windowed games", Best = true,
+                Desc = "Borderless and windowed games get the same low delay as full screen.",
+                Get = () => DxGet("SwapEffectUpgradeEnable") == "1",
+                Set = on => DxSet("SwapEffectUpgradeEnable", on ? "1" : "0"),
+                Raw = () => DxGet("SwapEffectUpgradeEnable") ?? "-",
+                Restore = r => DxSet("SwapEffectUpgradeEnable", r == "-" ? null : r)
+            },
+            new Item
+            {
+                Key = "vrr", Name = "Variable refresh rate in windowed games", Best = true,
+                Desc = "Lets G-Sync / FreeSync work in borderless games too, so there's less tearing and stutter.",
+                Get = () => DxGet("VRROptimizeEnable") == "1",
+                Set = on => DxSet("VRROptimizeEnable", on ? "1" : "0"),
+                Raw = () => DxGet("VRROptimizeEnable") ?? "-",
+                Restore = r => DxSet("VRROptimizeEnable", r == "-" ? null : r)
+            },
+            new Item
+            {
+                Key = "power", Name = "High performance power plan", Best = true,
+                Desc = "Keeps the CPU at full speed instead of slowing down to save power. Uses a bit more power.",
+                Get = () => { var fast = FastPlans(); if (fast.Count == 0) return null; return fast.Contains(ActivePlan() ?? ""); },
+                Set = on =>
+                {
+                    var fast = FastPlans(); bool isFast = fast.Contains(ActivePlan() ?? "");
+                    if (on && !isFast && FastPlan(fast) != null) PowerCfg("/setactive " + FastPlan(fast));
+                    else if (!on && isFast) PowerCfg("/setactive " + BalancedPlan);
+                },
+                Raw = () => ActivePlan() ?? "-",
+                Restore = r => { if (PlanId.IsMatch(r)) PowerCfg("/setactive " + r); }
+            },
+            PlanItem("usbsuspend", "USB selective suspend",
+                "Lets Windows put idle USB devices to sleep. Off keeps your mouse and controller always awake.",
+                UsbGroup, UsbSuspend),
+            PlanItem("pcilink", "PCI Express power saving",
+                "Lets the graphics card's link nap between frames. Off avoids the small wake-up delays.",
+                PciGroup, PciLinkPower),
+            new Item
+            {
+                Key = "precision", Name = "Enhance pointer precision", Best = false,
+                Desc = "Mouse acceleration: quick moves go further. Off makes aim the same at every speed.",
+                Get = () => MouseAccel()[2] != 0,
+                Set = on => SetMouseAccel(on ? new[] { 6, 10, 1 } : new[] { 0, 0, 0 }),
+                Raw = () => string.Join(",", MouseAccel().Select(v => v.ToString()).ToArray()),
+                Restore = r =>
+                {
+                    var f = r.Split(','); int a, b, c;
+                    if (f.Length == 3 && int.TryParse(f[0], out a) && int.TryParse(f[1], out b) && int.TryParse(f[2], out c)) SetMouseAccel(new[] { a, b, c });
+                }
+            },
+            new Item
+            {
+                Key = "keyshortcuts", Name = "Sticky Keys and Filter Keys shortcuts", Best = false,
+                Desc = "Pressing Shift 5 times or holding it opens a pop-up that pulls you out of the game.",
+                Get = () => KeyShortcuts(),
+                Set = on => SetKeyShortcuts(on, on, on),
+                Raw = () => (MouseState.HotkeyOn(0x3A, 2) ? "1" : "0") + (MouseState.HotkeyOn(0x32, 6) ? "1" : "0") + (MouseState.HotkeyOn(0x34, 2) ? "1" : "0"),
+                Restore = r => { if (r.Length == 3) SetKeyShortcuts(r[0] == '1', r[1] == '1', r[2] == '1'); }
+            },
+            new Item
+            {
+                Key = "tips", Name = "Windows tips and suggestions", Best = false,
+                Desc = "Pop-ups with tips about Windows. Off means fewer notifications while you play.",
+                Get = () => (GetDword(Content, "SubscribedContent-338389Enabled") ?? 1) != 0,
+                Set = on => SetDword(Content, "SubscribedContent-338389Enabled", on ? 1 : 0),
+                Raw = () => DwordRaw(Content, "SubscribedContent-338389Enabled"),
+                Restore = r => DwordRestore(Content, "SubscribedContent-338389Enabled", r)
+            },
+            new Item
+            {
+                Key = "animations", Name = "Animation effects", Best = false,
+                Desc = "Windows opening, closing and sliding. Off makes the desktop snappier.",
+                Get = () => Animations(),
+                Set = on => SetAnimations(on),
+                Raw = () => Animations() ? "1" : "0",
+                Restore = r => SetAnimations(r == "1")
+            },
+            new Item
+            {
+                Key = "transparency", Name = "Transparency effects", Best = false,
+                Desc = "See-through taskbar and windows. Off takes a little work off the graphics card.",
+                Get = () => (GetDword(Personalize, "EnableTransparency") ?? 1) != 0,
+                Set = on => { SetDword(Personalize, "EnableTransparency", on ? 1 : 0); TellWindows("ImmersiveColorSet"); },
+                Raw = () => DwordRaw(Personalize, "EnableTransparency"),
+                Restore = r => { DwordRestore(Personalize, "EnableTransparency", r); TellWindows("ImmersiveColorSet"); }
+            },
+        };
+
+        // Remembers how a setting was before GearDeck first changed it.
+        public static Dictionary<string, string> LoadBackup()
+        {
+            var d = new Dictionary<string, string>();
+            try
+            {
+                if (File.Exists(BackupFile))
+                    foreach (var line in File.ReadAllLines(BackupFile))
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq > 0 && !d.ContainsKey(line.Substring(0, eq))) d[line.Substring(0, eq)] = line.Substring(eq + 1);
+                    }
+            }
+            catch { }
+            return d;
+        }
+        static void SaveBackup(Dictionary<string, string> d)
+        {
+            Directory.CreateDirectory(Store.DataDir);
+            if (d.Count == 0) { if (File.Exists(BackupFile)) File.Delete(BackupFile); return; }
+            File.WriteAllLines(BackupFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray());
+        }
+
+        // Changes one setting, keeping its first value for Undo.
+        public static void Change(Item it, bool on)
+        {
+            var b = LoadBackup();
+            if (!b.ContainsKey(it.Key)) { b[it.Key] = it.Raw(); SaveBackup(b); }
+            it.Set(on);
+        }
+
+        // Puts back everything GearDeck changed. Returns how many settings went back.
+        public static int Undo()
+        {
+            var b = LoadBackup();
+            int n = 0;
+            foreach (var it in Items)
+            {
+                string raw;
+                if (!b.TryGetValue(it.Key, out raw)) continue;
+                try { it.Restore(raw); n++; } catch { }
+            }
+            SaveBackup(new Dictionary<string, string>());
+            return n;
+        }
+    }
+
+    // Game network profiles: a Windows QoS policy per game marks its traffic high priority (DSCP 46, "expedited").
+    // Windows keeps the policies, so they work from the moment the PC starts, with or without GearDeck open.
+    static class GameNet
+    {
+        public class Game
+        {
+            public string Key, Name;
+            public string[] Exes, Paths;   // Paths: where the game usually is, to show whether it's installed
+        }
+
+        const string Steam = @"%ProgramFiles(x86)%\Steam\steamapps\common\";
+        public static readonly Game[] Games =
+        {
+            new Game { Key = "cod", Name = "Call of Duty (Modern Warfare 4, Warzone)", Exes = new[] { "cod.exe" },
+                       Paths = new[] { @"%ProgramFiles(x86)%\Call of Duty\_retail_\cod.exe", Steam + @"Call of Duty HQ\cod.exe" } },
+            new Game { Key = "bf6", Name = "Battlefield 6", Exes = new[] { "bf6.exe" }, Paths = new[] { Steam + @"Battlefield 6\bf6.exe", @"%ProgramFiles%\EA Games\Battlefield 6\bf6.exe" } },
+            new Game { Key = "valorant", Name = "VALORANT", Exes = new[] { "VALORANT-Win64-Shipping.exe" }, Paths = new[] { @"C:\Riot Games\VALORANT" } },
+            new Game { Key = "cs2", Name = "Counter-Strike 2", Exes = new[] { "cs2.exe" }, Paths = new[] { Steam + @"Counter-Strike Global Offensive\game\bin\win64\cs2.exe" } },
+            new Game { Key = "r6", Name = "Rainbow Six Siege", Exes = new[] { "RainbowSix.exe", "RainbowSix_Vulkan.exe" },
+                       Paths = new[] { Steam + @"Tom Clancy's Rainbow Six Siege", @"%ProgramFiles(x86)%\Ubisoft\Ubisoft Game Launcher\games\Tom Clancy's Rainbow Six Siege" } },
+            new Game { Key = "arc", Name = "ARC Raiders", Exes = new[] { "PioneerGame.exe" }, Paths = new[] { Steam + @"Arc Raiders" } },
+            new Game { Key = "deadlock", Name = "Deadlock", Exes = new[] { "deadlock.exe" }, Paths = new[] { Steam + @"Deadlock\game\bin\win64\deadlock.exe" } },
+            new Game { Key = "rust", Name = "Rust", Exes = new[] { "RustClient.exe", "Rust.exe" }, Paths = new[] { Steam + @"Rust" } },
+            new Game { Key = "wardogs", Name = "WARDOGS", Exes = new[] { "WardogsClient-Win64-Shipping.exe" }, Paths = new[] { Steam + @"Wardogs" } },
+            new Game { Key = "overwatch", Name = "Overwatch", Exes = new[] { "Overwatch.exe" }, Paths = new[] { @"%ProgramFiles(x86)%\Overwatch", Steam + "Overwatch" } },
+            new Game { Key = "league", Name = "League of Legends", Exes = new[] { "League of Legends.exe" }, Paths = new[] { @"C:\Riot Games\League of Legends" } },
+            new Game { Key = "forza6", Name = "Forza Horizon 6", Exes = new[] { "forzahorizon6.exe" }, Paths = new[] { @"C:\XboxGames\Forza Horizon 6" } },
+            new Game { Key = "roblox", Name = "Roblox", Exes = new[] { "RobloxPlayerBeta.exe" }, Paths = new[] { @"%LOCALAPPDATA%\Roblox\Versions" } },
+            new Game { Key = "fortnite", Name = "Fortnite", Exes = new[] { "FortniteClient-Win64-Shipping.exe" }, Paths = new[] { @"%ProgramFiles%\Epic Games\Fortnite" } },
+            new Game { Key = "apex", Name = "Apex Legends", Exes = new[] { "r5apex.exe", "r5apex_dx12.exe" }, Paths = new[] { Steam + "Apex Legends", @"%ProgramFiles%\EA Games\Apex" } },
+        };
+
+        const string QosKey = @"SOFTWARE\Policies\Microsoft\Windows\QoS", Prefix = "GearDeck ";
+        static readonly Regex SafeExe = new Regex(@"^[A-Za-z0-9 ._\-]+\.exe$"), SafeKey = new Regex("^[a-z0-9]+$");
+
+        // The name of a game that's open now, or null. GearDeck only looks at process names, never inside a game.
+        public static string OpenGame()
+        {
+            foreach (var g in Games) { try { if (Running(g)) return g.Name; } catch { } }
+            return null;
+        }
+
+        // True while the game is open (any of its exes is running).
+        public static bool Running(Game g)
+        {
+            foreach (var exe in g.Exes)
+            {
+                var ps = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exe));
+                bool any = ps.Length > 0;
+                foreach (var p in ps) p.Dispose();
+                if (any) return true;
+            }
+            return false;
+        }
+
+        public static bool Installed(Game g)
+        {
+            foreach (var p in g.Paths)
+            {
+                string path = Environment.ExpandEnvironmentVariables(p);
+                if (File.Exists(path) || Directory.Exists(path)) return true;
+            }
+            return false;
+        }
+
+        // The games that have a GearDeck QoS policy now (Windows keeps them under the QoS policy key).
+        public static HashSet<string> Active()
+        {
+            var on = new HashSet<string>();
+            using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(QosKey))
+                if (k != null)
+                    foreach (var name in k.GetSubKeyNames())
+                        if (name.StartsWith(Prefix, StringComparison.Ordinal))
+                        {
+                            var parts = name.Substring(Prefix.Length).Split(' ');
+                            if (parts.Length > 0) on.Add(parts[0]);
+                        }
+            return on;
+        }
+
+        // Replaces GearDeck's QoS policies with one per exe of the chosen games. Needs admin (Windows asks). Null = done.
+        public static string Save(IList<Game> chosen)
+        {
+            if (chosen.Any(g => !SafeKey.IsMatch(g.Key) || g.Exes.Any(e => !SafeExe.IsMatch(e)))) return "A game name looks unusual, so nothing was changed.";
+            string errFile = Path.Combine(Path.GetTempPath(), "geardeck_gamenet.txt");
+            try { File.Delete(errFile); } catch { }
+            var sb = new StringBuilder();
+            sb.Append("$ErrorActionPreference = 'Stop'\r\ntry {\r\n");
+            // Windows only uses DSCP marks on a PC outside a company domain when this is set.
+            sb.Append("  $q = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\QoS'; if (-not (Test-Path $q)) { New-Item $q -Force | Out-Null }\r\n");
+            sb.Append("  Set-ItemProperty $q -Name 'Do not use NLA' -Value '1' -Type String\r\n");
+            sb.Append("  Get-NetQosPolicy -PolicyStore localhost -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '" + Prefix + "*' } | ForEach-Object { Remove-NetQosPolicy -Name $_.Name -PolicyStore localhost -Confirm:$false }\r\n");
+            foreach (var g in chosen)
+                foreach (var exe in g.Exes)
+                    sb.Append("  New-NetQosPolicy -Name '" + Prefix + g.Key + " " + exe + "' -AppPathNameMatchCondition '" + exe + "' -DSCPAction 46 -NetworkProfile All -PolicyStore localhost | Out-Null\r\n");
+            // The QoS Packet Scheduler does the marking: turn it back on where a "tweak" turned it off.
+            sb.Append("  Get-NetAdapterBinding -ComponentID ms_pacer -ErrorAction SilentlyContinue | Where-Object { -not $_.Enabled } | ForEach-Object { Enable-NetAdapterBinding -Name $_.Name -ComponentID ms_pacer }\r\n");
+            sb.Append("  gpupdate /target:computer /force | Out-Null\r\n  exit 0\r\n");
+            sb.Append("} catch { [IO.File]::WriteAllText('" + errFile.Replace("'", "''") + "', $_.Exception.Message); exit 1 }\r\n");
+
+            string psArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(sb.ToString()));
+            string conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
+            bool headless = File.Exists(conhost) && Environment.OSVersion.Version.Build >= 17763;
+            try
+            {
+                var psi = headless ? new ProcessStartInfo(conhost, "--headless \"" + Store.PowerShellExe + "\" " + psArgs)
+                                   : new ProcessStartInfo(Store.PowerShellExe, psArgs);
+                psi.Verb = "runas"; psi.UseShellExecute = true; psi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (var p = Process.Start(psi))
+                    if (!p.WaitForExit(120000)) return "Windows took too long. Try again in a minute.";
+            }
+            catch (System.ComponentModel.Win32Exception) { return "Cancelled. Windows needs your OK to change network priority."; }
+            try { if (File.Exists(errFile)) { string e = File.ReadAllText(errFile).Trim(); File.Delete(errFile); if (e.Length > 0) return "Windows said: " + e; } } catch { }
+            // Check it really happened.
+            var now = Active();
+            if (chosen.Any(g => !now.Contains(g.Key)) || now.Any(k => !chosen.Any(g => g.Key == k))) return "Windows didn't keep the change. Try again.";
+            return null;
+        }
     }
 
     static class NetTuner
@@ -4952,8 +5390,8 @@ namespace MouseSettingsApp
             Native.SpiArr(action, (uint)(ints * 4), a, 0);
             return a;
         }
-        static bool HotkeyOn(uint getAction, int ints) { return (GetStruct(getAction, ints)[1] & 4) != 0; }
-        static void SetHotkey(uint getAction, uint setAction, int ints, bool on, uint f)
+        public static bool HotkeyOn(uint getAction, int ints) { return (GetStruct(getAction, ints)[1] & 4) != 0; }
+        public static void SetHotkey(uint getAction, uint setAction, int ints, bool on, uint f)
         {
             var a = GetStruct(getAction, ints);
             int flags = on ? (a[1] | 4) : (a[1] & ~4);
@@ -6191,8 +6629,8 @@ namespace MouseSettingsApp
                 bool sym = Symmetric;
                 // Symmetric (PlayStation-style): d-pad high on the left, both sticks low in the middle. Xbox-style: left stick high, d-pad low.
                 int dx = sym ? 231 : 285, dy = sym ? 150 : 222;
-                s[0] = At(dx, dy - 24, 24, 24); s[1] = At(dx + 24, dy, 24, 24); s[2] = At(dx, dy + 24, 24, 24); s[3] = At(dx - 24, dy, 24, 24);
-                s[4] = At(460, 150, 28, 28); s[5] = At(430, 180, 28, 28); s[6] = At(400, 150, 28, 28); s[7] = At(430, 120, 28, 28);
+                s[0] = At(dx, dy - 28, 24, 24); s[1] = At(dx + 28, dy, 24, 24); s[2] = At(dx, dy + 28, 24, 24); s[3] = At(dx - 28, dy, 24, 24);
+                s[4] = At(463, 150, 28, 28); s[5] = At(430, 183, 28, 28); s[6] = At(397, 150, 28, 28); s[7] = At(430, 117, 28, 28);
                 s[11] = new Rectangle(176, 44, 110, 22); s[12] = new Rectangle(176, 14, 110, 26);
                 s[8] = new Rectangle(376, 44, 110, 22); s[9] = new Rectangle(376, 14, 110, 26);
                 s[13] = sym ? At(285, 222, 48, 48) : At(231, 150, 48, 48);
@@ -6333,6 +6771,9 @@ namespace MouseSettingsApp
                 float cx = r.X + r.Width / 2f + sx / 32767f * 13, cy = r.Y + r.Height / 2f - sy / 32767f * 13;
                 using (var b = new SolidBrush(Ui.Mix(down ? Color.White : Ui.Accent, fill, 0.45))) g.FillEllipse(b, cx - 9, cy - 9, 18, 18);
             }
+            // D-pad arrows and PlayStation shapes are drawn (font symbols come out uneven); letters stay text.
+            if (i <= 3) { PadGlyph.Arrow(g, i, r, text); return; }
+            if (face && SonyLabels) { PadGlyph.Shape(g, "oxst"[i - 4], r, text); return; }
             var font = IconMark(i) ? Ui.IconFont : face ? Ui.Bold : Ui.Small;
             Ui.DrawText(g, Mark(i), Ui.Zf(font), r, text,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
@@ -6579,14 +7020,15 @@ namespace MouseSettingsApp
         public RemapPad Pad;           // holds the button table
         int hover = -1;
         static readonly int[] Order = { 0, 1, 2, 3, 11, 12, 13, 14, 4, 5, 6, 7, 8, 9, 10, 15 };
+        static readonly Font DoesFont = new Font("Segoe UI Semibold", 9.5F);
         public RemapChips()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
         Rectangle Chip(int k)
         {
-            int w = (Width - 3 * 8) / 4, h = (Height - 3 * 6) / 4;
-            return new Rectangle((k % 4) * (w + 8), (k / 4) * (h + 6), w, h);
+            int w = (Width - 3 * 10) / 4, h = (Height - 3 * 10) / 4;
+            return new Rectangle((k % 4) * (w + 10), (k / 4) * (h + 10), w, h);
         }
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -6605,10 +7047,11 @@ namespace MouseSettingsApp
                     using (var pen = new Pen(changed || hot ? Ui.Accent : Ui.ButtonBorder, changed || hot ? 1.8f : 1f)) g.DrawPath(pen, p);
                 }
                 string does = !changed ? "normal" : i >= 14 && Pad.Map[i] == i ? "Nothing" : EdgeProfiles.Buttons[Pad.Map[i]];
-                Ui.DrawText(g, EdgeProfiles.Buttons[i], Ui.Zf(Ui.Small), new Rectangle(r.X + 10, r.Y + 2, r.Width - 14, r.Height / 2), Enabled ? Ui.Muted : Ui.Border,
-                    TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                Ui.DrawText(g, (changed ? "\u2192 " : "") + does, Ui.Zf(changed ? Ui.Bold : Ui.Small), new Rectangle(r.X + 10, r.Y + r.Height / 2, r.Width - 14, r.Height / 2 - 2),
-                    !Enabled ? Ui.Muted : changed ? Ui.Accent : Ui.Text, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                // Two lines of the same small size, so a long "-> D-pad Left" stays inside its tile.
+                Ui.DrawText(g, EdgeProfiles.Buttons[i], Ui.Zf(Ui.Small), new Rectangle(r.X + 10, r.Y + 1, r.Width - 16, r.Height / 2), Enabled ? Ui.Muted : Ui.Border,
+                    TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                Ui.DrawText(g, (changed ? "\u2192 " : "") + does, Ui.Zf(changed ? DoesFont : Ui.Small), new Rectangle(r.X + 10, r.Y + r.Height / 2, r.Width - 16, r.Height / 2 - 1),
+                    !Enabled ? Ui.Muted : changed ? Ui.Accent : Ui.Text, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             }
         }
         int Hit(Point p) { for (int k = 0; k < 16; k++) if (Chip(k).Contains(p)) return k; return -1; }
@@ -6903,6 +7346,43 @@ namespace MouseSettingsApp
             Invalidate(true);
         }
     }
+    // Controller symbols drawn as shapes, so they're even and centered at any size.
+    static class PadGlyph
+    {
+        // A filled arrow in the middle of r. dir 0 up, 1 right, 2 down, 3 left.
+        public static void Arrow(Graphics g, int dir, RectangleF r, Color c)
+        {
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f, s = Math.Min(r.Width, r.Height) * 0.2f;
+            PointF[] t;
+            switch (dir)
+            {
+                case 0: t = new[] { new PointF(cx, cy - s), new PointF(cx + s, cy + s * 0.7f), new PointF(cx - s, cy + s * 0.7f) }; break;
+                case 1: t = new[] { new PointF(cx + s, cy), new PointF(cx - s * 0.7f, cy + s), new PointF(cx - s * 0.7f, cy - s) }; break;
+                case 2: t = new[] { new PointF(cx, cy + s), new PointF(cx - s, cy - s * 0.7f), new PointF(cx + s, cy - s * 0.7f) }; break;
+                default: t = new[] { new PointF(cx - s, cy), new PointF(cx + s * 0.7f, cy - s), new PointF(cx + s * 0.7f, cy + s) }; break;
+            }
+            var old = g.SmoothingMode; g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var b = new SolidBrush(c)) g.FillPolygon(b, t);
+            g.SmoothingMode = old;
+        }
+
+        // A PlayStation shape in the middle of r: t triangle, o circle, x cross, s square.
+        public static void Shape(Graphics g, char sym, RectangleF r, Color c)
+        {
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f, k = Math.Min(r.Width, r.Height) * 0.22f;
+            var old = g.SmoothingMode; g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var pen = new Pen(c, Math.Max(1.6f, k * 0.34f)) { LineJoin = System.Drawing.Drawing2D.LineJoin.Round, StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round })
+                switch (sym)
+                {
+                    case 't': g.DrawPolygon(pen, new[] { new PointF(cx, cy - k), new PointF(cx + k, cy + k * 0.75f), new PointF(cx - k, cy + k * 0.75f) }); break;
+                    case 'o': g.DrawEllipse(pen, cx - k, cy - k, k * 2, k * 2); break;
+                    case 'x': g.DrawLine(pen, cx - k * 0.85f, cy - k * 0.85f, cx + k * 0.85f, cy + k * 0.85f); g.DrawLine(pen, cx + k * 0.85f, cy - k * 0.85f, cx - k * 0.85f, cy + k * 0.85f); break;
+                    case 's': g.DrawRectangle(pen, cx - k * 0.85f, cy - k * 0.85f, k * 1.7f, k * 1.7f); break;
+                }
+            g.SmoothingMode = old;
+        }
+    }
+
     // Xbox-style controllers (GameSir in PC / Xbox mode) through Windows' XInput.
     static class Pad
     {
@@ -7062,42 +7542,71 @@ namespace MouseSettingsApp
             Trigger(g, Sony ? "R2" : "RT", p.RT, new Rectangle(462, 4, 140, 22));
             Pill(g, Sony ? "L1" : "LB", On(Pad.LB), new Rectangle(40, 34, 140, 26), Ui.Accent);
             Pill(g, Sony ? "R1" : "RB", On(Pad.RB), new Rectangle(462, 34, 140, 26), Ui.Accent);
-            Stick(g, 110, 160, p.LX, p.LY, On(Pad.LS), "Left stick");
-            Stick(g, 532, 160, p.RX, p.RY, On(Pad.RS), "Right stick");
-            Pill(g, Sony ? "Create" : "View", On(Pad.Back), new Rectangle(252, 74, 62, 24), Ui.Accent);
-            Pill(g, Sony ? "Options" : "Menu", On(Pad.Start), new Rectangle(322, 74, 62, 24), Ui.Accent);
+            Stick(g, 104, 160, p.LX, p.LY, On(Pad.LS), "Left stick");
+            Stick(g, 538, 160, p.RX, p.RY, On(Pad.RS), "Right stick");
+            Pill(g, Sony ? "Create" : "View", On(Pad.Back), new Rectangle(252, 60, 66, 24), Ui.Accent);
+            Pill(g, Sony ? "Options" : "Menu", On(Pad.Start), new Rectangle(342, 60, 66, 24), Ui.Accent);
             if (Sony && Extra >= 0)
             {
-                Pill(g, "PS", (Extra & 0x01) != 0, new Rectangle(262, 100, 44, 20), Ui.Accent);
-                Pill(g, "Touchpad", (Extra & 0x02) != 0, new Rectangle(312, 100, 72, 20), Ui.Accent);
+                Pill(g, "PS", (Extra & 0x01) != 0, new Rectangle(270, 94, 44, 22), Ui.Accent);
+                Pill(g, "Touchpad", (Extra & 0x02) != 0, new Rectangle(322, 94, 72, 22), Ui.Accent);
             }
             if (Edge)
             {
-                Pill(g, "Back L", (Extra & 0x40) != 0, new Rectangle(212, 228, 50, 22), Ui.Accent);
-                Pill(g, "Fn L", (Extra & 0x10) != 0, new Rectangle(266, 228, 50, 22), Ui.Accent);
-                Pill(g, "Fn R", (Extra & 0x20) != 0, new Rectangle(326, 228, 50, 22), Ui.Accent);
-                Pill(g, "Back R", (Extra & 0x80) != 0, new Rectangle(380, 228, 50, 22), Ui.Accent);
+                Pill(g, "Back L", (Extra & 0x40) != 0, new Rectangle(196, 228, 56, 22), Ui.Accent);
+                Pill(g, "Fn L", (Extra & 0x10) != 0, new Rectangle(262, 228, 52, 22), Ui.Accent);
+                Pill(g, "Fn R", (Extra & 0x20) != 0, new Rectangle(346, 228, 52, 22), Ui.Accent);
+                Pill(g, "Back R", (Extra & 0x80) != 0, new Rectangle(408, 228, 56, 22), Ui.Accent);
             }
-            // D-pad
-            Pill(g, "▲", On(Pad.Up), new Rectangle(250, 132, 26, 26), Ui.Accent);
-            Pill(g, "▼", On(Pad.Down), new Rectangle(250, 184, 26, 26), Ui.Accent);
-            Pill(g, "◀", On(Pad.Left), new Rectangle(224, 158, 26, 26), Ui.Accent);
-            Pill(g, "▶", On(Pad.Right), new Rectangle(276, 158, 26, 26), Ui.Accent);
-            // Face buttons
+            // D-pad: drawn arrows (font arrows come out in uneven sizes)
+            Arrow(g, 0, On(Pad.Up), new Rectangle(237, 122, 26, 26));
+            Arrow(g, 2, On(Pad.Down), new Rectangle(237, 188, 26, 26));
+            Arrow(g, 3, On(Pad.Left), new Rectangle(204, 155, 26, 26));
+            Arrow(g, 1, On(Pad.Right), new Rectangle(270, 155, 26, 26));
+            // Face buttons, in the diamond every controller uses
             if (Sony)
             {
-                Face(g, "\u25B3", On(Pad.Y), 380, 136, Color.FromArgb(40, 170, 140));
-                Face(g, "\u2715", On(Pad.A), 380, 196, Color.FromArgb(80, 130, 230));
-                Face(g, "\u25A1", On(Pad.X), 350, 166, Color.FromArgb(215, 100, 170));
-                Face(g, "\u25CB", On(Pad.B), 410, 166, Color.FromArgb(225, 70, 80));
+                Face(g, 't', On(Pad.Y), 410, 135, Color.FromArgb(40, 175, 145));
+                Face(g, 'x', On(Pad.A), 410, 201, Color.FromArgb(90, 140, 235));
+                Face(g, 's', On(Pad.X), 377, 168, Color.FromArgb(220, 105, 175));
+                Face(g, 'o', On(Pad.B), 443, 168, Color.FromArgb(230, 75, 85));
             }
             else
             {
-                Face(g, "Y", On(Pad.Y), 380, 136, Color.FromArgb(230, 180, 20));
-                Face(g, "A", On(Pad.A), 380, 196, Color.FromArgb(60, 170, 70));
-                Face(g, "X", On(Pad.X), 350, 166, Color.FromArgb(40, 110, 230));
-                Face(g, "B", On(Pad.B), 410, 166, Color.FromArgb(220, 60, 60));
+                Face(g, 'Y', On(Pad.Y), 410, 135, Color.FromArgb(235, 185, 25));
+                Face(g, 'A', On(Pad.A), 410, 201, Color.FromArgb(70, 180, 80));
+                Face(g, 'X', On(Pad.X), 377, 168, Color.FromArgb(50, 120, 235));
+                Face(g, 'B', On(Pad.B), 443, 168, Color.FromArgb(225, 65, 65));
             }
+        }
+
+        // One D-pad direction: a rounded key with a drawn arrow. dir 0 up, 1 right, 2 down, 3 left.
+        void Arrow(Graphics g, int dir, bool on, Rectangle r)
+        {
+            using (var path = Ui.Round(r, 6))
+            {
+                using (var b = new SolidBrush(on ? Ui.Accent : Ui.ButtonBg)) g.FillPath(b, path);
+                using (var pen = new Pen(on ? Ui.Accent : Ui.ButtonBorder)) g.DrawPath(pen, path);
+            }
+            PadGlyph.Arrow(g, dir, r, on ? Color.White : Ui.ButtonText);
+
+        }
+
+        // A face button: a round button with the PlayStation shape (t triangle, o circle, x cross, s square) drawn
+        // as lines, or the Xbox letter centered, so all four look even.
+        void Face(Graphics g, char sym, bool on, int cx, int cy, Color c)
+        {
+            const float R = 15f;
+            var r = new RectangleF(cx - R, cy - R, R * 2, R * 2);
+            using (var b = new SolidBrush(on ? c : Ui.ButtonBg)) g.FillEllipse(b, r);
+            using (var pen = new Pen(c, 2f)) g.DrawEllipse(pen, r);
+            Color ink = on ? Color.White : c;
+            if ("txos".IndexOf(sym) >= 0) { PadGlyph.Shape(g, sym, r, ink); return; }
+
+            using (var f = new Font(Ui.Bold.FontFamily, 15f, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var b = new SolidBrush(ink))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                g.DrawString(sym.ToString(), f, b, new RectangleF(r.X, r.Y + 0.5f, r.Width, r.Height), sf);
         }
 
         void Trigger(Graphics g, string name, byte v, Rectangle r)
@@ -7124,14 +7633,6 @@ namespace MouseSettingsApp
                 using (var pen = new Pen(on ? lit : Ui.ButtonBorder)) g.DrawPath(pen, path);
             }
             Ui.DrawText(g, text, Ui.Zf(Ui.Small), r, on ? Color.White : Ui.ButtonText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        }
-
-        void Face(Graphics g, string text, bool on, int cx, int cy, Color c)
-        {
-            var r = new Rectangle(cx - 14, cy - 14, 28, 28);
-            using (var b = new SolidBrush(on ? c : Ui.ButtonBg)) g.FillEllipse(b, r);
-            using (var pen = new Pen(c, 2f)) g.DrawEllipse(pen, r);
-            Ui.DrawText(g, text, Ui.Zf(Ui.Bold), r, on ? Color.White : c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
 
         // Stick trails and the range test: where each stick has been lately, and how far it reached in each direction.
@@ -7400,6 +7901,69 @@ namespace MouseSettingsApp
 
         static DEVMODE NewMode() { return new DEVMODE { dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)) }; }
 
+        // Every mode a display offers (width, height, Hz, landscape way round). Asking Windows for all of them takes
+        // about 0.1 s, so the list is kept per display and monitor, and asked for again only when the number of modes
+        // changes (a different monitor, or its overclock turned on or off). Checking that takes two quick calls.
+        static readonly Dictionary<string, KeyValuePair<int, List<int[]>>> modeCache = new Dictionary<string, KeyValuePair<int, List<int[]>>>();
+        static List<int[]> ModeList(string dev, string monitorId)
+        {
+            string key = dev + "|" + monitorId;
+            KeyValuePair<int, List<int[]>> kept;
+            lock (modeCache)
+            {
+                if (modeCache.TryGetValue(key, out kept) && kept.Key > 0)
+                {
+                    var a = NewMode(); var b = NewMode();
+                    if (EnumDisplaySettings(dev, kept.Key - 1, ref a) && !EnumDisplaySettings(dev, kept.Key, ref b))
+                        return new List<int[]>(kept.Value);
+                }
+            }
+            var list = new List<int[]>();
+            var seen = new HashSet<long>();
+            int count = 0;
+            for (int i = 0; i < 3000; i++)
+            {
+                var mode = NewMode();
+                if (!EnumDisplaySettings(dev, i, ref mode)) break;
+                count = i + 1;
+                if (mode.dmDisplayFrequency <= 1 || mode.dmBitsPerPel < 24) continue;
+                int w = mode.dmPelsWidth, h = mode.dmPelsHeight;
+                if (mode.dmDisplayOrientation % 2 == 1) { int t = w; w = h; h = t; }
+                if (seen.Add(w * 1000000000L + h * 10000L + mode.dmDisplayFrequency)) list.Add(new[] { w, h, mode.dmDisplayFrequency });
+            }
+            lock (modeCache) modeCache[key] = new KeyValuePair<int, List<int[]>>(count, list);
+            return new List<int[]>(list);
+        }
+
+        // Several displays changed together: each is set without switching yet, then Windows switches them all at once
+        // (one screen flash instead of one per display). plan items: { device, width, height, Hz }.
+        public static int SetModes(List<object[]> plan)
+        {
+            if (plan.Count == 1) return SetMode((string)plan[0][0], (int)plan[0][1], (int)plan[0][2], (int)plan[0][3]);
+            var staged = new List<KeyValuePair<string, DEVMODE>>();
+            foreach (var p in plan)
+            {
+                string dev = (string)p[0];
+                var dm = NewMode();
+                if (!EnumDisplaySettings(dev, -1, ref dm)) return -1;
+                bool portrait = dm.dmDisplayOrientation % 2 == 1;
+                dm.dmPelsWidth = portrait ? (int)p[2] : (int)p[1];
+                dm.dmPelsHeight = portrait ? (int)p[1] : (int)p[2];
+                dm.dmDisplayFrequency = (int)p[3];
+                dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_FREQ;
+                int t = ChangeDisplaySettingsEx(dev, ref dm, IntPtr.Zero, CDS_TEST, IntPtr.Zero);
+                if (t != 0) return t;
+                staged.Add(new KeyValuePair<string, DEVMODE>(dev, dm));
+            }
+            foreach (var kv in staged)
+            {
+                var dm = kv.Value;
+                int r = ChangeDisplaySettingsEx(kv.Key, ref dm, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
+                if (r != 0) return r;
+            }
+            return ApplyPending(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+        }
+
         public static List<Info> All()
         {
             var targets = ReadTargets();
@@ -7419,19 +7983,11 @@ namespace MouseSettingsApp
                         if (dm.dmBitsPerPel > 0) info.Bits = dm.dmBitsPerPel;
                     }
                     info.MaxHz = info.Hz;
-                    for (int i = 0; i < 3000; i++)
-                    {
-                        var mode = NewMode();
-                        if (!EnumDisplaySettings(s.DeviceName, i, ref mode)) break;
-                        if (mode.dmDisplayFrequency <= 1 || mode.dmBitsPerPel < 24) continue;
-                        int w = mode.dmPelsWidth, h = mode.dmPelsHeight;
-                        if (mode.dmDisplayOrientation % 2 == 1) { int t = w; w = h; h = t; }
-                        if (!info.Modes.Any(x => x[0] == w && x[1] == h && x[2] == mode.dmDisplayFrequency)) info.Modes.Add(new[] { w, h, mode.dmDisplayFrequency });
-                    }
-                    if (info.Hz > 1 && !info.Modes.Any(x => x[0] == info.NativeW && x[1] == info.NativeH && x[2] == info.Hz)) info.Modes.Add(new[] { info.NativeW, info.NativeH, info.Hz });
-                    foreach (int r in info.Rates) if (r > info.MaxHz) info.MaxHz = r;
                     var dd = new DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE)) };
                     if (EnumDisplayDevices(s.DeviceName, 0, ref dd, 0) && !string.IsNullOrWhiteSpace(dd.DeviceString)) info.Monitor = dd.DeviceString.Trim();
+                    info.Modes = ModeList(s.DeviceName, dd.DeviceID ?? "");
+                    if (info.Hz > 1 && !info.Modes.Any(x => x[0] == info.NativeW && x[1] == info.NativeH && x[2] == info.Hz)) info.Modes.Add(new[] { info.NativeW, info.NativeH, info.Hz });
+                    foreach (int r in info.Rates) if (r > info.MaxHz) info.MaxHz = r;
                 }
                 catch { }
                 object[] t2;
@@ -7593,9 +8149,44 @@ namespace MouseSettingsApp
         // One request at a time: two threads talking to a monitor at once garble each other's answers.
         static readonly object Bus = new object();
 
+        // Each monitor has its own wire (its own DDC/CI bus), so two monitors can be talked to at the same time;
+        // only requests to the same monitor wait for each other.
+        static readonly Dictionary<string, object> Buses = new Dictionary<string, object>();
+        static object BusFor(Rectangle bounds)
+        {
+            string k = bounds.ToString();
+            lock (Buses) { object o; if (!Buses.TryGetValue(k, out o)) { o = new object(); Buses[k] = o; } return o; }
+        }
+
         static T With<T>(Rectangle bounds, Func<IntPtr, T> f, T fail)
         {
-            lock (Bus) return WithNoLock(bounds, f, fail);
+            lock (BusFor(bounds)) return WithNoLock(bounds, f, fail);
+        }
+
+        // Sends several values in one go (the monitor is opened once, not once per value).
+        public static bool SetMany(Rectangle bounds, IList<KeyValuePair<byte, int>> vals)
+        {
+            return With(bounds, h =>
+            {
+                bool ok = true;
+                foreach (var kv in vals) ok &= SetVCPFeature(h, kv.Key, (uint)Math.Max(0, kv.Value));
+                return ok;
+            }, false);
+        }
+
+        // After a reset: waits until the monitor answers again (at least minMs, at most maxMs) instead of a fixed wait.
+        public static void WaitReady(Rectangle bounds, int minMs, int maxMs)
+        {
+            var sw = Stopwatch.StartNew();
+            Thread.Sleep(minMs);
+            int good = 0;
+            while (sw.ElapsedMilliseconds < maxMs)
+            {
+                bool answered = With(bounds, h => { uint c, m; return GetVCPFeatureAndVCPFeatureReply(h, 0x10, IntPtr.Zero, out c, out m) && m > 0; }, false);
+                if (answered && ++good >= 2) return;   // two good answers in a row: it's done resetting
+                if (!answered) good = 0;
+                Thread.Sleep(120);
+            }
         }
 
         static T WithNoLock<T>(Rectangle bounds, Func<IntPtr, T> f, T fail)
@@ -7641,7 +8232,7 @@ namespace MouseSettingsApp
                 int last = -1;
                 do
                 {
-                    Thread.Sleep(200);
+                    Thread.Sleep(100);
                     uint cur, max;
                     if (!GetVCPFeatureAndVCPFeatureReply(h, code, IntPtr.Zero, out cur, out max)) continue;
                     last = (int)(list ? cur & 0xFF : cur);
@@ -7890,9 +8481,11 @@ namespace MouseSettingsApp
                 {
                     if (f.Action && !probed.Contains(f.Code)) continue;
                     uint cur, max;
-                    for (int tries = 0; tries < 3; tries++)
+                    // a setting the monitor didn't list gets one try (most don't answer); listed ones get a retry
+                    int maxTries = probed.Contains(f.Code) ? 1 : 2;
+                    for (int tries = 0; tries < maxTries; tries++)
                     {
-                        if (tries > 0) Thread.Sleep(60);
+                        if (tries > 0) Thread.Sleep(40);
                         if (GetVCPFeatureAndVCPFeatureReply(h, f.Code, IntPtr.Zero, out cur, out max)) { f.Cur = (int)(f.Values != null ? cur & 0xFF : cur); f.Max = (int)max; break; }
                     }
                 }
@@ -8421,12 +9014,13 @@ namespace MouseSettingsApp
         {
             format = fmt;
             Size = new Size(640, 96);
-            var t = new PlainLabel { Text = title, Font = Ui.Bold, Location = new Point(0, 0), Size = new Size(460, 28) };
-            valueLabel = new PlainLabel { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(460, 0), Size = new Size(180, 28), TextAlign = ContentAlignment.TopRight };
-            Bar = new FlatSlider { Location = new Point(0, 28), Size = new Size(640, 42), Cursor = Cursors.Hand };
+            // Kept to the top 82 of the 96, so rows placed 96 apart have a clear gap between them.
+            var t = new PlainLabel { Text = title, Font = Ui.Bold, Location = new Point(0, 0), Size = new Size(460, 26) };
+            valueLabel = new PlainLabel { Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(460, 0), Size = new Size(180, 26), TextAlign = ContentAlignment.TopRight };
+            Bar = new FlatSlider { Location = new Point(0, 24), Size = new Size(640, 38), Cursor = Cursors.Hand };
             Bar.Maximum = max; Bar.Minimum = min;
-            var l = new PlainLabel { Text = left, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(6, 70), Size = new Size(200, 22) };
-            var r = new PlainLabel { Text = right, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(434, 70), Size = new Size(200, 22), TextAlign = ContentAlignment.TopRight };
+            var l = new PlainLabel { Text = left, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(6, 60), Size = new Size(200, 22) };
+            var r = new PlainLabel { Text = right, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(434, 60), Size = new Size(200, 22), TextAlign = ContentAlignment.TopRight };
             Controls.AddRange(new Control[] { t, valueLabel, Bar, l, r });
             Bar.ValueChanged += delegate
             {
@@ -8455,10 +9049,12 @@ namespace MouseSettingsApp
         NavButton[] navButtons;
         SliderRow speed, dbl, wheel, hwheel, hover, dblArea, drag;
         CheckBox chkPrecision, chkTrails, chkVanish, chkSonar, chkSnap, chkSwap, chkClickLock, chkStartup, chkTray;
+        Label startupDesc;
+        const string StartupText = "Runs quietly in the tray next to the clock, so it's ready when you need it.";
         CheckBox chkFocus, chkShadow, chkScrollInactive;
 
         // DPI & polling page
-        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27, PageDelay = 28;
+        const int PageHw = 3, PageDpi = 4, PageTest = 5, PageKb = 6, PageKr = 7, PageKt = 8, PageKl = 9, PageApp = 13, PageCt = 14, PageVib = 15, PageCs = 16, PagePt = 17, PageCal = 18, PagePs = 19, PageKeys = 20, PageBtns = 21, PageSticks = 22, PageMon = 23, PageMonTest = 24, PageMonOsd = 25, PageLayout = 26, PageNet = 27, PageDelay = 28, PageOpt = 29, PageGames = 30;
 
         // Polling rate + DPI control (Logitech mice)
         Label rateLabel, rateNow, dpiNow, kbLabel;
@@ -8515,7 +9111,7 @@ namespace MouseSettingsApp
             Font = Ui.Base;
             BackColor = Ui.Page;
             ForeColor = Ui.Text;
-            ClientSize = new Size(920, 700);
+            ClientSize = new Size(920, 734);
             FormBorderStyle = FormBorderStyle.Sizable;      // drag the edges or maximize to make it bigger
             MaximizeBox = true;
             StartPosition = FormStartPosition.CenterScreen;
@@ -8598,7 +9194,7 @@ namespace MouseSettingsApp
         static Bitmap DrawLogo(int s) { return Logo.Draw(s); }
         void BuildNav()
         {
-            var nav = new Panel { Bounds = new Rectangle(0, 0, 210, 700), BackColor = Ui.Sidebar };
+            var nav = new Panel { Bounds = new Rectangle(0, 0, 210, 734), BackColor = Ui.Sidebar };
             navPanel = nav;
             logo = new PictureBox { Bounds = new Rectangle(20, 22, 28, 28), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Ui.Sidebar };
             logo.Image = DrawLogo(56);
@@ -8620,10 +9216,10 @@ namespace MouseSettingsApp
         }
 
         // Sidebar groups: pages in each group are reached with the tabs along the top.
-        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27 }, new[] { 28 }, new[] { 13, 26 } };   // pages 11 and 12 were Profiles and Auto switch
-        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters", "Input delay" };
+        static readonly int[][] Groups = { new[] { 0, 1, 2, 3, 4, 5, 10 }, new[] { 6, 20, 7, 8, 9 }, new[] { 16, 22, 19, 14, 21, 17, 18, 15 }, new[] { 23, 25, 24 }, new[] { 27, 30 }, new[] { 28, 29 }, new[] { 13, 26 } };   // pages 11 and 12 were Profiles and Auto switch
+        static readonly string[] TabNames = { "Pointer", "Clicking", "Scrolling", "DPI & Hz", "Measure", "Test buttons", "Settings", "Key response", "Travel test", "Lights", "More", null, null, "App", "Test", "Vibration", "Settings", "Polling test", "Calibrate", "Settings", "Key test", "Buttons", "Sticks", "Settings", "Screen test", "Monitor menu", "Layout", "Adapters", "Input delay", "Optimization", "Game profiles" };
         readonly int[] groupLast = { 0, 6, 16, 23, 27, 28, 13 };
-        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839", "\uE916" };
+        static readonly string[] TabIcons = { "\uE7C9", "\uE962", "\uE70D", "\uEC4A", "\uED5E", "\uE7FC", "\uE713", "\uE916", "\uE9D2", "\uEA80", "\uE712", null, null, "\uE713", "\uE7FC", "\uE877", "\uE713", "\uE9D9", "\uE7B7", "\uE713", "\uE765", "\uE8AF", "\uE9D2", "\uE713", "\uE790", "\uE8A1", "\uE80A", "\uE839", "\uE916", "\uE945", "\uE7FC" };
         Panel tabBar;
         int curPage = -1;
         Devices devs;
@@ -8664,6 +9260,9 @@ namespace MouseSettingsApp
             navButtons[2].Dot = d.Controller != null ? 1 : 2;
             for (int i = 0; i < 3; i++) navButtons[i].Invalidate();
             ShowMonitorInfo();
+            // Watch for display changes from the start, so the sidebar and Monitor page update right away.
+            if (!monHooked) { monHooked = true; Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaysChanged; }
+            PrefetchOsd();
             PsConnect();
             SwConnect();
             if (announce && old != null)
@@ -8713,7 +9312,7 @@ namespace MouseSettingsApp
 
         void BuildTabBar()
         {
-            tabBar = new Panel { Bounds = new Rectangle(238, 14, 662, 42), BackColor = Ui.Page, Visible = false };
+            tabBar = new Panel { Bounds = new Rectangle(238, 30, 662, 42), BackColor = Ui.Page, Visible = false };
             // One rounded bar behind the visible tabs.
             tabBar.Paint += (s, e) =>
             {
@@ -8775,10 +9374,10 @@ namespace MouseSettingsApp
         void BuildPages()
         {
             BuildTabBar();
-            pages = new Panel[29];
+            pages = new Panel[31];
             for (int i = 0; i < pages.Length; i++)
             {
-                pages[i] = new Panel { Bounds = new Rectangle(238, 22, 662, 582), Visible = false, BackColor = Ui.Page };
+                pages[i] = new Panel { Bounds = new Rectangle(238, 56, 662, 582), Visible = false, BackColor = Ui.Page };
                 Controls.Add(pages[i]);
             }
             BuildPointerPage(pages[0]);
@@ -8806,6 +9405,8 @@ namespace MouseSettingsApp
             BuildLayoutPage(pages[PageLayout]);
             BuildNetworkPage(pages[PageNet]);
             BuildDelayPage(pages[PageDelay]);
+            BuildOptPage(pages[PageOpt]);
+            BuildGamesPage(pages[PageGames]);
             BuildMonitorPage(pages[PageMon]);
             BuildMonitorTestPage(pages[PageMonTest]);
             BuildMonitorOsdPage(pages[PageMonOsd]);
@@ -9459,9 +10060,19 @@ namespace MouseSettingsApp
                 ocInfo.Text = "Uses the overclock driver you installed. Windows asks for your OK, then the controller reconnects for a second. Run the test above to check it. Plug straight into the PC (no hub) for 4K and 8K.";
         }
 
+        // Things that would interrupt a match (network restarts, a controller reconnecting) wait until the game is closed.
+        bool BlockedByGame(string why)
+        {
+            string g = GameNet.OpenGame();
+            if (g == null) return false;
+            SetStatus("Close " + g + " first: " + why);
+            return true;
+        }
+
         void SetOverclock(int hz, bool confirmed = false)
         {
             if (ocBusy) return;
+            if (BlockedByGame("changing the polling rate makes the controller reconnect.")) return;
             if (!confirmed)
             {
                 ShowConfirmBox("Set your controller's polling rate to " + hz + " Hz?",
@@ -10691,9 +11302,9 @@ namespace MouseSettingsApp
             string[] descs =
             {
                 "Plain colors. Look for dots that stay lit, dark or one color.",
-                "Black and grays. In a dark room, look for glow and patches.",
+                "Black and grays. In a dark room, look for glow.",
                 "Gradients should look smooth, with every step visible.",
-                "Boxes near black and white. The more you can see, the better.",
+                "Boxes near black and white. Seeing more is better.",
                 "Fine lines and small text should look even and crisp.",
                 "Every test, one after another, on the picked display."
             };
@@ -10960,15 +11571,7 @@ namespace MouseSettingsApp
                 return;
             }
             string what = string.Join(", ", plan.Select(p => "display " + p[4] + " at " + p[1] + " × " + p[2] + ", " + p[3] + " Hz"));
-            TryDisplayChange(what, () =>
-            {
-                foreach (var p in plan)
-                {
-                    int r = Displays.SetMode((string)p[0], (int)p[1], (int)p[2], (int)p[3]);
-                    if (r != 0) return r;
-                }
-                return 0;
-            });
+            TryDisplayChange(what, () => Displays.SetModes(plan));
         }
 
         void SetResolution(Size s)
@@ -11061,7 +11664,7 @@ namespace MouseSettingsApp
             monDdcPending[i] = monDdc[i].Value;
             if (monDdcTimer == null)
             {
-                monDdcTimer = new System.Windows.Forms.Timer { Interval = 250 };
+                monDdcTimer = new System.Windows.Forms.Timer { Interval = 120 };
                 monDdcTimer.Tick += delegate { SendDdc(); };
             }
             monDdcTimer.Stop();
@@ -11103,6 +11706,43 @@ namespace MouseSettingsApp
         System.Windows.Forms.Timer monSaveTimer;
         Rectangle monSaveBounds;
         List<Ddc.Feature> osdList = new List<Ddc.Feature>();
+        // The last menu read from each monitor: shown at once when its tab opens, while fresh values are read.
+        readonly Dictionary<string, List<Ddc.Feature>> osdCache = new Dictionary<string, List<Ddc.Feature>>();
+        bool osdPrefetched;
+        List<Ddc.Feature> CachedOsd(string key)
+        {
+            List<Ddc.Feature> l;
+            lock (osdCache) return key != null && osdCache.TryGetValue(key, out l) && l.Count > 0 ? l : null;
+        }
+        // Reads every monitor's menu in the background a few seconds after GearDeck opens, so the Monitor menu tab
+        // shows right away the first time too.
+        void PrefetchOsd()
+        {
+            if (osdPrefetched) return;
+            osdPrefetched = true;
+            var jobs = monList.Where(x => x != null && x.Screen != null).Select(x => new { B = x.Screen.Bounds, Key = x.Monitor ?? x.Device }).ToList();
+            var t = new System.Windows.Forms.Timer { Interval = 4000 };
+            t.Tick += delegate
+            {
+                t.Stop(); t.Dispose();
+                foreach (var j in jobs)
+                {
+                    var job = j;
+                    new Thread(() =>
+                    {
+                        try
+                        {
+                            if (CachedOsd(job.Key) != null) return;
+                            string model;
+                            var l = Ddc.ReadMenu(job.B, job.Key, false, out model);
+                            if (l != null && l.Count > 0) lock (osdCache) if (!osdCache.ContainsKey(job.Key)) osdCache[job.Key] = l;
+                        }
+                        catch { }
+                    }) { IsBackground = true }.Start();
+                }
+            };
+            t.Start();
+        }
         readonly List<Control> osdRows = new List<Control>();
         int osdGen, osdPage;
         string osdModel;
@@ -11198,6 +11838,8 @@ namespace MouseSettingsApp
             p.Controls.Add(osdInfo);
             AddDisplayPicker(p, 56);
             osdCard = new CardPanel { Bounds = new Rectangle(0, 100, 662, 478), Title = "Monitor menu" };
+            // The card and its 40-odd rows are drawn off screen first, then shown in one go (no half-drawn frame).
+            osdCard.HandleCreated += delegate { SetWindowLong(osdCard.Handle, -20, GetWindowLong(osdCard.Handle, -20) | 0x02000000); };   // WS_EX_COMPOSITED
             p.Controls.Add(osdCard);
             osdNote = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 452), Size = new Size(470, 20), UseMnemonic = false, AutoEllipsis = true };
             osdCard.Controls.Add(osdNote);
@@ -11256,11 +11898,22 @@ namespace MouseSettingsApp
             if (quiet && (osdBusy || osdPending.Count > 0)) return;   // the send re-reads when it's done
             // the same monitor as on screen: keep its rows while the values refresh
             if (!quiet && !osdFresh && osdList.Count > 0 && osdKey == (m.Monitor ?? m.Device)) quiet = true;
+            // a monitor read before: show its menu at once, then refresh the values
+            var kept = osdFresh ? null : CachedOsd(m.Monitor ?? m.Device);
+            if (!quiet && kept != null)
+            {
+                SetOsdUndo(null);
+                osdList = kept;
+                osdPage = 0;
+                ShowOsdRows();
+                quiet = true;
+            }
             osdKey = m.Monitor ?? m.Device;
             int gen = ++osdGen;
             var bounds = m.Screen.Bounds;
-            osdInfo.Text = (m.Monitor ?? "Display " + m.Number) + "  ·  the monitor's own menu, over DDC/CI";
-            osdNote.Text = "Reading the monitor's menu...";
+            // the same line the read ends with, so the text doesn't jump when it's done
+            osdInfo.Text = (m.Monitor ?? "Display " + m.Number) + "  ·  display " + m.Number + "  ·  the monitor's own menu, over DDC/CI";
+            if (!quiet && CachedOsd(m.Monitor ?? m.Device) == null) osdNote.Text = "Reading the monitor's menu...";
             if (osdLearning) StopOsdLearn(null);
             if (osdAsk != null) osdAsk.Visible = false;
             if (!quiet)
@@ -11278,11 +11931,15 @@ namespace MouseSettingsApp
             RunInBackground(() => { try { list = Ddc.ReadMenu(bounds, key, fresh, out model); } catch { list = null; } }, () =>
             {
                 if (gen != osdGen) return;
-                osdList = list ?? new List<Ddc.Feature>();
+                list = list ?? new List<Ddc.Feature>();
+                // the same settings as on screen: just new values, put into the rows in place (no rebuild, no flicker)
+                bool inPlace = UpdateOsdInPlace(list);
+                if (!inPlace) osdList = list;
+                if (osdList.Count > 0) lock (osdCache) osdCache[key] = osdList;
                 osdModel = model;
-                if (!string.IsNullOrEmpty(model)) osdInfo.Text = model + "  ·  display " + m.Number + "  ·  the monitor's own menu, over DDC/CI";
+                if (m.Monitor == null && !string.IsNullOrEmpty(model)) osdInfo.Text = model + "  ·  display " + m.Number + "  ·  the monitor's own menu, over DDC/CI";
                 osdNote.Text = osdList.Count > 0 ? "Changes the monitor itself, like its own buttons do." : "Not available: turn on DDC/CI in the monitor's own menu.";
-                ShowOsdRows();
+                if (!inPlace) ShowOsdRows();
                 ShowOsdGuide();
             });
         }
@@ -11298,9 +11955,61 @@ namespace MouseSettingsApp
             osdRows.Clear();
         }
 
+        // The controls on screen for each setting, so fresh values can go into them without rebuilding the rows.
+        readonly Dictionary<byte, Control> osdCtl = new Dictionary<byte, Control>();
+        readonly Dictionary<byte, Label> osdValLbl = new Dictionary<byte, Label>();
+
+        static string OsdShape(List<Ddc.Feature> l)
+        {
+            return string.Join(";", l.Select(f => f.Code + "/" + f.Name + "/" + (f.Action ? "a" : f.Values == null ? "s" + f.Max : string.Join(",", f.Values))).ToArray());
+        }
+
+        // Fresh values for the same settings: put them into the rows on screen. False when the rows have to be rebuilt.
+        bool UpdateOsdInPlace(List<Ddc.Feature> fresh)
+        {
+            if (osdList.Count == 0 || fresh.Count != osdList.Count || OsdShape(fresh) != OsdShape(osdList)) return false;
+            monFilling = true;
+            try
+            {
+                for (int i = 0; i < fresh.Count; i++)
+                {
+                    var f = osdList[i];
+                    f.Cur = fresh[i].Cur;
+                    Control c;
+                    if (!osdCtl.TryGetValue(f.Code, out c)) continue;
+                    var combo = c as FlatCombo;
+                    var vals = c.Tag as List<int>;
+                    if (combo != null && vals != null)
+                    {
+                        int k = vals.IndexOf(f.Cur);
+                        if (k < 0) return false;   // a value that isn't in the list: rebuild to show it
+                        if (combo.SelectedIndex != k) combo.SelectedIndex = k;
+                    }
+                    var s = c as FlatSlider;
+                    if (s != null)
+                    {
+                        int v = Math.Min(Math.Max(f.Cur, s.Minimum), s.Maximum);
+                        if (s.Value != v) s.Value = v;
+                        Label vl;
+                        if (osdValLbl.TryGetValue(f.Code, out vl)) vl.Text = f.Cur.ToString();
+                    }
+                }
+            }
+            finally { monFilling = false; }
+            return true;
+        }
+
         void ShowOsdRows()
         {
+            HoldDrawing(osdCard);
+            try { ShowOsdRowsCore(); }
+            finally { DrawNow(osdCard); }
+        }
+
+        void ShowOsdRowsCore()
+        {
             ClearOsdRows();
+            osdCtl.Clear(); osdValLbl.Clear();
             int pagesCount = Math.Max(1, (osdList.Count + OsdPerPage - 1) / OsdPerPage);
             if (osdPage >= pagesCount) osdPage = 0;
             osdMore.Visible = pagesCount > 1;
@@ -11326,6 +12035,8 @@ namespace MouseSettingsApp
                     var combo = new FlatCombo { Location = new Point(x + 128, y), Width = 172, Font = Ui.Small };
                     var vals = new List<int>(f.Values);
                     if (!vals.Contains(f.Cur)) vals.Add(f.Cur);
+                    combo.Tag = vals;
+                    osdCtl[f.Code] = combo;
                     foreach (int v in vals) combo.Items.Add(f.ValueName(v));
                     combo.SelectedIndex = vals.IndexOf(f.Cur);
                     combo.SelectedIndexChanged += delegate
@@ -11343,6 +12054,7 @@ namespace MouseSettingsApp
                     var val = new Label { Text = f.Cur.ToString(), Font = Ui.Small, Location = new Point(x + 258, y + 5), Size = new Size(44, 22), TextAlign = ContentAlignment.TopRight };
                     var s = new FlatSlider { Bounds = new Rectangle(x + 128, y + 2, 132, 26), Minimum = 0, Maximum = f.Max, SmallChange = 1, LargeChange = Math.Max(1, f.Max / 10), TickFrequency = Math.Max(1, f.Max / 4), Value = Math.Min(f.Cur, f.Max) };
                     s.ValueChanged += delegate { val.Text = s.Value.ToString(); f.Cur = s.Value; OsdQueue(f.Code, s.Value, false); };
+                    osdCtl[f.Code] = s; osdValLbl[f.Code] = val;
                     add.Add(s); add.Add(val);
                 }
             }
@@ -11533,19 +12245,24 @@ namespace MouseSettingsApp
         {
             bool r05, r08, ok = true;
             var targets = ProPlan(list, out r05, out r08, out undo);
-            if (r05) { ok &= Ddc.Set(bounds, 0x05, 1); Thread.Sleep(1500); }
-            if (r08) { ok &= Ddc.Set(bounds, 0x08, 1); Thread.Sleep(2500); }
-            // a monitor still busy with a reset ignores what it's sent, so check each value and send it again
-            foreach (var tv in targets)
+            if (r05) ok &= Ddc.Set(bounds, 0x05, 1);
+            if (r08) ok &= Ddc.Set(bounds, 0x08, 1);
+            if (r05 || r08) Ddc.WaitReady(bounds, 400, 3000);   // until it answers again, not a fixed 4 seconds
+            // Send every value at once, then read them all back together; a monitor still busy with a reset can
+            // ignore some, so only those are sent again.
+            var feats = targets.Select(t => new Ddc.Feature { Code = t.Key, Values = t.Key == 0x14 ? new List<int>() : null }).ToList();
+            var pending = targets.ToList();
+            for (int round = 0; round < 4 && pending.Count > 0; round++)
             {
-                bool took = false;
-                for (int i = 0; i < 3 && !took; i++)
-                {
-                    took = Ddc.SetAndCheck(bounds, tv.Key, tv.Value, tv.Key == 0x14) == tv.Value;
-                    if (!took) Thread.Sleep(600);
-                }
-                ok &= took;
+                if (round > 0) Thread.Sleep(350);
+                Ddc.SetMany(bounds, pending);
+                Thread.Sleep(150);
+                Dictionary<byte, int> got;
+                try { got = Ddc.ReadValues(bounds, feats.Where(f => pending.Any(p => p.Key == f.Code)).ToList()); } catch { got = new Dictionary<byte, int>(); }
+                // a monitor that doesn't read back counts as taken (it got the value; it just can't say)
+                pending = pending.Where(p => { int v; return got.TryGetValue(p.Key, out v) && v != p.Value; }).ToList();
             }
+            ok &= pending.Count == 0;
             try { Ddc.Save(bounds); } catch { }
             return ok;
         }
@@ -11573,21 +12290,28 @@ namespace MouseSettingsApp
                 var jobs = mons.Select(x => new { B = x.Screen.Bounds, Key = x.Monitor ?? x.Device }).ToList();
                 RunInBackground(() =>
                 {
-                    foreach (var j in jobs)
+                    // every monitor at the same time (each has its own wire), not one after another
+                    var threads = jobs.Select(j => new Thread(() =>
                     {
                         try
                         {
                             List<Ddc.Feature> list;
                             if (j.B == picked && pickedList.Count > 0) list = pickedList;
-                            else { string model; list = Ddc.ReadMenu(j.B, j.Key, false, out model); }
-                            if (list == null || list.Count == 0) { failed++; continue; }
+                            else { list = CachedOsd(j.Key); if (list == null) { string model; list = Ddc.ReadMenu(j.B, j.Key, false, out model); } }
+                            if (list == null || list.Count == 0) { lock (undoAll) failed++; return; }
                             List<KeyValuePair<byte, int>> undo;
-                            if (!ApplyProPlan(j.B, list, out undo)) failed++;
-                            undoAll.Add(new KeyValuePair<Rectangle, List<KeyValuePair<byte, int>>>(j.B, undo));
-                            done++;
+                            bool okOne = ApplyProPlan(j.B, list, out undo);
+                            lock (undoAll)
+                            {
+                                if (!okOne) failed++;
+                                undoAll.Add(new KeyValuePair<Rectangle, List<KeyValuePair<byte, int>>>(j.B, undo));
+                                done++;
+                            }
                         }
-                        catch { failed++; }
-                    }
+                        catch { lock (undoAll) failed++; }
+                    }) { IsBackground = true }).ToList();
+                    foreach (var t in threads) t.Start();
+                    foreach (var t in threads) t.Join();
                 }, () =>
                 {
                     osdBusy = false;
@@ -11613,7 +12337,10 @@ namespace MouseSettingsApp
                 {
                     try
                     {
-                        foreach (var u in mon.Value) { Ddc.Set(mon.Key, u.Key, u.Value); Thread.Sleep(u.Key == 0x14 ? 400 : 120); }
+                        // the color temperature first (it can reset the color gains), then everything else in one go
+                        var first = mon.Value.Where(u => u.Key == 0x14).ToList();
+                        if (first.Count > 0) { Ddc.SetMany(mon.Key, first); Thread.Sleep(250); }
+                        Ddc.SetMany(mon.Key, mon.Value.Where(u => u.Key != 0x14).ToList());
                         Ddc.Save(mon.Key);
                     }
                     catch { }
@@ -11632,7 +12359,7 @@ namespace MouseSettingsApp
             osdPending[code] = value;
             if (osdTimer == null)
             {
-                osdTimer = new System.Windows.Forms.Timer { Interval = 250 };
+                osdTimer = new System.Windows.Forms.Timer { Interval = 120 };
                 osdTimer.Tick += delegate { SendOsd(); };
             }
             osdTimer.Stop();
@@ -13313,7 +14040,8 @@ namespace MouseSettingsApp
 
         static void AddTitle(Panel p, string text)
         {
-            p.Controls.Add(new Label { Text = text.ToUpperInvariant(), Font = Ui.PageTitle, AutoSize = true, Location = new Point(0, 0), UseMnemonic = false });
+            // The tab bar names the page, so this heading stays hidden (pages now sit lower and it would show under the tabs).
+            p.Controls.Add(new Label { Text = text.ToUpperInvariant(), Font = Ui.PageTitle, AutoSize = true, Location = new Point(0, 0), UseMnemonic = false, Visible = false });
         }
 
         CheckBox MakeToggle(Panel page, string title, string desc, int y)
@@ -13439,6 +14167,7 @@ namespace MouseSettingsApp
         void TestNetwork()
         {
             if (netBusy || netTesting) return;
+            if (BlockedByGame("testing restarts your network for a moment, which would drop you from the match.")) return;
             List<NetTuner.TestItem> items;
             var a = NetTestTarget(out items);
             if (items == null) items = new List<NetTuner.TestItem>();
@@ -13745,6 +14474,7 @@ namespace MouseSettingsApp
         // Runs a change in the background, reads everything again and says how it went.
         void RunNetChange(string busyText, Func<string> work, int count, int mode)
         {
+            if (BlockedByGame("changing network settings restarts your network for a moment.")) { LoadNetwork(); return; }
             netBusy = true;
             netUndoBtn.Enabled = netDefBtn.Enabled = netCheckBtn.Enabled = netTestBtn.Enabled = false;
             netInfo.Text = busyText + " Click Yes when Windows asks.";
@@ -13816,6 +14546,279 @@ namespace MouseSettingsApp
         readonly List<double> dlGw = new List<double>(), dlNet = new List<double>();
         int dlGwSent, dlGwLost, dlNetSent, dlNetLost;
         static readonly int[] CommonHz = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+
+        // ---------------- Optimization: Windows settings that make games run smoother
+
+        CheckBox[] optSwitches;
+        Label[] optStates;
+        Label optInfo;
+        Button optBestBtn, optUndoBtn;
+        bool optFilling, optBusy;
+
+        void BuildOptPage(Panel p)
+        {
+            AddTitle(p, "Optimization");
+            optInfo = new Label
+            {
+                Text = "Windows settings that make games run smoother. Each one changes right away; restart your game to feel it.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 44), Size = new Size(650, 22), UseMnemonic = false
+            };
+            p.Controls.Add(optInfo);
+            int n = WinOpt.Items.Length;
+            optSwitches = new CheckBox[n];
+            optStates = new Label[n];
+            // The settings scroll in their own list, so the buttons below always stay in view.
+            var list = new Panel { Location = new Point(0, 72), Size = new Size(662, 412), AutoScroll = true, BackColor = Ui.Page };
+            p.Controls.Add(list);
+            for (int i = 0; i < n; i++)
+            {
+                var it = WinOpt.Items[i];
+                int y = 4 + i * 58;
+                var sw = MakeToggle(list, it.Name, it.Desc, y);
+                sw.Size = new Size(480, 28);
+                list.Controls[list.Controls.Count - 1].Width = 580;   // the description: fits beside the scroll bar
+                var st = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(480, y + 4), Size = new Size(150, 22), TextAlign = ContentAlignment.MiddleRight, UseMnemonic = false };
+                list.Controls.Add(st);
+                optSwitches[i] = sw; optStates[i] = st;
+                sw.CheckedChanged += delegate
+                {
+                    if (optFilling || optBusy) return;
+                    bool on = sw.Checked;
+                    RunOpt(() => WinOpt.Change(it, on), it.Name + (on ? " on." : " off.") + " Restart your game to feel it.");
+                };
+            }
+            int by = 492;
+            optBestBtn = Ui.MakeButton("Best for games", new Rectangle(0, by, 170, 44), true);
+            optBestBtn.Click += delegate
+            {
+                var todo = WinOpt.Items.Where((it, i) => optSwitches[i].Enabled && optSwitches[i].Checked != it.Best).ToList();
+                if (todo.Count == 0) { SetStatus("Everything here is already set for games."); return; }
+                RunOpt(() => { foreach (var it in todo) WinOpt.Change(it, it.Best); },
+                    todo.Count + " setting" + (todo.Count == 1 ? "" : "s") + " set for games. Restart your game to feel it. Undo puts back what you had.");
+            };
+            optUndoBtn = Ui.MakeButton("Undo my changes", new Rectangle(178, by, 158, 44), false);
+            optUndoBtn.Click += delegate
+            {
+                int count = 0;
+                RunOpt(() => { count = WinOpt.Undo(); }, null, () => SetStatus(count == 0 ? "Nothing to undo." : "Put back " + count + " setting" + (count == 1 ? "" : "s") + " the way you had them."));
+            };
+            var gfx = Ui.MakeButton("Graphics settings...", new Rectangle(344, by, 160, 44), false);
+            gfx.Click += delegate { try { Process.Start("ms-settings:display-advancedgraphics"); } catch { } };
+            var startup = Ui.MakeButton("Startup apps...", new Rectangle(512, by, 138, 44), false);
+            startup.Click += delegate { try { Process.Start("ms-settings:startupapps"); } catch { } };
+            p.Controls.AddRange(new Control[] { optBestBtn, optUndoBtn, gfx, startup });
+            p.Controls.Add(new Label
+            {
+                Text = "Graphics settings: GPU scheduling and which graphics card each game uses (they need a restart). Startup apps: turn off apps you don't need running.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, by + 52), Size = new Size(650, 38), UseMnemonic = false
+            });
+        }
+
+        // Runs a change in the background (powercfg can take a moment), then shows every setting again.
+        void RunOpt(Action work, string done, Action after = null)
+        {
+            if (optBusy) return;
+            optBusy = true;
+            optBestBtn.Enabled = optUndoBtn.Enabled = false;
+            foreach (var s in optSwitches) s.Enabled = false;
+            string err = null;
+            RunInBackground(() => { try { work(); } catch (Exception ex) { err = ex.Message; } }, () =>
+            {
+                optBusy = false;
+                if (err != null) SetStatus("Couldn't change it: " + err);
+                else if (done != null) SetStatus(done);
+                if (after != null && err == null) after();
+                // Pointer precision and the key shortcuts are on the Mouse and Keyboard pages too: show them as they are now.
+                try { baseline = MouseState.ReadFromWindows().Normalized(); ShowState(baseline); } catch { }
+                RefreshOpt();
+            });
+        }
+
+        // Reads each setting (in the background) and shows it.
+        void RefreshOpt()
+        {
+            if (optBusy) return;
+            optBusy = true;
+            optBestBtn.Enabled = optUndoBtn.Enabled = false;   // until every setting has been read
+            var items = WinOpt.Items;
+            var state = new bool?[items.Length];
+            int backed = 0;
+            RunInBackground(() =>
+            {
+                for (int i = 0; i < items.Length; i++) { try { state[i] = items[i].Get(); } catch { state[i] = null; } }
+                backed = WinOpt.LoadBackup().Count;
+            }, () =>
+            {
+                optBusy = false;
+                optFilling = true;
+                int good = 0, have = 0;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    bool? s = state[i];
+                    optSwitches[i].Enabled = s != null;
+                    optSwitches[i].Checked = s == true;
+                    bool best = s != null && s.Value == items[i].Best;
+                    if (s != null) { have++; if (best) good++; }
+                    optStates[i].Text = s == null ? "not on this PC" : best ? "best for games ✓" : "best: " + (items[i].Best ? "on" : "off");
+                    optStates[i].ForeColor = best ? Ui.Accent : Ui.Muted;
+                }
+                optFilling = false;
+                optBestBtn.Enabled = good < have;
+                optUndoBtn.Enabled = backed > 0;
+                optInfo.Text = good == have ? "Everything here is set for games ✓. Restart a game after a change to feel it."
+                    : (have - good) + " of " + have + " could be better for games. Click Best for games, or flip them one by one.";
+            });
+        }
+
+        // ---- Game profiles (Network): high network priority for each game, kept by Windows
+        CheckBox[] gnSwitches;
+        Label[] gnStates;
+        Label gnInfo;
+        Button gnSaveBtn, gnMineBtn, gnOffBtn;
+        HashSet<string> gnActive = new HashSet<string>();
+        bool[] gnInstalled, gnRunning;
+        bool gnFilling, gnBusy, gnChecking;
+        System.Windows.Forms.Timer gnTimer;
+
+        void BuildGamesPage(Panel p)
+        {
+            AddTitle(p, "Game profiles");
+            gnInfo = new Label
+            {
+                Text = "Pick your games and click Save. Windows gives them top network priority, also after a restart.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 40), Size = new Size(650, 36), UseMnemonic = false
+            };
+            p.Controls.Add(gnInfo);
+            var games = GameNet.Games;
+            int n = games.Length;
+            gnSwitches = new CheckBox[n];
+            gnStates = new Label[n];
+            gnInstalled = new bool[n];
+            gnRunning = new bool[n];
+            // While this page is open, check every 3 seconds which game is running.
+            gnTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+            gnTimer.Tick += delegate
+            {
+                if (curPage != PageGames || !Visible || WindowState == FormWindowState.Minimized) { gnTimer.Stop(); return; }
+                if (gnChecking || gnBusy) return;
+                gnChecking = true;
+                var run = new bool[n];
+                RunInBackground(() => { for (int i = 0; i < n; i++) { try { run[i] = GameNet.Running(GameNet.Games[i]); } catch { } } },
+                    () => { gnChecking = false; gnRunning = run; ShowGamesState(); });
+            };
+            var list = new Panel { Location = new Point(0, 80), Size = new Size(662, 404), AutoScroll = true, BackColor = Ui.Page };
+            p.Controls.Add(list);
+            for (int i = 0; i < n; i++)
+            {
+                var g = games[i];
+                int y = 4 + i * 58;
+                var sw = MakeToggle(list, g.Name, string.Join(", ", g.Exes), y);
+                sw.Size = new Size(480, 28);
+                list.Controls[list.Controls.Count - 1].Width = 580;
+                var st = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(480, y + 4), Size = new Size(150, 22), TextAlign = ContentAlignment.MiddleRight, UseMnemonic = false };
+                list.Controls.Add(st);
+                gnSwitches[i] = sw; gnStates[i] = st;
+                sw.CheckedChanged += delegate { if (!gnFilling) ShowGamesState(); };
+            }
+            int by = 492;
+            gnSaveBtn = Ui.MakeButton("Save", new Rectangle(0, by, 150, 44), true);
+            gnSaveBtn.Click += delegate
+            {
+                var chosen = games.Where((g, i) => gnSwitches[i].Checked).ToList();
+                RunGames(() => GameNet.Save(chosen),
+                    chosen.Count == 0 ? "Game profiles are off." : chosen.Count + " game" + (chosen.Count == 1 ? "" : "s") + " now get top network priority, also after a restart.");
+            };
+            gnMineBtn = Ui.MakeButton("Pick my games", new Rectangle(158, by, 170, 44), false);
+            gnMineBtn.Click += delegate
+            {
+                gnFilling = true;
+                for (int i = 0; i < n; i++) if (gnInstalled[i]) gnSwitches[i].Checked = true;
+                gnFilling = false;
+                ShowGamesState();
+            };
+            gnOffBtn = Ui.MakeButton("Turn all off", new Rectangle(336, by, 150, 44), false);
+            gnOffBtn.Click += delegate
+            {
+                gnFilling = true;
+                foreach (var s in gnSwitches) s.Checked = false;
+                gnFilling = false;
+                ShowGamesState();
+            };
+            p.Controls.AddRange(new Control[] { gnSaveBtn, gnMineBtn, gnOffBtn });
+            p.Controls.Add(new Label
+            {
+                Text = "It marks the game's traffic as urgent (DSCP 46). It helps most when your router uses QoS. Saving needs your OK (admin).",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, by + 52), Size = new Size(650, 38), UseMnemonic = false
+            });
+        }
+
+        void RunGames(Func<string> work, string done)
+        {
+            if (gnBusy) return;
+            gnBusy = true;
+            gnSaveBtn.Enabled = gnMineBtn.Enabled = gnOffBtn.Enabled = false;
+            SetStatus("Saving... Windows will ask for your OK.");
+            string err = null;
+            RunInBackground(() => { try { err = work(); } catch (Exception ex) { err = ex.Message; } }, () =>
+            {
+                gnBusy = false;
+                gnMineBtn.Enabled = gnOffBtn.Enabled = true;
+                SetStatus(err ?? done);
+                RefreshGames();
+            });
+        }
+
+        // Reads which games have priority now (and which are installed), then shows it.
+        void RefreshGames()
+        {
+            if (gnBusy) return;
+            gnBusy = true;
+            gnSaveBtn.Enabled = false;
+            var games = GameNet.Games;
+            var inst = new bool[games.Length];
+            var run = new bool[games.Length];
+            HashSet<string> active = null;
+            gnTimer.Start();
+            RunInBackground(() =>
+            {
+                for (int i = 0; i < games.Length; i++) { try { inst[i] = GameNet.Installed(games[i]); run[i] = GameNet.Running(games[i]); } catch { } }
+                try { active = GameNet.Active(); } catch { active = new HashSet<string>(); }
+            }, () =>
+            {
+                gnBusy = false;
+                gnActive = active;
+                gnInstalled = inst;
+                gnRunning = run;
+                gnFilling = true;
+                for (int i = 0; i < games.Length; i++) gnSwitches[i].Checked = active.Contains(games[i].Key);
+                gnFilling = false;
+                ShowGamesState();
+            });
+        }
+
+        void ShowGamesState()
+        {
+            var games = GameNet.Games;
+            bool changed = false;
+            int on = 0;
+            for (int i = 0; i < games.Length; i++)
+            {
+                bool now = gnActive.Contains(games[i].Key), want = gnSwitches[i].Checked;
+                if (now != want) changed = true;
+                if (now) on++;
+                bool open = gnRunning != null && i < gnRunning.Length && gnRunning[i];
+                gnStates[i].Text = now != want ? "not saved" : open ? (now ? "open · priority ✓" : "open · not on") : now ? "top priority ✓" : gnInstalled[i] ? "installed" : "not found";
+                gnStates[i].ForeColor = now == want && now ? Ui.Accent : Ui.Muted;
+            }
+            gnSaveBtn.Enabled = changed && !gnBusy;
+            // The game that's open right now, if any.
+            int playing = -1;
+            for (int i = 0; i < games.Length && gnRunning != null && i < gnRunning.Length; i++) if (gnRunning[i]) { playing = i; break; }
+            gnInfo.Text = changed ? "Click Save to keep your changes. Windows will ask for your OK."
+                : playing >= 0 ? games[playing].Name + " is open" + (gnActive.Contains(games[playing].Key) ? ": its traffic has top priority right now ✓" : ". Turn it on and Save to give it priority.")
+                : on == 0 ? "Pick your games and click Save. Windows gives them top network priority, also after a restart."
+                : on + " game" + (on == 1 ? " has" : "s have") + " top network priority, also after a restart (GearDeck can be closed).";
+        }
 
         void BuildDelayPage(Panel p)
         {
@@ -14029,7 +15032,8 @@ namespace MouseSettingsApp
 
         void DelayLoop()
         {
-            int slot = -1, nextFind = 0, nextPing = 0, nextBurst = 0;
+            int slot = -1, nextFind = 0, nextPing = 0, nextBurst = 0, nextGameCheck = 0;
+            bool gameOpen = false;   // while a game is open, GearDeck leaves the controller alone
             var lastPad = new Pad.Gamepad();
             System.Net.IPAddress gateway = null; int nextGw = 0;
             using (var ping = new System.Net.NetworkInformation.Ping())
@@ -14039,12 +15043,13 @@ namespace MouseSettingsApp
                     {
                         if (!delayWindowOpen) { Thread.Sleep(250); continue; }
                         int now = Environment.TickCount;
-                        if (slot < 0 && now - nextFind >= 0)
+                        if (now - nextGameCheck >= 0) { gameOpen = GameNet.OpenGame() != null; nextGameCheck = now + 5000; if (gameOpen) slot = -1; }
+                        if (!gameOpen && slot < 0 && now - nextFind >= 0)
                         {
                             nextFind = now + 2000;
                             for (int i = 0; i < 4 && slot < 0; i++) { Pad.State s0; if (Pad.GetState(i, out s0) == 0) { slot = i; lastPad = s0.Pad; } }
                         }
-                        if (slot >= 0)
+                        if (slot >= 0 && !gameOpen)
                         {
                             Pad.State s;
                             if (Pad.GetState(slot, out s) != 0) slot = -1;
@@ -14246,7 +15251,8 @@ namespace MouseSettingsApp
             installBtn.Click += delegate { DoInstall(); };
             uninstallBtn.Click += delegate { DoUninstall(); };
 
-            chkStartup = MakeToggle(p, "Start with Windows", "Runs quietly in the tray next to the clock, so it's ready when you need it. (Install first.)", 172);
+            chkStartup = MakeToggle(p, "Start with Windows", StartupText, 172);
+            startupDesc = p.Controls[p.Controls.Count - 1] as Label;   // MakeToggle adds the description last
             chkTray = MakeToggle(p, "Keep running in the tray when I close the window", "Closing the window hides it next to the clock instead of quitting.", 228);
             chkStartup.CheckedChanged += delegate
             {
@@ -14685,6 +15691,7 @@ namespace MouseSettingsApp
                     }
                 }
                 else if (c is TrackBar) c.BackColor = parent.BackColor;
+                else if (c is Panel && ((Panel)c).AutoScroll) Ui.ThemeScrollBars(c);   // scrolling lists: dark scroll bar in dark mode
                 FixInputs(c);
             }
         }
@@ -14699,7 +15706,7 @@ namespace MouseSettingsApp
 
         void BuildBottomBar()
         {
-            var bar = new Panel { Bounds = new Rectangle(210, 610, 710, 90), BackColor = Ui.Page };
+            var bar = new Panel { Bounds = new Rectangle(210, 644, 710, 90), BackColor = Ui.Page };
             bar.Controls.Add(new Panel { Bounds = new Rectangle(0, 0, 710, 1), BackColor = Ui.Gray });
             keepBtn = Ui.MakeButton("Keep these settings", new Rectangle(24, 12, 250, 52), true);
             keepBtn.Visible = false;   // changes save by themselves now
@@ -14762,7 +15769,32 @@ namespace MouseSettingsApp
 
         // ---------------- behaviour
 
+        // Drawing off while a page (or a part of one) is built, then everything drawn in one go: no half-drawn
+        // frames where some boxes show before the rest.
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h, IntPtr rc, IntPtr rgn, uint flags);
+        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+        [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int index, int value);
+        static void HoldDrawing(Control c)
+        {
+            if (c != null && c.IsHandleCreated && c.Visible) SendMessage(c.Handle, 0x000B, IntPtr.Zero, IntPtr.Zero);   // WM_SETREDRAW off
+        }
+        static void DrawNow(Control c)
+        {
+            if (c == null || !c.IsHandleCreated) return;
+            SendMessage(c.Handle, 0x000B, (IntPtr)1, IntPtr.Zero);   // WM_SETREDRAW on
+            RedrawWindow(c.Handle, IntPtr.Zero, IntPtr.Zero, 0x0001 | 0x0004 | 0x0080 | 0x0100 | 0x0400);   // invalidate, erase, all children, update now, frame
+        }
+
         void SelectPage(int index)
+        {
+            bool held = Visible && IsHandleCreated && WindowState != FormWindowState.Minimized;
+            if (held) HoldDrawing(this);
+            try { SelectPageCore(index); }
+            finally { if (held) DrawNow(this); }
+        }
+
+        void SelectPageCore(int index)
         {
             if (GroupHidden(GroupOf(index))) index = FirstShownPage();
             if (index != curPage) { try { Store.LastPage = index + 1; } catch { } }
@@ -14784,6 +15816,8 @@ namespace MouseSettingsApp
             if (index == PageKr && !krBusy) LoadKeyResponse();
             if (index == PageKl) LoadLights();
             if (index == PageNet && !netBusy) LoadNetwork();
+            if (index == PageOpt) RefreshOpt();
+            if (index == PageGames) RefreshGames();
             if (index == PageCt || index == PageVib || index == PageCal || index == PageBtns) StartPad(); else StopPad();
             if (index == PageBtns) RefreshButtonsPage();
             CloseConfirmBox();
@@ -15129,7 +16163,7 @@ namespace MouseSettingsApp
                 if (updateBar.Visible) updateBar.BringToFront();
                 return;
             }
-            var bar = new Panel { Bounds = new Rectangle(238, 64, 662, 66), BackColor = Ui.Surface, BorderStyle = BorderStyle.FixedSingle };
+            var bar = new Panel { Bounds = new Rectangle(238, 98, 662, 66), BackColor = Ui.Surface, BorderStyle = BorderStyle.FixedSingle };
             updateBarText = new Label { Text = text, Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(14, 8), Size = new Size(370, 26), UseMnemonic = false, AutoEllipsis = true };
             var sub = new Label { Text = "It's downloaded. Restart GearDeck to start using it.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(14, 34), Size = new Size(370, 24), UseMnemonic = false };
             var go = Ui.MakeButton("Restart to update", new Rectangle(392, 13, 170, 38), true);
@@ -15146,7 +16180,7 @@ namespace MouseSettingsApp
         // A box at the top of the window (no pop-up) with what changed in this version.
         void ShowWhatsNewBox(string title)
         {
-            var box = new Panel { Bounds = new Rectangle(238, 64, 662, 250), BackColor = Ui.Surface, BorderStyle = BorderStyle.FixedSingle };
+            var box = new Panel { Bounds = new Rectangle(238, 98, 662, 250), BackColor = Ui.Surface, BorderStyle = BorderStyle.FixedSingle };
             var head = new Label { Text = title + " - what's new", Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(16, 12), Size = new Size(626, 28), UseMnemonic = false };
             var body = new Label { Text = Updater.WhatsNew, Font = Ui.Small, ForeColor = Ui.BodyText, Location = new Point(16, 46), Size = new Size(626, 146), UseMnemonic = false };
             var ok = Ui.MakeButton("Got it", new Rectangle(16, 198, 140, 38), true);
@@ -15206,12 +16240,11 @@ namespace MouseSettingsApp
             btnEdgePanel = new Panel { Bounds = new Rectangle(0, 44, 662, 538), Visible = false };
             p.Controls.Add(btnEdgePanel);
             btnEdgePanel.Controls.Add(new Label { Text = "Profile", Font = Ui.Bold, Location = new Point(0, 9), Size = new Size(70, 26) });
-            string[] glyphs = { "\u25A1", "\u2715", "\u25CB" };
             btnSlotBtns = new Button[3];
             for (int i = 0; i < 3; i++)
             {
                 int slot = i;
-                var b = Ui.MakeButton(glyphs[i] + "   " + EdgeProfiles.SlotNames[i], new Rectangle(74 + i * 152, 0, 144, 40), false);
+                var b = Ui.MakeButton(EdgeProfiles.SlotNames[i], new Rectangle(74 + i * 152, 0, 144, 40), false);
                 b.Click += delegate { if (!btnBusy && btnSlot != slot) { btnSlot = slot; LoadEdgeButtons(); } };
                 btnSlotBtns[i] = b;
                 btnEdgePanel.Controls.Add(b);
@@ -15223,11 +16256,11 @@ namespace MouseSettingsApp
             btnPad.MapChanged += delegate { UpdateButtonsDirty(); if (btnChips != null) btnChips.Invalidate(); };
             btnEdgePanel.Controls.Add(btnPad);
             // With a real picture of the controller: the picture on a card, and the buttons as tiles under it.
-            btnEdgeCard = new PadCard { Bounds = new Rectangle(0, 76, 662, 200), Visible = false };
-            btnChips = new RemapChips { Bounds = new Rectangle(0, 284, 662, 154), Pad = btnPad, Visible = false };
+            btnEdgeCard = new PadCard { Bounds = new Rectangle(0, 76, 662, 186), Visible = false };
+            btnChips = new RemapChips { Bounds = new Rectangle(0, 272, 662, 176), Pad = btnPad, Visible = false };
             btnEdgePanel.Controls.Add(btnEdgeCard);
             btnEdgePanel.Controls.Add(btnChips);
-            int by = 444;
+            int by = 456;
             btnSaveBtn = Ui.MakeButton("Save to controller", new Rectangle(0, by, 220, 42), true);
             btnSaveBtn.Click += delegate { AskSaveEdgeButtons(); };
             btnResetBtn = Ui.MakeButton("Reset to normal", new Rectangle(232, by, 180, 42), false);
@@ -15237,8 +16270,8 @@ namespace MouseSettingsApp
             btnEdgePanel.Controls.AddRange(new Control[] { btnSaveBtn, btnResetBtn, btnReloadBtn });
             btnEdgePanel.Controls.Add(new Label
             {
-                Text = "Click any button on the controller to change what it does. Changed buttons show in color. To use a profile, hold Fn and press its button (Fn + Square, Fn + Cross or Fn + Circle). The Triangle profile is Sony's default and can't be changed.",
-                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, by + 50), Size = new Size(650, 40)
+                Text = "Click a tile to change a button. Switch profiles with Fn + Square, Cross or Circle.",
+                Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, by + 46), Size = new Size(650, 34)
             });
         }
 
@@ -15251,7 +16284,8 @@ namespace MouseSettingsApp
             for (int i = 0; i < 4; i++)
             {
                 int prof = i + 1;
-                var b = Ui.MakeButton("Profile " + prof, new Rectangle(74 + i * 124, 0, 116, 40), false);
+                // wide enough for "Profile 3 (in use)"
+                var b = Ui.MakeButton("Profile " + prof, new Rectangle(74 + i * 146, 0, 140, 40), false);
                 b.Click += delegate { if (!gsBusy && gsProfile != prof) LoadGameSirButtons(prof); };
                 gsProfileBtns[i] = b;
                 gsPanel.Controls.Add(b);
@@ -15389,6 +16423,7 @@ namespace MouseSettingsApp
         void SaveGameSirTo(GsSettings edit, GsSettings before, int alsoTo)
         {
             if (edit == null || before == null) return;
+            if (BlockedByGame("saving makes the controller reconnect for a moment.")) return;
             if (gsBusy)
             {
                 // still reading the controller after the last save: go ahead as soon as it's done
@@ -15690,6 +16725,7 @@ namespace MouseSettingsApp
             else { Place(appUpdateBtn, new Rectangle(442, 544, 208, 34)); PlaceX(versionLabel, 442, 520); }
             uninstallBtn.Enabled = inst;
             chkStartup.Enabled = inst;
+            if (startupDesc != null) startupDesc.Text = StartupText + (inst ? "" : " (Install first.)");
             chkStartup.Checked = Store.StartWithWindows;
             chkTray.Checked = Store.TrayMode;
             loading = false;
@@ -15808,9 +16844,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.7";
+        public const string Version = "1.8.25";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "New Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3.\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "Smoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
@@ -15903,14 +16939,21 @@ namespace MouseSettingsApp
         // Builds the new code in memory the same way the launcher does, so a broken update is never installed.
         static string BuildError(string code)
         {
-            using (var cp = new Microsoft.CSharp.CSharpCodeProvider())
+            // Compile to a temp file and never load it: Windows (Smart App Control) can block loading freshly built code,
+            // which used to make a good update look like "no update".
+            string outFile = Path.Combine(Path.GetTempPath(), "gdcheck_" + Guid.NewGuid().ToString("N") + ".dll");
+            try
             {
-                var p = new System.CodeDom.Compiler.CompilerParameters { GenerateInMemory = true, TreatWarningsAsErrors = false };
-                foreach (var r in new[] { "System.dll", "System.Core.dll", "System.Windows.Forms.dll", "System.Drawing.dll" }) p.ReferencedAssemblies.Add(r);
-                var res = cp.CompileAssemblyFromSource(p, code);
-                foreach (System.CodeDom.Compiler.CompilerError e in res.Errors)
-                    if (!e.IsWarning) return "line " + e.Line + ": " + e.ErrorText;
+                using (var cp = new Microsoft.CSharp.CSharpCodeProvider())
+                {
+                    var p = new System.CodeDom.Compiler.CompilerParameters { GenerateInMemory = false, OutputAssembly = outFile, TreatWarningsAsErrors = false };
+                    foreach (var r in new[] { "System.dll", "System.Core.dll", "System.Windows.Forms.dll", "System.Drawing.dll" }) p.ReferencedAssemblies.Add(r);
+                    var res = cp.CompileAssemblyFromSource(p, code);
+                    foreach (System.CodeDom.Compiler.CompilerError e in res.Errors)
+                        if (!e.IsWarning) return "line " + e.Line + ": " + e.ErrorText;
+                }
             }
+            finally { try { File.Delete(outFile); } catch { } try { File.Delete(Path.ChangeExtension(outFile, ".pdb")); } catch { } }
             return null;
         }
 
@@ -15959,6 +17002,7 @@ namespace MouseSettingsApp
                 PutInPlace(got);
                 r.Installed = true;
             }
+            catch (FileLoadException ex) { r.Error = "Couldn't take the test version (" + ex.Message + ")."; }   // say it, don't hide it
             catch (IOException) { }                                     // being saved right now: try again next time
             catch (Exception ex) { r.Error = "Couldn't take the test version (" + ex.Message + ")."; }
             return r;
