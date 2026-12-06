@@ -1998,6 +1998,265 @@ namespace MouseSettingsApp
         public void Dispose() { try { fs.Dispose(); } catch { } }
     }
 
+    // GravaStar S1, S1 Pro and R1 mice, by cable or through their receiver. They use a different language from the
+    // Mercury mice (the "Launcher" one in GravaStar's GS HUB web software): short commands go out as report 0xB5
+    // (20 bytes) and come back as 0xB6; long ones go out as 0xB3 (63 bytes) and come back as 0xB4.
+    //   0x02 protocol version, 0x03 receiver status, 0x49 / 0x48 read / write the DPI table,
+    //   0x4B / 0x4A read / write the polling rate table, 0x06 mouse information.
+    class KcMouse : IMouseCtl, IDisposable
+    {
+        // vid, pid, name, through a receiver
+        static readonly object[][] Models =
+        {
+            new object[] { "362d", "ff1e", "S1", false },
+            new object[] { "362d", "ff08", "S1 Pro", false }, new object[] { "362d", "ff1a", "S1 Pro", false },
+            new object[] { "362d", "ff1c", "S1 Pro", true }, new object[] { "391d", "1a23", "S1 Pro", true },
+            new object[] { "362d", "ff1b", "R1", false }, new object[] { "362d", "ff1d", "R1", true },
+        };
+        // the mouse's own polling-rate codes
+        static readonly Dictionary<int, int> CodeHz = new Dictionary<int, int> { { 0, 125 }, { 6, 250 }, { 1, 500 }, { 2, 1000 }, { 3, 2000 }, { 4, 4000 }, { 5, 8000 } };
+
+        FileStream fs;
+        int inLen, outLen;
+        IAsyncResult pending;
+        byte[] pendingBuf;
+        string vid, name = "mouse";
+        bool receiver, needsDescriptor, descriptorReady;
+        int dpiMax = 30000, dpiStep = 50;
+        List<int> usbCodes = new List<int>(), rfCodes = new List<int>();
+        int usbIdx, rfIdx;
+
+        public static bool IsModel(string vid, string pid)
+        {
+            return vid != null && pid != null && Models.Any(m => (string)m[0] == vid.ToLowerInvariant() && (string)m[1] == pid.ToLowerInvariant());
+        }
+
+        public List<int> Rates { get { var t = receiver ? rfCodes : usbCodes; return t.Where(c => CodeHz.ContainsKey(c)).Select(c => CodeHz[c]).Distinct().OrderBy(h => h).ToList(); } }
+        public int DpiMin { get { return 50; } }
+        public int DpiMax { get { return dpiMax; } }
+        public bool HasDpi { get { return true; } }
+        public bool HasOnboardMemory { get { return false; } }
+        public bool InOnboardMode { get { return false; } }
+        public string Vendor { get { return vid; } }
+        public void UseOnboardMemory() { }
+
+        public static KcMouse Open()
+        {
+            foreach (var path in Hid.Paths())
+            {
+                string l = path.ToLowerInvariant();
+                var model = Models.FirstOrDefault(m => l.Contains("vid_" + (string)m[0]) && l.Contains("pid_" + (string)m[1]));
+                if (model == null) continue;
+                Hid.HIDP_CAPS caps;
+                try { if (!Hid.GetCaps(path, out caps)) continue; } catch { continue; }
+                if (caps.UsagePage < 0xFF00 || caps.OutputReportByteLength < 21 || caps.InputReportByteLength < 17) continue;
+                var h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+                if (h.IsInvalid) { h.Dispose(); continue; }
+                var k = new KcMouse
+                {
+                    fs = new FileStream(h, FileAccess.ReadWrite, 1, true), inLen = caps.InputReportByteLength, outLen = caps.OutputReportByteLength,
+                    vid = (string)model[0], name = (string)model[2], receiver = (bool)model[3],
+                    needsDescriptor = (string)model[0] == "362d" && (string)model[1] == "ff1c"
+                };
+                try { if (k.Setup()) return k; } catch { }
+                k.Dispose();
+            }
+            return null;
+        }
+
+        byte[] ReadOne(int timeoutMs)
+        {
+            if (pending == null)
+            {
+                pendingBuf = new byte[inLen];
+                pending = fs.BeginRead(pendingBuf, 0, pendingBuf.Length, null, null);
+            }
+            if (!pending.AsyncWaitHandle.WaitOne(Math.Max(0, timeoutMs))) return null;
+            int n;
+            try { n = fs.EndRead(pending); }
+            finally { pending = null; }
+            return n > 0 ? (byte[])pendingBuf.Clone() : null;
+        }
+
+        void Send(byte reportId, byte[] data)
+        {
+            var msg = new byte[outLen];
+            msg[0] = reportId;
+            Array.Copy(data, 0, msg, 1, Math.Min(data.Length, outLen - 1));
+            var w = fs.BeginWrite(msg, 0, msg.Length, null, null);
+            if (!w.AsyncWaitHandle.WaitOne(1000)) throw new TimeoutException("The mouse did not accept the message.");
+            fs.EndWrite(w);
+        }
+
+        // Sends a command and waits for the answer to it (the answer's bytes after the report id, or null).
+        byte[] Ask(byte reportId, byte[] data, byte answerReport, byte cmd, int timeoutMs = 400, int tries = 2)
+        {
+            for (int attempt = 0; attempt < tries; attempt++)
+            {
+                while (ReadOne(0) != null) { }
+                Send(reportId, data);
+                int deadline = Environment.TickCount + timeoutMs;
+                while (true)
+                {
+                    int left = deadline - Environment.TickCount;
+                    if (left <= 0) break;
+                    var r = ReadOne(left);
+                    if (r == null) break;
+                    if (r.Length < 2 || r[0] != answerReport || r[1] != cmd) continue;   // status reports the mouse sends by itself
+                    var a = new byte[r.Length - 1];
+                    Array.Copy(r, 1, a, 0, a.Length);
+                    return a;
+                }
+                if (receiver) Thread.Sleep(60);
+            }
+            return null;
+        }
+
+        static byte[] Short(params int[] b) { var d = new byte[20]; for (int i = 0; i < b.Length; i++) d[i] = (byte)b[i]; return d; }
+        static byte[] Long(params int[] b) { var d = new byte[63]; for (int i = 0; i < b.Length; i++) d[i] = (byte)b[i]; return d; }
+
+        bool Setup()
+        {
+            var v = Ask(0xB5, Short(2, 0), 0xB6, 2);
+            if (v == null || v.Length < 16 || v[14] == 51) return false;   // 51: the "Lite" protocol, not this one
+            if ((v[9] & 7) == 1) receiver = true;
+            if (receiver)
+            {
+                // a receiver with no mouse switched on answers, but the mouse can't
+                var st = Ask(0xB5, Short(3), 0xB6, 3);
+                if (st == null || st.Length < 17 || (st[6] == 0 && st[11] == 0 && st[16] == 0)) return false;
+                Thread.Sleep(60);
+            }
+            ReadRates();
+            try
+            {
+                var info = LongRead(Long(6), 6);
+                if (info != null && info.Length >= 43)
+                {
+                    int max = info[40] | info[41] << 8, step = info[42];
+                    if (max >= 1000 && max <= 100000) dpiMax = max;
+                    if (step >= 1 && step <= 100) dpiStep = step;
+                }
+            }
+            catch { }
+            return usbCodes.Count > 0 || rfCodes.Count > 0 || GetDpi() > 0;
+        }
+
+        // Long answers through a receiver need it to have the mouse ready first.
+        byte[] LongRead(byte[] cmd, byte want)
+        {
+            if (receiver && needsDescriptor && !descriptorReady)
+            {
+                if (Ask(0xB3, Long(4, 0), 0xB4, 4, 600) != null) descriptorReady = true;
+                Thread.Sleep(60);
+            }
+            return Ask(0xB3, cmd, 0xB4, want, receiver ? 700 : 400);
+        }
+
+        void ReadRates()
+        {
+            var r = Ask(0xB5, Short(75), 0xB6, 75);
+            if (r != null && r.Length >= 17)
+            {
+                int n = r[3], m = r[4];
+                if (n >= 1 && n <= 7 && m >= 1 && m <= 7)
+                {
+                    usbCodes = Enumerable.Range(0, Math.Min(n, 6)).Select(i => (int)r[5 + i]).ToList();
+                    if (n == 7 && r.Length > 17 && r[17] != 0) usbCodes.Add(r[17]);
+                    rfCodes = Enumerable.Range(0, Math.Min(m, 6)).Select(i => (int)r[11 + i]).ToList();
+                    if (m == 7 && r.Length > 18 && r[18] != 0) rfCodes.Add(r[18]);
+                    usbIdx = r[1]; rfIdx = r[2];
+                    return;
+                }
+            }
+            // older firmware: the rate table is in the mouse information
+            var info = LongRead(Long(6), 6);
+            if (info == null || info.Length < 54) return;
+            usbCodes = Enumerable.Range(43, 6).Select(i => (int)info[i]).ToList();
+            if (info[53] <= 6) usbCodes.Add(info[53]);
+            rfCodes = usbCodes.ToList();
+            usbIdx = info[2] >> 4; rfIdx = info[3] >> 4;
+        }
+
+        public int GetRate()
+        {
+            ReadRates();
+            var t = receiver ? rfCodes : usbCodes;
+            int i = receiver ? rfIdx : usbIdx;
+            int hz;
+            return i >= 0 && i < t.Count && CodeHz.TryGetValue(t[i], out hz) ? hz : 0;
+        }
+
+        public void SetRate(int hz)
+        {
+            ReadRates();
+            int code = CodeHz.Where(kv => kv.Value == hz).Select(kv => kv.Key).DefaultIfEmpty(-1).First();
+            int a = usbCodes.IndexOf(code), o = rfCodes.IndexOf(code);
+            if (code < 0 || (receiver ? o : a) < 0) throw new ArgumentException("This mouse doesn't do " + hz + " Hz.");
+            if (a < 0) a = usbIdx;
+            if (o < 0) o = rfIdx;
+            var d = new byte[20];
+            d[0] = 74; d[1] = (byte)a; d[2] = (byte)o; d[3] = (byte)usbCodes.Count; d[4] = (byte)rfCodes.Count;
+            for (int i = 0; i < Math.Min(6, usbCodes.Count); i++) d[5 + i] = (byte)usbCodes[i];
+            for (int i = 0; i < Math.Min(6, rfCodes.Count); i++) d[11 + i] = (byte)rfCodes[i];
+            if (usbCodes.Count == 7) d[17] = (byte)usbCodes[6];
+            if (rfCodes.Count == 7) d[18] = (byte)rfCodes[6];
+            Send(0xB5, d);
+            Thread.Sleep(receiver ? 250 : 120);
+            if (GetRate() != hz) throw new TimeoutException("The mouse didn't take it. If GravaStar's software is open, close it and try again.");
+        }
+
+        public int SnapDpi(int dpi)
+        {
+            dpi = Math.Max(DpiMin, Math.Min(DpiMax, dpi));
+            return Math.Max(DpiMin, Math.Min(DpiMax, (dpi + dpiStep / 2) / dpiStep * dpiStep));
+        }
+
+        // The DPI table: { usb stage, rf stage, bluetooth stage, count, x[8], y[8], linked }
+        byte[] ReadDpiTable()
+        {
+            var d = LongRead(Long(73), 73);
+            if (d == null && !receiver) { Thread.Sleep(80); d = LongRead(Long(73), 73); }   // an S1 Pro by cable can miss the first one
+            return d != null && d.Length >= 38 && d[4] >= 1 && d[4] <= 8 ? d : null;
+        }
+
+        int Stage(byte[] t) { int s = receiver ? t[2] : t[1]; return s < t[4] ? s : 0; }
+
+        public int GetDpi()
+        {
+            var t = ReadDpiTable();
+            if (t == null) return 0;
+            int s = Stage(t);
+            return t[5 + s * 2] | t[6 + s * 2] << 8;
+        }
+
+        public void SetDpi(int dpi)
+        {
+            dpi = SnapDpi(dpi);
+            var t = ReadDpiTable();
+            if (t == null) throw new TimeoutException("The mouse didn't answer.");
+            int s = Stage(t), count = t[4];
+            var d = new byte[63];
+            d[0] = 72; d[1] = t[1]; d[2] = t[2]; d[3] = t[3]; d[4] = t[4];
+            Array.Copy(t, 5, d, 5, 32);
+            for (int i = 0; i < count; i++)   // a stage set to 0 isn't allowed: 800, like GravaStar's software
+            {
+                if ((d[5 + i * 2] | d[6 + i * 2] << 8) == 0) { d[5 + i * 2] = 800 & 255; d[6 + i * 2] = 800 >> 8; }
+                if ((d[21 + i * 2] | d[22 + i * 2] << 8) == 0) { d[21 + i * 2] = 800 & 255; d[22 + i * 2] = 800 >> 8; }
+            }
+            d[5 + s * 2] = (byte)(dpi & 255); d[6 + s * 2] = (byte)(dpi >> 8);
+            d[21 + s * 2] = (byte)(dpi & 255); d[22 + s * 2] = (byte)(dpi >> 8);
+            d[37] = (byte)(t[37] & ((1 << count) - 1));
+            Send(0xB3, d);
+            Thread.Sleep(receiver ? 250 : 120);
+            if (GetDpi() != dpi) throw new TimeoutException("The mouse didn't take it. If GravaStar's software is open, close it and try again.");
+        }
+
+        public override string ToString() { return "GravaStar " + name; }
+
+        public void Dispose() { try { fs.Dispose(); } catch { } }
+    }
+
     // ------------------------------------------------------------------ Network adapters
     // Reads every real (physical) Ethernet and Wi-Fi adapter with Windows' own NetAdapter commands, picks the best
     // value for gaming from what that adapter's driver offers, and changes them with one Windows OK (admin).
@@ -4134,7 +4393,7 @@ namespace MouseSettingsApp
         static readonly Regex MouseWords = new Regex(@"\b(mouse|viper|deathadder|basilisk|naga|cobra|orochi|mamba|lancehead|pro x 2|superlight|g ?pro wireless|aerox|rival|prime|xm\d|op1|model [odi]|dark core|m65|harpe|ironclaw|scimitar|glaive|kone|burst|pulsefire)\b", RegexOptions.IgnoreCase);
         static readonly Regex KeyboardWords = new Regex(@"\b(keyboard|huntsman|blackwidow|ornata|cynosa|deathstalker|keychron|wooting|apex|alloy|k\d{2,3}\b|gravastar|mercury|vulcan|tartarus|g\d{3} ?(tkl|keyboard))", RegexOptions.IgnoreCase);
         static readonly Regex GravaMouseName = new Regex(@"\bmercury ?(m\d|x)\b", RegexOptions.IgnoreCase);
-        bool GravaMouseHw { get { return (Vid == "3554" && GravaMouse.IsModel(Pid)) || (Product != null && GravaMouseName.IsMatch(Product)); } }
+        bool GravaMouseHw { get { return (Vid == "3554" && GravaMouse.IsModel(Pid)) || KcMouse.IsModel(Vid, Pid) || (Product != null && GravaMouseName.IsMatch(Product)); } }
         public bool LooksLikeMouse { get { return GravaMouseHw || (Vid == "1532" && RazerMouse.IsModel(Pid)) || (Product != null && MouseWords.IsMatch(Product) && !KeyboardWords.IsMatch(Product)); } }
         public bool LooksLikeKeyboard { get { return !GravaMouseHw && ((Vid == "1532" && Pid != null && RazerKeyboard.Names.ContainsKey(Pid)) || (Product != null && KeyboardWords.IsMatch(Product))); } }
 
@@ -4174,7 +4433,7 @@ namespace MouseSettingsApp
                     var pm = Regex.Match(path, @"PID_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
                     if (pm.Success) dev.Pid = pm.Groups[1].Value.ToLowerInvariant();
                     if (Vendors.TryGetValue(vid, out v)) dev.Brand = v;
-                    if (dev.Vid == "3554" && GravaMouse.IsModel(dev.Pid)) dev.Brand = "GravaStar";
+                    if ((dev.Vid == "3554" && GravaMouse.IsModel(dev.Pid)) || KcMouse.IsModel(dev.Vid, dev.Pid)) dev.Brand = "GravaStar";
                     dev.Product = ProductName(path);
                     if (!found.Any(x => x.Brand == dev.Brand && x.Product == dev.Product)) found.Add(dev);
                 }
@@ -4190,7 +4449,7 @@ namespace MouseSettingsApp
             string v;
             if (m.Success && Vendors.TryGetValue(m.Groups[1].Value.ToUpperInvariant(), out v)) dev.Brand = v;
             var pm = Regex.Match(path ?? "", @"PID_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
-            if (m.Success && pm.Success && m.Groups[1].Value == "3554" && GravaMouse.IsModel(pm.Groups[1].Value)) dev.Brand = "GravaStar";
+            if (m.Success && pm.Success && ((m.Groups[1].Value == "3554" && GravaMouse.IsModel(pm.Groups[1].Value)) || KcMouse.IsModel(m.Groups[1].Value, pm.Groups[1].Value))) dev.Brand = "GravaStar";
             dev.Product = ProductName(path);
             return dev;
         }
@@ -13486,7 +13745,7 @@ namespace MouseSettingsApp
                         ports = ports.OrderBy(p => HidppPort.Pid(p.Path) == wantPid ? 0 : 1).ToList();
                         found = LogiMouse.FindAll(ports, null, true).FirstOrDefault();
                     }
-                    if (found == null && want != "046d" && want != "1038" && want != "1b1c" && want != "3554")
+                    if (found == null && want != "046d" && want != "1038" && want != "1b1c" && want != "3554" && want != "362d" && want != "391d")
                     {
                         try { found = RazerMouse.Open(); } catch { }
                     }
@@ -13501,6 +13760,10 @@ namespace MouseSettingsApp
                     if (found == null && (want == null || want == "3554"))
                     {
                         try { found = GravaMouse.Open(); } catch { }
+                    }
+                    if (found == null && (want == null || want == "362d" || want == "391d"))
+                    {
+                        try { found = KcMouse.Open(); } catch { }
                     }
                     if (found != null)
                     {
@@ -13535,7 +13798,7 @@ namespace MouseSettingsApp
                     SetStatus(want == "1532" ? "Your Razer mouse didn't answer. Move it, and close Razer Synapse if it is open."
                         : want == "1038" ? "GearDeck doesn't know this SteelSeries mouse yet, so set DPI and polling rate in SteelSeries GG."
                         : want == "1b1c" ? "Your Corsair mouse didn't answer. Close iCUE if it is open, then move the mouse."
-                        : want == "3554" ? "Your mouse didn't answer. If it's a GravaStar mouse, move it (it may be asleep) and close GravaStar's software if it is open."
+                        : want == "3554" || want == "362d" || want == "391d" ? "Your mouse didn't answer. If it's a GravaStar mouse, move it (it may be asleep) and close GravaStar's software if it is open."
                         : logitech && want == "046d" ? "Your Logitech mouse didn't answer - it may be asleep. Move it over the box below and the buttons will turn on."
                         : want != null && want != "046d" ? "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries, Corsair and GravaStar mice. This mouse is a different brand."
                         : "GearDeck can change DPI and polling rate on Logitech, Razer, SteelSeries, Corsair and GravaStar mice.");
@@ -13914,7 +14177,7 @@ namespace MouseSettingsApp
             if (logi == null)
             {
                 if (pages[PageHw].Visible) { mouseLabel.Text = "Your mouse: " + (name ?? "Mouse"); StartLogiSearch(); }
-                else if (vid == "046d" || vid == "1532" || vid == "1038" || vid == "1b1c" || vid == "3554") StartLogiSearch();
+                else if (vid == "046d" || vid == "1532" || vid == "1038" || vid == "1b1c" || vid == "3554" || vid == "362d" || vid == "391d") StartLogiSearch();
             }
         }
 
@@ -13941,7 +14204,7 @@ namespace MouseSettingsApp
             if (measuring) { sumX += dx; sumY += dy; }
 
             if (pages == null) return;
-            if ((pages[PageHw].Visible || pages[PageDpi].Visible) && logi == null && !logiSearching && (activeVid == "046d" || activeVid == "1532" || activeVid == "1038" || activeVid == "1b1c" || activeVid == "3554"))
+            if ((pages[PageHw].Visible || pages[PageDpi].Visible) && logi == null && !logiSearching && (activeVid == "046d" || activeVid == "1532" || activeVid == "1038" || activeVid == "1b1c" || activeVid == "3554" || activeVid == "362d" || activeVid == "391d"))
                 StartLogiSearch(); // the mouse is moving, so it's awake now: try again
             if (!pages[PageDpi].Visible) return;
             double now = clock.Elapsed.TotalMilliseconds;
@@ -16844,9 +17107,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.25";
+        public const string Version = "1.8.26";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Smoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "More GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
