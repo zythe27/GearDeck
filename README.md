@@ -1,18 +1,18 @@
-# GearDeck
+# Axiontune
 
 Change and save your mouse, keyboard and controller settings on Windows, with one app that adapts to what you plug in.
 
 ## Download
 
-**[Download GearDeck.zip](https://github.com/zythe27/GearDeck/releases/latest/download/GearDeck.zip)**
+**[Download Axiontune.zip](https://github.com/zythe27/GearDeck/releases/latest/download/Axiontune.zip)**
 
-1. Right-click **GearDeck.zip**, choose **Properties**, tick **Unblock** at the bottom, and click **OK**.
+1. Right-click **Axiontune.zip**, choose **Properties**, tick **Unblock** at the bottom, and click **OK**.
 2. Right-click the zip again and choose **Extract All**.
-3. Open the folder and double-click **Start GearDeck.cmd**. GearDeck asks if you want to install it: click **Yes**. It then opens from your Start menu and desktop, and you can delete the downloaded files.
+3. Open the folder and double-click **Start Axiontune.cmd**. Axiontune asks if you want to install it: click **Yes**. It then opens from your Start menu and desktop, and you can delete the downloaded files.
 
-**Why step 1?** Windows marks downloaded files, and Smart App Control blocks downloaded files that aren't signed, like **Start GearDeck.cmd**. GearDeck is free and isn't signed. Unblocking the zip tells Windows you trust this download. If you skipped it, delete the extracted folder and start again from step 1.
+**Why step 1?** Windows marks downloaded files, and Smart App Control blocks downloaded files that aren't signed, like **Start Axiontune.cmd**. Axiontune is free and isn't signed. Unblocking the zip tells Windows you trust this download. If you skipped it, delete the extracted folder and start again from step 1.
 
-GearDeck updates itself: it checks for a new version when it starts and every few hours, and shows a bar with a **Restart to update** button when one is ready.
+Axiontune updates itself: it checks for a new version when it starts and every few hours, and shows a bar with a **Restart to update** button when one is ready.
 
 ## What it does
 
@@ -26,8 +26,8 @@ GearDeck updates itself: it checks for a new version when it starts and every fe
 ## Faster PlayStation polling (optional)
 
 2K to 8K on a DualSense needs the hidusbf driver by SweetLow (signed by Battle Beaver Customs).
-GearDeck doesn't install it: follow Battle Beaver's guide at https://battlebeavercustoms.com/pages/overclocking,
-then pick the rate on GearDeck's **Controller > Polling test** tab.
+Axiontune doesn't install it: follow Battle Beaver's guide at https://battlebeavercustoms.com/pages/overclocking,
+then pick the rate on Axiontune's **Controller > Polling test** tab.
 
 ## Credits
 
