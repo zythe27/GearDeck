@@ -896,6 +896,22 @@ namespace MouseSettingsApp
 
         public void HeartBeat() { Write(new byte[] { 15, 242, 0 }); }
 
+        // Most bytes one write can carry (the message is 6 bytes of header and then the data).
+        public int MaxWrite { get { return Math.Max(8, Math.Min(58, outLen - 6)); } }
+
+        // Makes profile 1-4 the one in use, like GameSir Connect's profile buttons. True when the controller then reports it.
+        public bool SwitchProfile(int profile)
+        {
+            if (profile < 1 || profile > 4) return false;
+            Exchange(new byte[] { 15, 7, (byte)profile }, a => a[1] == 6, 600);
+            for (int i = 0; i < 4; i++)
+            {
+                if (CurrentProfile() == profile) return true;
+                Thread.Sleep(120);
+            }
+            return false;
+        }
+
         // Calibration, the same steps GameSir Connect uses. parts: 1 = left stick, 2 = right stick, 4 = LT, 8 = RT.
         public void CalibrationStart(int parts) { Write(new byte[] { 15, 254, 0, (byte)parts }); }
         public void CalibrationFinish() { Write(new byte[] { 15, 254, 1, 0 }); }
@@ -1116,6 +1132,234 @@ namespace MouseSettingsApp
                 if (!ok) return "The controller didn't take the change to " + Names[i] + ".";
             }
             return null;
+        }
+    }
+
+    // Everything else GameSir Connect changes in a profile, kept as the profile's own bytes (layouts from GameSir Connect 1.14.5):
+    // turbo and toggle on every button, macros on the back and extra buttons, hair triggers, response curves, stick shape and
+    // resolution, left stick as d-pad, gyro (Tarantula CE), and the controller's lights (Tarantula CE: profile 32, 5 x 20 bytes + 2).
+    // Only the bytes that changed are written back.
+    class GsMore
+    {
+        public int Profile;
+        public byte[] Data, Light;
+        public int BackAt, TriggerAt, StickAt, MotionAt, Extras;
+        public const int LightLength = 102, None = 255;
+        static readonly byte[] EvenPoints = { 0, 0, 64, 64, 128, 128, 191, 191, 255, 255 };
+
+        public static GsMore Read(GameSirPad k, int profile)
+        {
+            var g = new GsMore { Profile = profile, BackAt = k.BackAt, TriggerAt = k.TriggerAt, StickAt = k.StickAt };
+            if (k.BackAt > 0) g.Extras = k.HasExtraButtons ? 9 : 2;
+            if (k.HasExtraButtons && k.StickAt > 0) g.MotionAt = k.StickAt + 72;
+            int len = g.MotionAt > 0 ? g.MotionAt + 82 : k.StickAt > 0 ? k.StickAt + 72 : k.TriggerAt > 0 ? k.TriggerAt + 64 : 176;
+            g.Data = k.ReadProfileRange(profile, 0, len);
+            if (g.Data == null) return null;
+            for (int i = 0; i < 16; i++) if (g.Data[64 + i * 7 + 2] > 1) throw new InvalidDataException("This controller keeps its settings in a different way.");
+            if (k.HasExtraButtons)
+            {
+                var l = k.ReadProfileRange(32, 0, LightLength);
+                bool ok = l != null;
+                if (ok) for (int a = 0; a < 5; a++) if (l[a * 20] > 5) ok = false;
+                if (ok) g.Light = l;
+            }
+            return g;
+        }
+
+        public GsMore Clone()
+        {
+            var c = (GsMore)MemberwiseClone();
+            c.Data = (byte[])Data.Clone();
+            c.Light = Light == null ? null : (byte[])Light.Clone();
+            return c;
+        }
+
+        public bool SameAs(GsMore o)
+        {
+            return o != null && Data.SequenceEqual(o.Data) && (Light == null ? o.Light == null : o.Light != null && Light.SequenceEqual(o.Light));
+        }
+
+        public string Write(GameSirPad k, GsMore before)
+        {
+            if (BackAt != k.BackAt || TriggerAt != k.TriggerAt || StickAt != k.StickAt) return "A different controller is plugged in now. Click Read again.";
+            if (!WriteDiff(k, Profile, Data, before.Data)) return "The controller didn't take the change.";
+            if (Light != null && before.Light != null && !WriteDiff(k, 32, Light, before.Light)) return "The controller didn't take the light change.";
+            return null;
+        }
+
+        static bool WriteDiff(GameSirPad k, int profile, byte[] now, byte[] was)
+        {
+            int max = k.MaxWrite;
+            for (int i = 0; i < now.Length; )
+            {
+                if (now[i] == was[i]) { i++; continue; }
+                int end = i + 1;   // one past the last changed byte in this write
+                for (int j = i + 1; j < now.Length && j - i < max; j++)
+                {
+                    if (now[j] != was[j]) end = j + 1;
+                    else if (j - end >= 4) break;
+                }
+                var part = new byte[end - i];
+                Array.Copy(now, i, part, 0, part.Length);
+                if (!k.WriteProfile(profile, i, part)) return false;
+                i = end;
+            }
+            return true;
+        }
+
+        // ---- buttons (slots as in GsSettings)
+        public bool HasSlot(int slot)
+        {
+            if (slot < 16) return true;
+            if (IsTrigger(slot)) return TriggerAt > 0;
+            if (slot == GsSettings.L4 || slot == GsSettings.R4) return Extras >= 2;
+            return Extras >= 9;
+        }
+        public static bool IsTrigger(int slot) { return slot == GsSettings.LT || slot == GsSettings.RT; }
+        public static bool HasMacro(int slot) { return slot == GsSettings.L4 || slot == GsSettings.R4 || slot >= GsSettings.C1; }
+        public int KeyAt(int slot)
+        {
+            if (slot < 16) return 64 + slot * 7;
+            if (slot == GsSettings.L4) return BackAt;
+            if (slot == GsSettings.R4) return BackAt + 169;
+            if (slot >= GsSettings.C1) return BackAt + (slot - GsSettings.C1 + 2) * 169;
+            return TriggerAt + (slot == GsSettings.LT ? 0 : 32);
+        }
+        public int Turbo(int slot) { int b = KeyAt(slot); return (Data[b] & 1) != 0 ? Math.Min(30, (int)Data[b + 1]) : 0; }
+        public void SetTurbo(int slot, int hz) { int b = KeyAt(slot); hz = Math.Max(0, Math.Min(30, hz)); Data[b] = (byte)(hz > 0 ? 1 : 0); Data[b + 1] = (byte)hz; }
+        int ToggleAt(int slot) { return KeyAt(slot) + (IsTrigger(slot) ? 15 : 6); }
+        public bool Toggle(int slot) { return (Data[ToggleAt(slot)] & 1) != 0; }
+        public void SetToggle(int slot, bool on) { Data[ToggleAt(slot)] = (byte)(on ? 1 : 0); }
+
+        // ---- macros on the back and extra buttons: up to 32 steps of [button, hold ms, wait ms]
+        public class Step { public int Code, Hold, Delay; }
+        public bool MacroOn(int slot) { int b = KeyAt(slot); return (Data[b + 7] & 1) != 0 && Data[b + 10] > 0 && Data[b + 10] <= 32; }
+        public bool MacroHold(int slot) { return (Data[KeyAt(slot) + 7] & 2) != 0; }
+        public bool MacroLoop(int slot) { return (Data[KeyAt(slot) + 7] & 4) != 0; }
+        public int MacroLoopMs(int slot) { int b = KeyAt(slot); return Data[b + 8] << 8 | Data[b + 9]; }
+        public List<Step> Macro(int slot)
+        {
+            int b = KeyAt(slot), n = Math.Min(32, (int)Data[b + 10]);
+            var list = new List<Step>();
+            for (int s = 0; s < n; s++)
+            {
+                int o = b + 11 + s * 5;
+                list.Add(new Step { Code = Data[o], Hold = Data[o + 1] << 8 | Data[o + 2], Delay = s < 31 ? Data[o + 3] << 8 | Data[o + 4] : 0 });
+            }
+            return list;
+        }
+        public void SetMacro(int slot, bool on, List<Step> steps, bool hold, bool loop, int loopMs)
+        {
+            int b = KeyAt(slot), n = Math.Min(32, steps.Count);
+            loopMs = Math.Max(0, Math.Min(65535, loopMs));
+            Data[b + 7] = (byte)((on && n > 0 ? 1 : 0) | (hold ? 2 : 0) | (loop ? 4 : 0));   // off keeps the steps
+            Data[b + 8] = (byte)(loopMs >> 8); Data[b + 9] = (byte)loopMs;
+            Data[b + 10] = (byte)n;
+            if (on && n > 0) { Data[b + 2] = 0; Data[b + 3] = Data[b + 4] = Data[b + 5] = 0; }   // a macro button does nothing else
+            for (int s = 0; s < 32; s++)
+            {
+                int o = b + 11 + s * 5;
+                var st = s < n ? steps[s] : null;
+                int hd = st == null ? 0 : Math.Max(0, Math.Min(65535, st.Hold)), dl = st == null ? 0 : Math.Max(0, Math.Min(65535, st.Delay));
+                Data[o] = (byte)(st == null ? 0 : st.Code);
+                Data[o + 1] = (byte)(hd >> 8); Data[o + 2] = (byte)hd;
+                if (s < 31) { Data[o + 3] = (byte)(dl >> 8); Data[o + 4] = (byte)dl; }
+            }
+        }
+
+        // ---- hair trigger: 0 off, 1 adaptive, 2 fixed; start and end in percent
+        public int HairMode(int slot) { int s = Data[KeyAt(slot) + 16]; return (s & 128) == 0 ? 0 : (s & 2) != 0 ? 2 : 1; }
+        public int HairStart(int slot) { return HairMode(slot) == 0 ? 10 : Math.Min(100, (int)Data[KeyAt(slot) + 17]); }
+        public int HairEnd(int slot) { return HairMode(slot) == 0 ? 90 : Math.Min(100, (int)Data[KeyAt(slot) + 18]); }
+        public void SetHair(int slot, int mode, int start, int end)
+        {
+            int b = KeyAt(slot) + 16;
+            Data[b] = (byte)(mode == 0 ? 0 : 128 | mode);
+            if (mode != 0) { Data[b + 1] = (byte)Math.Max(0, Math.Min(100, start)); Data[b + 2] = (byte)Math.Max(0, Math.Min(100, end)); }
+        }
+
+        // ---- response curves. part: 0 left stick, 1 right stick, 2 LT, 3 RT, 4 gyro aim, 5 gyro tilt.
+        // type: 0 linear, 1 smooth, 2 delay, 3 custom (points drawn in GameSir Connect, kept as they are).
+        public bool HasPart(int part) { return part < 2 ? StickAt > 0 : part < 4 ? TriggerAt > 0 : MotionAt > 0; }
+        int CurveAt(int part) { return part < 2 ? StickAt + part * 36 + 11 : part < 4 ? TriggerAt + (part - 2) * 32 + 19 : MotionAt + (part - 4) * 41 + 14; }
+        public int CurveType(int part) { int b = CurveAt(part); return Data[b] == 0 ? 0 : Math.Min(3, (int)Data[b + 1]); }
+        public int Curvature(int part) { int b = CurveAt(part); return Data[b] == 0 ? 50 : Math.Min(100, (int)Data[b + 2]); }
+        public void SetCurve(int part, int type, int curvature)
+        {
+            if (part < 2) EnsureStick(part);
+            else if (part >= 4) EnsureMotion(part - 4);
+            int b = CurveAt(part);
+            if (Data[b] == 0) Array.Copy(EvenPoints, 0, Data, b + 3, 10);
+            Data[b] = 1; Data[b + 1] = (byte)Math.Max(0, Math.Min(3, type)); Data[b + 2] = (byte)Math.Max(0, Math.Min(100, curvature));
+        }
+
+        // ---- sticks
+        void EnsureStick(int i)
+        {
+            int b = StickAt + i * 36;
+            if (Data[b] == 0) { Data[b] = 1; Data[b + 1] = 1; }   // on, keeping the raw (square) path the controller uses when off
+            if (Data[b + 2] == 0) { Data[b + 2] = 1; Data[b + 3] = 0; Data[b + 4] = 50; Data[b + 5] = 3; Data[b + 6] = 232; Data[b + 7] = 0; Data[b + 8] = 0; Data[b + 9] = 3; Data[b + 10] = 232; }
+        }
+        public bool StickRaw(int i) { int b = StickAt + i * 36; return Data[b] == 0 || Data[b + 1] != 0; }
+        public void SetStickRaw(int i, bool raw) { EnsureStick(i); Data[StickAt + i * 36 + 1] = (byte)(raw ? 1 : 0); }
+        public bool LeftStickDpad { get { return Data[32 + 9] == 1 && Data[32 + 10] == 1; } set { Data[32 + 9] = Data[32 + 10] = (byte)(value ? 1 : 0); } }
+        public int StickResolution { get { return 4 - Math.Min(4, (int)Data[32 + 16]); } set { Data[32 + 16] = (byte)(4 - Math.Max(0, Math.Min(4, value))); } }
+
+        // ---- gyro (motion): 0 aim, 1 tilt
+        int Mo(int i) { return MotionAt + i * 41; }
+        void EnsureMotion(int i)
+        {
+            int m = Mo(i);
+            if (Data[m + 5] == 0) { Data[m + 5] = 1; Data[m + 6] = 0; Data[m + 7] = 0; Data[m + 8] = 3; Data[m + 9] = 232; Data[m + 10] = 0; Data[m + 11] = 0; Data[m + 12] = 3; Data[m + 13] = 232; }
+            if (Data[m + 14] == 0) { Data[m + 14] = 1; Data[m + 15] = 0; Data[m + 16] = 50; Array.Copy(EvenPoints, 0, Data, m + 17, 10); }
+            if (Data[m + 27] == 0)
+            {
+                Data[m + 27] = 1; Data[m + 28] = Data[m + 29] = Data[m + 30] = 0; Data[m + 31] = 50; Data[m + 32] = 50;
+                Data[m + 33] = (byte)(i == 0 ? 2 : 1); Data[m + 34] = 0;
+                for (int j = 35; j < 40; j++) Data[m + j] = 0;
+                Data[m + 40] = 50;
+            }
+        }
+        public int GyroOn(int i) { return Math.Min(3, (int)Data[Mo(i)]); }            // 0 off, 1 while holding, 2 press to switch, 3 always
+        public void SetGyroOn(int i, int v) { EnsureMotion(i); Data[Mo(i)] = (byte)v; }
+        public int GyroButton(int i) { return Data[Mo(i) + 1]; }
+        public void SetGyroButton(int i, int code) { EnsureMotion(i); int m = Mo(i); Data[m + 1] = (byte)code; Data[m + 2] = Data[m + 3] = None; }
+        public int GyroAxis(int i) { int a = Data[Mo(i) + 4] & 3; return a == 1 ? 1 : a == 2 ? 0 : 2; }   // 0 yaw, 1 roll, 2 both
+        public void SetGyroAxis(int i, int v) { EnsureMotion(i); Data[Mo(i) + 4] = (byte)(v == 0 ? 2 : v == 1 ? 1 : 3); }
+        public int GyroOutput(int i) { int m = Mo(i); return Data[m + 27] != 0 ? Math.Max(1, Math.Min(4, (int)Data[m + 33])) : i == 0 ? 2 : 1; }   // 1 left stick, 2 right stick, 3 wheel, 4 mouse
+        public void SetGyroOutput(int i, int v) { EnsureMotion(i); Data[Mo(i) + 33] = (byte)v; }
+        public int GyroSens(int i) { int m = Mo(i); return Data[m + 27] != 0 ? Math.Min(100, (int)Data[m + 40]) : 50; }
+        public void SetGyroSens(int i, int v) { EnsureMotion(i); int m = Mo(i); Data[m + 40] = (byte)v; Data[m + 32] = (byte)v; }
+        public bool GyroInvert(int i, bool vertical) { int m = Mo(i); return Data[m + 27] != 0 && (Data[m + (vertical ? 29 : 28)] & 1) != 0; }
+        public void SetGyroInvert(int i, bool vertical, bool on) { EnsureMotion(i); Data[Mo(i) + (vertical ? 29 : 28)] = (byte)(on ? 1 : 0); }
+        public bool GyroHighSpeed { get { return Data[32 + 15] == 1; } set { Data[32 + 15] = (byte)(value ? 1 : 0); } }
+
+        // ---- lights (one effect per profile). mode: 0 off, 1 static, 2 breathing, 3 colorful, 4 rainbow, 5 radar
+        static readonly int[] BrightAt = { 1, 1, 2, 3, 4, 5 }, SpeedAt = { 6, 6, 6, 7, 8, 9 };
+        int An { get { return (Math.Max(1, Math.Min(5, Profile)) - 1) * 20; } }
+        public int LightMode { get { return Math.Min(5, (int)Light[An]); } set { Light[An] = (byte)value; } }
+        public int LightBright { get { return Math.Min(100, (int)Light[An + BrightAt[LightMode]]); } set { Light[An + BrightAt[LightMode]] = (byte)value; } }
+        public int LightSpeed { get { return Math.Min(100, (int)Light[An + SpeedAt[LightMode]]); } set { Light[An + SpeedAt[LightMode]] = (byte)value; } }
+        public int Standby { get { return Light[100 + 1]; } set { Light[101] = (byte)value; } }
+        public bool RaiseWake { get { return (Light[100] & 1) != 0; } set { Light[100] = (byte)(value ? Light[100] | 1 : Light[100] & ~1); } }
+        public Color LightColor
+        {
+            get
+            {
+                int a = An + 16;
+                double h = (Light[a] << 8 | Light[a + 1]) % 360, s = Math.Min(100, (int)Light[a + 2]) / 100.0, v = Math.Min(100, (int)Light[a + 3]) / 100.0;
+                double c = v * s, x = c * (1 - Math.Abs(h / 60 % 2 - 1)), mm = v - c, r = 0, g = 0, b = 0;
+                if (h < 60) { r = c; g = x; } else if (h < 120) { r = x; g = c; } else if (h < 180) { g = c; b = x; }
+                else if (h < 240) { g = x; b = c; } else if (h < 300) { r = x; b = c; } else { r = c; b = x; }
+                return Color.FromArgb((int)Math.Round((r + mm) * 255), (int)Math.Round((g + mm) * 255), (int)Math.Round((b + mm) * 255));
+            }
+            set
+            {
+                int a = An + 16;
+                int mx = Math.Max(value.R, Math.Max(value.G, value.B)), mn = Math.Min(value.R, Math.Min(value.G, value.B));
+                int h = (int)Math.Round(value.GetHue()) % 360, s = mx == 0 ? 0 : (int)Math.Round((mx - mn) * 100.0 / mx), v = (int)Math.Round(mx * 100 / 255.0);
+                Light[a] = (byte)(h >> 8); Light[a + 1] = (byte)h; Light[a + 2] = (byte)s; Light[a + 3] = (byte)v;
+            }
         }
     }
 
@@ -3297,8 +3541,8 @@ namespace MouseSettingsApp
             var d = new LampDev { Path = path, featLen = c.FeatureReportByteLength, Live = true };
             d.h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
             if (d.h.IsInvalid || !Hid.HidD_GetPreparsedData(d.h, out d.pp)) { d.Dispose(); return null; }
-            ushort n = 128;
-            var vc = new byte[72 * 128];
+            ushort n = (ushort)Math.Max(128, (int)c.NumberFeatureValueCaps);
+            var vc = new byte[72 * n];
             if (HidP_GetValueCaps(Feature, vc, ref n, d.pp) != 0x00110000) { d.Dispose(); return null; }
             for (int i = 0; i < n; i++)
             {
@@ -7457,6 +7701,12 @@ namespace MouseSettingsApp
         // User count: turned off by the user; counted once ever; the last day counted (yyyyMMdd).
         public static bool CountOff { get { return GetFlag("countoff"); } set { SetFlag("countoff", value); } }
         public static bool CountedOnce { get { return GetFlag("countall"); } set { SetFlag("countall", value); } }
+        // the last 5-minute window counted, so a restart in the same window doesn't count twice
+        public static long CountWindow
+        {
+            get { string v; long n; return ReadOptions().TryGetValue("countwin", out v) && long.TryParse(v.Trim(), out n) ? n : -1; }
+            set { var d = ReadOptions(); d["countwin"] = value.ToString(); Directory.CreateDirectory(DataDir); File.WriteAllLines(OptionsFile, d.Select(kv => kv.Key + "=" + kv.Value).ToArray()); }
+        }
         public static string CountDay
         {
             get { string v; return ReadOptions().TryGetValue("countday", out v) ? v.Trim() : ""; }
@@ -11294,6 +11544,7 @@ namespace MouseSettingsApp
             BuildMonitorPage(pages[PageMon]);
             BuildMonitorTestPage(pages[PageMonTest]);
             BuildMonitorOsdPage(pages[PageMonOsd]);
+            BuildGsBlocks();
         }
 
         // ---------------- Mouse hardware page (polling rate + DPI stored in the mouse)
@@ -12786,6 +13037,7 @@ namespace MouseSettingsApp
             }, () =>
             {
                 padBusy = false;
+                GmPadDone();
                 padJitOk = jl >= 0 && jl <= 21 && jr >= 0 && jr <= 21;
                 padJitProf = jp;
                 padJitRead[0] = padJit[0] = JitFromByte(jl);
@@ -18274,7 +18526,9 @@ namespace MouseSettingsApp
         // Every 10 s: counts this copy once per 5-minute window, once a day and once ever (unless turned off).
         void CountTick()
         {
-            if (countBusy) return;
+            if (usersLabel != null && usersLabel.Visible && pages[PageApp].Visible && (DateTime.Now - liveChecked).TotalSeconds >= 30) RefreshLive();
+            // once per 5-minute window is enough (the day and "ever" counts are checked at the same time)
+            if (countBusy || Counter.Window(DateTime.UtcNow) == countWindow) return;
             bool off = true;
             try { off = Store.CountOff; } catch { }
             var now = DateTime.UtcNow;
@@ -18282,7 +18536,8 @@ namespace MouseSettingsApp
             string day = Counter.Day(now), lastDay = "";
             bool once = true;
             try { lastDay = Store.CountDay; once = Store.CountedOnce; } catch { }
-            if (!off && (w != countWindow || day != lastDay || !once))
+            if (off) { countWindow = w; return; }
+            if (countWindow < 0) { try { countWindow = Store.CountWindow; } catch { } if (countWindow == w) return; }
             {
                 countBusy = true;
                 bool okW = false, okD = false, okO = false;
@@ -18294,12 +18549,10 @@ namespace MouseSettingsApp
                 }, () =>
                 {
                     countBusy = false;
-                    if (okW) countWindow = w;
+                    if (okW) { countWindow = w; try { Store.CountWindow = w; } catch { } }
                     try { if (okD) Store.CountDay = day; if (okO) Store.CountedOnce = true; } catch { }
                 });
             }
-            // the maker's App tab: the live numbers, every 30 s while it's open
-            if (usersLabel != null && usersLabel.Visible && pages[PageApp].Visible && (DateTime.Now - liveChecked).TotalSeconds >= 30) RefreshLive();
         }
 
         void RefreshLive()
@@ -18859,6 +19112,8 @@ namespace MouseSettingsApp
             if (index == PagePadRgb) RgbOpened(2);
             if (index == PageCt || index == PageVib || index == PageCal || index == PageBtns) StartPad(); else StopPad();
             if (index == PageBtns) RefreshButtonsPage();
+            if (index == PagePadRgb) GmPadDone();
+            if (!GmHostPage(index)) GmShowBlocks(false);
             CloseConfirmBox();
             if (index != PageCal) CancelCalibration(false); else UpdateCalChips();
             if (index == PageCs || index == PageSticks) LoadPadSettings();
@@ -19314,6 +19569,501 @@ namespace MouseSettingsApp
             });
         }
 
+        // ---------------- GameSir tab: the rest of GameSir Connect's settings (turbo, macros, hair triggers, curves, gyro, lights)
+
+        Panel gmBtnBox, gmMacroBox, gmTrigBox, gmStickBox, gmGyroBox, gmLightBox;
+        Label gmMacroErr, gmColorSwatch;
+        Button gmColorBtn;
+        GsMore gmRead, gmEdit;
+        int gmProfile, gmInUse = -1;
+        bool gmBusy, gmFill;
+        FlatCombo gmBtnSel, gmMacroRun, gmTrigSel, gmHair, gmTrigCurve, gmStickSel, gmShape, gmStickCurve, gmGyroSel, gmGyroOn, gmGyroBtn, gmGyroAxis, gmGyroOut, gmPrecision, gmGyroCurve, gmLightMode, gmSleep;
+        SliderRow gmTurbo, gmHairStart, gmHairEnd, gmTrigCurv, gmStickCurv, gmGyroSens, gmGyroCurv, gmBright, gmSpeed;
+        CheckBox gmToggle, gmMacroOn, gmMacroLoop, gmLsDpad, gmInvX, gmInvY, gmWake;
+        TextBox gmSteps, gmLoopMs;
+        readonly List<int> gmSlots = new List<int>();
+        static readonly int[] GmGyroButtons = { 5, 19, 7, 17, 6, 20, 8, 18, 9, 10, 11, 12, 14, 15, 31, 32, 33, 34, 35, 36, 37 };
+        static readonly int[] GmSleepMins = { 0, 1, 5, 10, 20 };
+        static readonly string[] GmCurveNames = { "Linear", "Smooth", "Delay", "Custom (drawn in GameSir Connect)" };
+
+        FlatCombo GmCombo(Panel s, string text, int y, int w, params string[] items)
+        {
+            s.Controls.Add(new Label { Text = text, Font = Ui.Bold, Location = new Point(0, y + 4), Size = new Size(170, 26), UseMnemonic = false });
+            var c = new FlatCombo { Location = new Point(176, y), Width = w };
+            c.Items.AddRange(items);
+            c.SelectedIndexChanged += delegate { if (!gmFill && gmEdit != null) GmChanged(c); };
+            s.Controls.Add(c);
+            return c;
+        }
+
+        SliderRow GmSlider(Panel s, string title, string left, string right, int min, int max, int y, Func<int, string> fmt)
+        {
+            var r = new SliderRow(title, left, right, min, max, fmt) { Location = new Point(0, y) };
+            r.Changed += delegate { if (!gmFill && gmEdit != null) GmChanged(r); };
+            s.Controls.Add(r);
+            return r;
+        }
+
+        CheckBox GmToggle(Panel s, string text, int x, int y, int w)
+        {
+            var c = new ToggleSwitch { Text = text, Font = Ui.Bold, Location = new Point(x, y), Size = new Size(w, 28) };
+            c.CheckedChanged += delegate { if (!gmFill && gmEdit != null) GmChanged(c); };
+            s.Controls.Add(c);
+            return c;
+        }
+
+        // The GameSir settings sit at the bottom of the Buttons, Sticks, Settings and Lights tabs. Each of those tabs scrolls:
+        // its own settings first, then a block with these, which has its own Save and Read again.
+        class GmBlock { public Panel Inner; public int Top; public Label Info; public Button Save, Read; public Panel[] Sections; public int Page; }
+        readonly List<GmBlock> gmBlocks = new List<GmBlock>();
+        Panel gmProfBox;
+        Button[] gmUseBtns;
+
+        Panel GmSection(string title, string note, int height)
+        {
+            var s = new Panel { Width = 640, Height = height, Visible = false };
+            s.Controls.Add(new Label { Text = title, Font = Ui.Bold, Location = new Point(0, 0), Size = new Size(640, 28), UseMnemonic = false });
+            if (note != null) s.Controls.Add(new Label { Text = note, Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, 28), Size = new Size(636, 22), UseMnemonic = false });
+            return s;
+        }
+
+        // Puts the page's own controls in a scrolling panel, and the GameSir block under them.
+        void GmAddBlock(Panel page, int pageIndex, string title, params Panel[] sections)
+        {
+            var inner = new Panel { Location = new Point(0, 0), Size = page.Size, AutoScroll = true, BackColor = Ui.Page };
+            var kids = page.Controls.Cast<Control>().ToArray();
+            int bottom = 0;
+            foreach (var c in kids) bottom = Math.Max(bottom, c.Bottom);
+            page.Controls.Clear();
+            foreach (var c in kids) inner.Controls.Add(c);
+            page.Controls.Add(inner);
+            var b = new GmBlock { Inner = inner, Top = Math.Max(bottom, 300) + 24, Sections = sections, Page = pageIndex };
+            var head = new Label { Text = title, Font = Ui.Bold, ForeColor = Ui.Accent, Location = new Point(0, b.Top), Size = new Size(640, 28), UseMnemonic = false, Visible = false };
+            b.Info = new Label { Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(0, b.Top + 30), Size = new Size(640, 22), UseMnemonic = false, AutoEllipsis = true, Visible = false };
+            b.Save = Ui.MakeButton("Save to controller", new Rectangle(0, b.Top + 58, 200, 40), true);
+            b.Save.Click += delegate { SaveGsMore(); };
+            b.Read = Ui.MakeButton("Read again", new Rectangle(208, b.Top + 58, 140, 40), false);
+            b.Read.Click += delegate { LoadGsMore(gmProfile); };
+            b.Save.Visible = b.Read.Visible = false;
+            b.Save.Tag = head;
+            inner.Controls.AddRange(new Control[] { head, b.Info, b.Save, b.Read });
+            foreach (var s in sections) inner.Controls.Add(s);
+            gmBlocks.Add(b);
+        }
+
+        // Builds the GameSir settings and puts each part on the tab it belongs to.
+        void BuildGsBlocks()
+        {
+            // Buttons: turbo and toggle
+            gmBtnBox = GmSection("Turbo and toggle", "Pick a button. Turbo presses it for you many times a second while you hold it.", 248);
+            gmBtnSel = GmCombo(gmBtnBox, "Button", 56, 220);
+            gmTurbo = GmSlider(gmBtnBox, "Turbo", "Off", "30 a second", 0, 30, 100, v => v == 0 ? "Off" : v + " a second");
+            gmToggle = GmToggle(gmBtnBox, "Toggle: press once to hold it, again to let go", 0, 204, 620);
+
+            // Macros on the back and extra buttons
+            gmMacroBox = GmSection("Macro", "One step per line: the button, how long to hold it (ms), then the wait before the next step (ms). Up to 32 steps.", 300);
+            gmMacroOn = GmToggle(gmMacroBox, "Macro on this button", 0, 56, 300);
+            gmMacroRun = GmCombo(gmMacroBox, "Runs", 92, 220, "Once per press", "While held down");
+            gmMacroLoop = GmToggle(gmMacroBox, "Repeat, waiting (ms)", 0, 134, 250);
+            gmLoopMs = new TextBox { Font = Ui.Base, Location = new Point(262, 132), Width = 90, BackColor = Ui.Input, ForeColor = Ui.Text, BorderStyle = BorderStyle.FixedSingle };
+            gmLoopMs.TextChanged += delegate { if (!gmFill && gmEdit != null) GmChanged(gmLoopMs); };
+            gmMacroBox.Controls.Add(gmLoopMs);
+            gmSteps = new TextBox { Font = Ui.Base, Location = new Point(0, 172), Size = new Size(400, 100), Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = Ui.Input, ForeColor = Ui.Text, BorderStyle = BorderStyle.FixedSingle };
+            gmSteps.TextChanged += delegate { if (!gmFill && gmEdit != null) GmChanged(gmSteps); };
+            gmMacroBox.Controls.Add(gmSteps);
+            gmMacroBox.Controls.Add(new Label { Text = "Example:\r\nA 80 40\r\nRB 60 0\r\n\r\nNames: A B X Y LB RB LT RT LS RS, D-pad up/down/left/right, View, Menu, Home, Capture, L4 R4, C1-C4, T1-T3.", Font = Ui.Small, ForeColor = Ui.Muted, Location = new Point(412, 172), Size = new Size(224, 120), UseMnemonic = false });
+            gmMacroErr = new Label { Font = Ui.Small, ForeColor = Ui.Accent, Location = new Point(0, 276), Size = new Size(636, 22), UseMnemonic = false };
+            gmMacroBox.Controls.Add(gmMacroErr);
+
+            // Triggers
+            gmTrigBox = GmSection("Triggers", "Hair trigger makes LT and RT count as pressed (and let go) after the smallest move.", 470);
+            gmTrigSel = GmCombo(gmTrigBox, "Trigger", 56, 140, "LT", "RT");
+            gmHair = GmCombo(gmTrigBox, "Hair trigger", 96, 220, "Off", "Adaptive", "Fixed");
+            gmHairStart = GmSlider(gmTrigBox, "Hair trigger starts at", "0%", "100%", 0, 100, 136, v => v + "%");
+            gmHairEnd = GmSlider(gmTrigBox, "Hair trigger ends at", "0%", "100%", 0, 100, 232, v => v + "%");
+            gmTrigCurve = GmCombo(gmTrigBox, "Response curve", 330, 300, GmCurveNames);
+            gmTrigCurv = GmSlider(gmTrigBox, "Curve strength", "Gentle", "Strong", 0, 100, 370, v => v + "%");
+
+            // Sticks (bit depth is on the Settings tab)
+            gmStickBox = GmSection("Sticks", null, 330);
+            gmStickSel = GmCombo(gmStickBox, "Stick", 40, 140, "Left stick", "Right stick");
+            gmShape = GmCombo(gmStickBox, "Stick path", 80, 220, "Circle", "Raw (square corners)");
+            gmStickCurve = GmCombo(gmStickBox, "Response curve", 120, 300, GmCurveNames);
+            gmStickCurv = GmSlider(gmStickBox, "Curve strength", "Gentle", "Strong", 0, 100, 160, v => v + "%");
+            gmLsDpad = GmToggle(gmStickBox, "Left stick works as the d-pad", 0, 268, 620);
+
+            // Settings: which profile is in use
+            gmProfBox = GmSection("Profile in use", "Switch the controller to another of its 4 profiles.", 104);
+            gmUseBtns = new Button[4];
+            for (int i = 0; i < 4; i++)
+            {
+                int prof = i + 1;
+                var b = Ui.MakeButton("Profile " + prof, new Rectangle(i * 150, 56, 142, 40), false);
+                b.Click += delegate { UseGsProfile(prof); };
+                gmUseBtns[i] = b;
+                gmProfBox.Controls.Add(b);
+            }
+
+            // Gyro
+            gmGyroBox = GmSection("Gyro", "Move the controller to aim. Aim and Tilt are two separate set-ups.", 590);
+            gmGyroSel = GmCombo(gmGyroBox, "Set-up", 56, 140, "Aim", "Tilt");
+            gmGyroOn = GmCombo(gmGyroBox, "Turns on", 96, 260, "Off", "While holding a button", "Press a button to switch", "Always");
+            gmGyroBtn = GmCombo(gmGyroBox, "Button", 136, 220, GmGyroButtons.Select(c => GsSettings.CodeName(c)).ToArray());
+            gmGyroAxis = GmCombo(gmGyroBox, "Turning by", 176, 260, "Yaw (turn left and right)", "Roll (tilt sideways)", "Both");
+            gmGyroOut = GmCombo(gmGyroBox, "Moves", 216, 220, "Left stick", "Right stick", "Steering wheel", "Mouse");
+            gmGyroSens = GmSlider(gmGyroBox, "Sensitivity", "Low", "High", 0, 100, 256, v => v.ToString());
+            gmInvX = GmToggle(gmGyroBox, "Invert left/right", 0, 356, 300);
+            gmInvY = GmToggle(gmGyroBox, "Invert up/down", 320, 356, 300);
+            gmGyroCurve = GmCombo(gmGyroBox, "Response curve", 396, 300, GmCurveNames);
+            gmGyroCurv = GmSlider(gmGyroBox, "Curve strength", "Gentle", "Strong", 0, 100, 436, v => v + "%");
+            gmPrecision = GmCombo(gmGyroBox, "Gyro mode (all)", 536, 220, "Precise", "High speed");
+
+            // Lights
+            gmLightBox = GmSection("Lights", "Saved inside the controller. Each profile has its own light effect.", 430);
+            gmLightMode = GmCombo(gmLightBox, "Effect", 56, 220, "Off", "Static", "Breathing", "Colorful", "Rainbow", "Radar");
+            gmBright = GmSlider(gmLightBox, "Brightness", "Dim", "Bright", 0, 100, 96, v => v + "%");
+            gmSpeed = GmSlider(gmLightBox, "Speed", "Slow", "Fast", 0, 100, 192, v => v + "%");
+            gmLightBox.Controls.Add(new Label { Text = "Color", Font = Ui.Bold, Location = new Point(0, 294), Size = new Size(170, 26) });
+            gmColorSwatch = new Label { Location = new Point(176, 290), Size = new Size(40, 36), BorderStyle = BorderStyle.FixedSingle };
+            gmLightBox.Controls.Add(gmColorSwatch);
+            gmColorBtn = Ui.MakeButton("Pick color", new Rectangle(228, 288, 150, 40), false);
+            gmColorBtn.Click += delegate { GmPickColor(); };
+            gmLightBox.Controls.Add(gmColorBtn);
+            gmSleep = GmCombo(gmLightBox, "Lights sleep after", 340, 220, GmSleepMins.Select(m => m == 0 ? "Never" : m + (m == 1 ? " minute" : " minutes")).ToArray());
+            gmWake = GmToggle(gmLightBox, "Pick up the controller to wake the lights", 0, 384, 620);
+
+            GmAddBlock(pages[PageBtns], PageBtns, "Turbo, toggle and macros", gmBtnBox, gmMacroBox);
+            GmAddBlock(pages[PageSticks], PageSticks, "Hair triggers, curves and stick path", gmTrigBox, gmStickBox);
+            GmAddBlock(pages[PageCs], PageCs, "Profiles and gyro", gmProfBox, gmGyroBox);
+            GmAddBlock(pages[PagePadRgb], PagePadRgb, "GameSir controller lights", gmLightBox);
+        }
+
+        static bool GmHostPage(int page) { return page == PageBtns || page == PageSticks || page == PageCs || page == PagePadRgb; }
+
+        // Called when a tab finished with the controller: now read the rest of the GameSir settings for it.
+        void GmPadDone()
+        {
+            if (!GmHostPage(curPage)) return;
+            bool gamesir = devs != null && devs.PadTarantula && !devs.PadSony && (curPage != PageBtns || (gsPanel != null && gsPanel.Visible));
+            if (!gamesir) { GmShowBlocks(false); return; }
+            LoadGsMore(curPage == PageBtns && gsProfile >= 1 ? gsProfile : 0);
+        }
+
+        void GmShowBlocks(bool on)
+        {
+            foreach (var b in gmBlocks)
+            {
+                ((Label)b.Save.Tag).Visible = b.Info.Visible = b.Save.Visible = b.Read.Visible = on;
+                if (!on) foreach (var s in b.Sections) s.Visible = false;
+            }
+        }
+
+        void GmInfo(string text, bool accent)
+        {
+            foreach (var b in gmBlocks) { b.Info.Text = text; b.Info.ForeColor = accent ? Ui.Accent : Ui.Muted; }
+        }
+
+        void SetGmEnabled(bool on)
+        {
+            bool canSave = on && gmEdit != null && !gmEdit.SameAs(gmRead);
+            foreach (var b in gmBlocks)
+            {
+                foreach (var s in b.Sections) s.Enabled = on;
+                b.Read.Enabled = !gmBusy;
+                b.Save.Enabled = canSave;
+            }
+        }
+
+        void LoadGsMore(int profile)
+        {
+            if (gmBusy || padBusy || gsBusy) return;
+            gmBusy = true;
+            GmShowBlocks(true);
+            SetGmEnabled(false);
+            GmInfo("Reading the controller...", false);
+            GsMore got = null;
+            int inUse = -1;
+            string err = null;
+            RunInBackground(() =>
+            {
+                try
+                {
+                    using (var k = GameSirPad.Open(true))
+                    {
+                        if (k == null) { err = "none"; return; }
+                        inUse = k.CurrentProfile();
+                        int prof = profile > 0 ? profile : inUse >= 1 && inUse <= 4 ? inUse : 1;
+                        got = GsMore.Read(k, prof);
+                        if (got == null) err = "The controller didn't answer. Close GameSir Connect and click Read again.";
+                    }
+                }
+                catch (Exception ex) { err = ex.Message; }
+            }, () =>
+            {
+                gmBusy = false;
+                if (inUse >= 1 && inUse <= 4) gmInUse = inUse;
+                if (err == "none") { gmRead = gmEdit = null; GmShowBlocks(false); return; }
+                if (got == null) { GmInfo(err, false); gmRead = gmEdit = null; foreach (var b in gmBlocks) foreach (var s in b.Sections) s.Visible = false; SetGmEnabled(false); return; }
+                gmProfile = got.Profile;
+                gmRead = got; gmEdit = got.Clone();
+                GmInfo(gmProfile == gmInUse || gmInUse < 1 ? "Profile " + gmProfile + " (in use). Change anything, then Save."
+                       : "Profile " + gmProfile + " (profile " + gmInUse + " is in use).", gmProfile != gmInUse && gmInUse >= 1);
+                for (int i = 0; i < 4; i++) StyleChoice(gmUseBtns[i], i + 1 == gmInUse);
+                gmSlots.Clear();
+                gmFill = true;
+                gmBtnSel.Items.Clear();
+                for (int s = 0; s < GsSettings.Count; s++) if (got.HasSlot(s)) { gmSlots.Add(s); gmBtnSel.Items.Add(GsSettings.Slots[s]); }
+                if (gmBtnSel.SelectedIndex < 0 && gmBtnSel.Items.Count > 0) gmBtnSel.SelectedIndex = 0;
+                if (gmTrigSel.SelectedIndex < 0) gmTrigSel.SelectedIndex = 0;
+                if (gmStickSel.SelectedIndex < 0) gmStickSel.SelectedIndex = 0;
+                if (gmGyroSel.SelectedIndex < 0) gmGyroSel.SelectedIndex = 0;
+                gmFill = false;
+                gmProfBox.Visible = gmBtnBox.Visible = true;
+                ShowGsMore();
+                SetGmEnabled(true);
+            });
+        }
+
+        static void GmSetCombo(FlatCombo c, int i) { if (i >= 0 && i < c.Items.Count) c.SelectedIndex = i; }
+
+        // Puts the edited profile on the controls, and shows only the parts this controller has.
+        void ShowGsMore()
+        {
+            var g = gmEdit;
+            if (g == null) return;
+            gmFill = true;
+            try
+            {
+                int slot = gmBtnSel.SelectedIndex >= 0 && gmBtnSel.SelectedIndex < gmSlots.Count ? gmSlots[gmBtnSel.SelectedIndex] : 0;
+                gmTurbo.Value = g.Turbo(slot);
+                gmToggle.Checked = g.Toggle(slot);
+                gmMacroBox.Visible = GsMore.HasMacro(slot) && g.HasSlot(slot);
+                if (gmMacroBox.Visible)
+                {
+                    gmMacroOn.Checked = g.MacroOn(slot);
+                    GmSetCombo(gmMacroRun, g.MacroHold(slot) ? 1 : 0);
+                    gmMacroLoop.Checked = g.MacroLoop(slot);
+                    gmLoopMs.Text = g.MacroLoopMs(slot).ToString();
+                    gmSteps.Text = string.Join("\r\n", g.Macro(slot).Select(st => GsSettings.CodeName(st.Code) + " " + st.Hold + " " + st.Delay));
+                    gmMacroErr.Text = "";
+                }
+
+                gmTrigBox.Visible = g.TriggerAt > 0;
+                if (gmTrigBox.Visible)
+                {
+                    int t = gmTrigSel.SelectedIndex == 1 ? GsSettings.RT : GsSettings.LT, part = gmTrigSel.SelectedIndex == 1 ? 3 : 2;
+                    GmSetCombo(gmHair, g.HairMode(t));
+                    gmHairStart.Value = g.HairStart(t); gmHairEnd.Value = g.HairEnd(t);
+                    gmHairStart.Enabled = gmHairEnd.Enabled = g.HairMode(t) != 0;
+                    GmShowCurve(gmTrigCurve, gmTrigCurv, part);
+                }
+
+                gmStickBox.Visible = g.StickAt > 0;
+                if (gmStickBox.Visible)
+                {
+                    int s = gmStickSel.SelectedIndex == 1 ? 1 : 0;
+                    GmSetCombo(gmShape, g.StickRaw(s) ? 1 : 0);
+                    GmShowCurve(gmStickCurve, gmStickCurv, s);
+                    gmLsDpad.Checked = g.LeftStickDpad;
+                }
+
+                gmGyroBox.Visible = g.MotionAt > 0;
+                if (gmGyroBox.Visible)
+                {
+                    int m = gmGyroSel.SelectedIndex == 1 ? 1 : 0;
+                    GmSetCombo(gmGyroOn, g.GyroOn(m));
+                    int bi = Array.IndexOf(GmGyroButtons, g.GyroButton(m));
+                    gmGyroBtn.SelectedIndex = bi;
+                    gmGyroBtn.Enabled = g.GyroOn(m) == 1 || g.GyroOn(m) == 2;
+                    GmSetCombo(gmGyroAxis, g.GyroAxis(m));
+                    GmSetCombo(gmGyroOut, g.GyroOutput(m) - 1);
+                    gmGyroSens.Value = g.GyroSens(m);
+                    gmInvX.Checked = g.GyroInvert(m, false); gmInvY.Checked = g.GyroInvert(m, true);
+                    GmShowCurve(gmGyroCurve, gmGyroCurv, 4 + m);
+                    GmSetCombo(gmPrecision, g.GyroHighSpeed ? 1 : 0);
+                }
+
+                gmLightBox.Visible = g.Light != null && gmProfile >= 1 && gmProfile <= 4;
+                if (gmLightBox.Visible)
+                {
+                    int mode = g.LightMode;
+                    GmSetCombo(gmLightMode, mode);
+                    gmBright.Value = g.LightBright; gmSpeed.Value = g.LightSpeed;
+                    gmBright.Enabled = mode != 0;
+                    gmSpeed.Enabled = mode >= 2;
+                    gmColorBtn.Enabled = mode == 1 || mode == 2 || mode == 5;
+                    gmColorSwatch.BackColor = g.LightColor;
+                    int si = Array.IndexOf(GmSleepMins, g.Standby);
+                    gmSleep.SelectedIndex = si;
+                    gmWake.Checked = g.RaiseWake;
+                }
+            }
+            finally { gmFill = false; }
+            // stack the parts that show, top to bottom
+            foreach (var bl in gmBlocks)
+            {
+                int y = bl.Top + 112;   // normal-size position; zoomed and scrolled below
+                foreach (var s in bl.Sections)
+                {
+                    if (!s.Visible) continue;
+                    Rectangle rb;
+                    if (!zoomBase.TryGetValue(s, out rb)) rb = s.Bounds;
+                    rb.Y = y; zoomBase[s] = rb;
+                    var z = Ui.Zr(rb);
+                    z.Y += bl.Inner.AutoScrollPosition.Y;
+                    s.Bounds = z;
+                    y += rb.Height + 18;
+                }
+            }
+            SetGmEnabled(!gmBusy);
+        }
+
+        void GmShowCurve(FlatCombo c, SliderRow r, int part)
+        {
+            int type = gmEdit.CurveType(part);
+            GmSetCombo(c, type);
+            r.Value = gmEdit.Curvature(part);
+            r.Enabled = type == 1 || type == 2;
+        }
+
+        // A control changed: put the change into the edited profile.
+        void GmChanged(object c)
+        {
+            var g = gmEdit;
+            if (g == null) return;
+            int slot = gmBtnSel.SelectedIndex >= 0 && gmBtnSel.SelectedIndex < gmSlots.Count ? gmSlots[gmBtnSel.SelectedIndex] : 0;
+            int t = gmTrigSel.SelectedIndex == 1 ? GsSettings.RT : GsSettings.LT, tp = gmTrigSel.SelectedIndex == 1 ? 3 : 2;
+            int s = gmStickSel.SelectedIndex == 1 ? 1 : 0, m = gmGyroSel.SelectedIndex == 1 ? 1 : 0;
+            if (c == gmBtnSel || c == gmTrigSel || c == gmStickSel || c == gmGyroSel) { ShowGsMore(); return; }
+            if (c == gmTurbo) g.SetTurbo(slot, gmTurbo.Value);
+            else if (c == gmToggle) g.SetToggle(slot, gmToggle.Checked);
+            else if (c == gmMacroOn || c == gmMacroRun || c == gmMacroLoop || c == gmLoopMs || c == gmSteps)
+            {
+                string err;
+                var steps = GmParseSteps(gmSteps.Text, out err);
+                int loopMs;
+                if (!int.TryParse(gmLoopMs.Text.Trim(), out loopMs) || loopMs < 0 || loopMs > 65535) { err = err ?? "The repeat wait must be a number of ms from 0 to 65535."; loopMs = 0; }
+                gmMacroErr.Text = err ?? (gmMacroOn.Checked && steps.Count == 0 ? "Add at least one step." : "");
+                if (err != null) { foreach (var bl in gmBlocks) bl.Save.Enabled = false; return; }
+                g.SetMacro(slot, gmMacroOn.Checked, steps, gmMacroRun.SelectedIndex == 1, gmMacroLoop.Checked, loopMs);
+            }
+            else if (c == gmHair || c == gmHairStart || c == gmHairEnd) g.SetHair(t, Math.Max(0, gmHair.SelectedIndex), gmHairStart.Value, gmHairEnd.Value);
+            else if (c == gmTrigCurve || c == gmTrigCurv) g.SetCurve(tp, Math.Max(0, gmTrigCurve.SelectedIndex), gmTrigCurv.Value);
+            else if (c == gmShape) g.SetStickRaw(s, gmShape.SelectedIndex == 1);
+            else if (c == gmStickCurve || c == gmStickCurv) g.SetCurve(s, Math.Max(0, gmStickCurve.SelectedIndex), gmStickCurv.Value);
+            else if (c == gmLsDpad) g.LeftStickDpad = gmLsDpad.Checked;
+            else if (c == gmGyroOn) g.SetGyroOn(m, Math.Max(0, gmGyroOn.SelectedIndex));
+            else if (c == gmGyroBtn && gmGyroBtn.SelectedIndex >= 0) g.SetGyroButton(m, GmGyroButtons[gmGyroBtn.SelectedIndex]);
+            else if (c == gmGyroAxis) g.SetGyroAxis(m, Math.Max(0, gmGyroAxis.SelectedIndex));
+            else if (c == gmGyroOut) g.SetGyroOutput(m, Math.Max(0, gmGyroOut.SelectedIndex) + 1);
+            else if (c == gmGyroSens) g.SetGyroSens(m, gmGyroSens.Value);
+            else if (c == gmInvX) g.SetGyroInvert(m, false, gmInvX.Checked);
+            else if (c == gmInvY) g.SetGyroInvert(m, true, gmInvY.Checked);
+            else if (c == gmGyroCurve || c == gmGyroCurv) g.SetCurve(4 + m, Math.Max(0, gmGyroCurve.SelectedIndex), gmGyroCurv.Value);
+            else if (c == gmPrecision) g.GyroHighSpeed = gmPrecision.SelectedIndex == 1;
+            else if (c == gmLightMode) g.LightMode = Math.Max(0, gmLightMode.SelectedIndex);
+            else if (c == gmBright) g.LightBright = gmBright.Value;
+            else if (c == gmSpeed) g.LightSpeed = gmSpeed.Value;
+            else if (c == gmSleep && gmSleep.SelectedIndex >= 0) g.Standby = GmSleepMins[gmSleep.SelectedIndex];
+            else if (c == gmWake) g.RaiseWake = gmWake.Checked;
+            // typing in the macro boxes: don't refill them while the user types
+            if (c == gmSteps || c == gmLoopMs) { SetGmEnabled(true); return; }
+            ShowGsMore();
+        }
+
+        // "A 80 40" per line: button name, hold ms, wait ms (the wait may be left out).
+        static List<GsMore.Step> GmParseSteps(string text, out string err)
+        {
+            err = null;
+            var list = new List<GsMore.Step>();
+            var names = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int code = 1; code <= 20; code++) names[GsSettings.CodeName(code)] = code;
+            for (int code = 31; code <= 37; code++) names[GsSettings.CodeName(code)] = code;
+            string[][] alias = { new[] { "Up", "1" }, new[] { "Down", "2" }, new[] { "Left", "3" }, new[] { "Right", "4" }, new[] { "LS", "7" }, new[] { "RS", "8" }, new[] { "L3", "7" }, new[] { "R3", "8" },
+                                 new[] { "Back", "14" }, new[] { "Select", "14" }, new[] { "Start", "15" }, new[] { "Guide", "13" } };
+            foreach (var a in alias) names[a[0]] = int.Parse(a[1]);
+            int line = 0;
+            foreach (var raw in text.Split('\n'))
+            {
+                line++;
+                var l = raw.Trim();
+                if (l.Length == 0) continue;
+                var parts = l.Split(new[] { ' ', '\t', ',' }, StringSplitOptions.RemoveEmptyEntries).ToList();
+                var nums = new List<int>();
+                int n;
+                while (parts.Count > 1 && nums.Count < 2 && int.TryParse(parts[parts.Count - 1], out n)) { nums.Insert(0, n); parts.RemoveAt(parts.Count - 1); }
+                string name = string.Join(" ", parts);
+                int codeOf;
+                if (!names.TryGetValue(name, out codeOf)) { err = "Line " + line + ": \"" + name + "\" isn't a button name."; return list; }
+                if (nums.Count == 0) { err = "Line " + line + ": add how long to hold it, in ms."; return list; }
+                if (nums.Any(v => v < 0 || v > 65535)) { err = "Line " + line + ": times are 0 to 65535 ms."; return list; }
+                if (list.Count == 32) { err = "A macro has at most 32 steps."; return list; }
+                list.Add(new GsMore.Step { Code = codeOf, Hold = nums[0], Delay = nums.Count > 1 ? nums[1] : 0 });
+            }
+            return list;
+        }
+
+        void GmPickColor()
+        {
+            if (gmEdit == null || gmEdit.Light == null) return;
+            using (var dlg = new ColorDialog { Color = gmEdit.LightColor, FullOpen = true })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                gmEdit.LightColor = dlg.Color;
+                ShowGsMore();
+            }
+        }
+
+        void SaveGsMore()
+        {
+            if (gmBusy || padBusy || gsBusy || gmEdit == null || gmRead == null || gmEdit.SameAs(gmRead)) return;
+            if (BlockedByGame("saving makes the controller reconnect for a moment.")) return;
+            gmBusy = true;
+            SetGmEnabled(false);
+            GmInfo("Saving...", false);
+            var edit = gmEdit.Clone(); var before = gmRead;
+            string err = null;
+            RunInBackground(() =>
+            {
+                try
+                {
+                    using (var k = GameSirPad.Open(true))
+                    {
+                        if (k == null) { err = "The controller isn't plugged in."; return; }
+                        err = edit.Write(k, before);
+                    }
+                }
+                catch (Exception ex) { err = ex.Message; }
+            }, () =>
+            {
+                gmBusy = false;
+                if (err != null) { SetStatus("Not saved: " + err); GmInfo(err, true); SetGmEnabled(true); return; }
+                SetStatus("Saved to profile " + edit.Profile + " on the controller." + (edit.Profile != gmInUse && gmInUse >= 1 ? " Switch to it on the Settings tab to use it." : ""));
+                LoadGsMore(edit.Profile);
+            });
+        }
+
+        void UseGsProfile(int prof)
+        {
+            if (gmBusy || padBusy || gsBusy || prof < 1 || prof > 4) return;
+            if (BlockedByGame("switching profiles changes how the controller works right away.")) return;
+            gmBusy = true;
+            SetGmEnabled(false);
+            bool ok = false;
+            RunInBackground(() =>
+            {
+                try { using (var k = GameSirPad.Open(true)) if (k != null) ok = k.SwitchProfile(prof); } catch { }
+            }, () =>
+            {
+                gmBusy = false;
+                SetStatus(ok ? "The controller now uses profile " + prof + "." : "The controller didn't switch. Close GameSir Connect and try again.");
+                if (ok) gmInUse = prof;
+                if (curPage == PageCs || curPage == PageSticks) LoadPadSettings();
+                else if (curPage == PageBtns) LoadGameSirButtons(prof);
+                else LoadGsMore(0);
+            });
+        }
+
         void BuildGameSirButtons(Panel p)
         {
             gsPanel = new Panel { Bounds = new Rectangle(0, 44, 662, 538), Visible = false };
@@ -19391,7 +20141,7 @@ namespace MouseSettingsApp
             }, () =>
             {
                 gsBusy = false;
-                if (err == "none") { gsPanel.Visible = false; ShowButtonsNote(); return; }
+                if (err == "none") { gsPanel.Visible = false; ShowButtonsNote(); GmPadDone(); return; }
                 gsPanel.Visible = true;
                 btnNote.Visible = btnSub.Visible = btnView.Visible = btnCard.Visible = false;
                 if (inUse >= 1) gsInUse = inUse;
@@ -19404,6 +20154,7 @@ namespace MouseSettingsApp
                 }
                 gsProfile = got.Profile;
                 gsRead = got; gsEdit = got.Clone();
+                GmPadDone();
                 for (int i = 0; i < 4; i++)
                 {
                     StyleChoice(gsProfileBtns[i], i + 1 == gsProfile);
@@ -19883,9 +20634,9 @@ namespace MouseSettingsApp
     // replaced; the old files are kept as .bak so the launcher can fall back to them.
     public static class Updater
     {
-        public const string Version = "1.8.46";
+        public const string Version = "1.8.50";
         // Shown once after GearDeck updates to this version.
-        public const string WhatsNew = "Live user count: GearDeck adds 1 to an anonymous count every few minutes (no name, id or settings), and the maker sees how many use it now, today and in all. Turn it off with Count me on the App tab.\n\nPublishing makes the GearDeck.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
+        public const string WhatsNew = "More GameSir settings for the Tarantula CE, at the bottom of the tabs they belong to: turbo, toggle and macros on Buttons; hair triggers, response curves, stick path and left stick as d-pad on Sticks; switching profiles and gyro on Settings; the controller lights on Lights.\n\nSmall fixes: the user count checks less often, and the Lights tabs read every lighting device fully.\n\nLive user count: GearDeck adds 1 to an anonymous count every few minutes (no name, id or settings), and the maker sees how many use it now, today and in all. Turn it off with Count me on the App tab.\n\nPublishing makes the GearDeck.zip download again, and says so when the update itself went out.\n\nNew Lights tabs for Mouse, Keyboard and Controller: GearDeck drives the lights itself, no Windows Dynamic Lighting or brand app. Off, Solid, Breathing, Rainbow and Wave, with brightness, speed and color. Works with Razer and Logitech G (saved in the device), GravaStar keyboards, PlayStation controllers by USB, and any device with the standard HID lighting protocol. Same on every device in one click.\n\nNew DNS tab (Network): GearDeck times real lookups for gaming sites to Cloudflare, Google, Quad9, OpenDNS and your current DNS from your PC and connection, and sets the fastest with one click (IPv6 too when your internet has it). Put back my old DNS undoes it.\n\nNew Streaming tab (in Apps): finds the best streaming settings for your PC and internet, and which streaming app you use (OBS Studio, Streamlabs, XSplit, PRISM, Meld or TikTok LIVE Studio: the open one, or the one used last). It reads your graphics card (NVIDIA, AMD or Intel encoder, AV1 or not), processor, memory and screen, tests your upload and download, and works out the encoder, resolution, frame rate and bitrate for Twitch, YouTube or Kick. It tests your internet by itself (then once a week) and sets the best ones in OBS for you, as soon as OBS is closed (your stream key and account are left alone). Undo puts your old OBS settings back.\n\nApps: the list now only shows the browsers and game launchers you have (GearDeck finds them in Windows' list of installed programs and their usual folders), and it knows more of them: the Xbox app, Minecraft Launcher, GOG GALAXY and Vivaldi. Apps: fixed Gaming, Normal use and Auto doing nothing when GearDeck had started in Gaming or Auto. Apps: Gaming now also changes your browsers' own settings (Opera GX, Chrome, Edge, Brave): hardware acceleration off so the graphics card stays with your game, no preloading pages, not running once closed, and in Opera GX the GX Control RAM (4 GB) and CPU limits on. GearDeck only changes them while the browser is closed, and Normal use puts back what it changed.\n\nNew Apps section: your browsers, game launchers and Discord, with a Normal use / Gaming / Auto switch. Gaming puts them in Windows efficiency mode so your game gets the CPU (browsers also get a lower priority; launchers keep theirs so your game isn't slowed), Normal use gives them their speed back, and Auto does it only while a game is open. Call of Duty 2025 (cod25-cod.exe) is now recognised as a game.\n\nMore GravaStar mice: DPI and polling rate now work on the GravaStar S1, S1 Pro and R1 too (by cable or their receiver), next to the Mercury M1, M2, X, X Air and X Pro.\n\nSmoother loading: pages draw all at once instead of box by box, and the Monitor menu puts fresh values into its rows instead of rebuilding them.\n\nMonitor menu: much faster. Best settings sends every value at once and checks them together, waits only until the monitor is ready after its reset (not a fixed 4 seconds), and does all your monitors at the same time. The menu shows right away (GearDeck reads it in the background when it opens) and refreshes the values while you look.\n\nMonitor: faster. GearDeck now notices display changes the moment they happen (even before you open the Monitor page), remembers each display's list of modes instead of asking Windows again every time, switches several displays in one go with Best settings, and sends brightness and other monitor-menu changes sooner.\n\nSpacing: every page sits lower under the tabs, with more room at the top, the sliders on Mouse, Keyboard and Vibration have more room between them, and the DualSense Edge button tiles have gaps and no longer cut off their text.\n\nController pictures: the PlayStation and Xbox buttons and the D-pad arrows are now drawn as even, centered shapes, with more room between all the buttons.\n\nNew Game profiles (Network): pick your games - Call of Duty (Modern Warfare 4, Warzone), Battlefield 6, VALORANT, Counter-Strike 2 and more - and Windows gives their internet traffic top priority whenever the game is open, from the moment your PC turns on. The page shows which game is open right now.\n\nSafe to keep open while you play: GearDeck never touches a game (no added input, no hooks, nothing read from a game), and while a game is open it waits with anything that would interrupt a match - network tests and changes, saving to the controller, changing the controller polling rate - and the Input delay meter stops reading the controller.\n\nNew Optimization tab (next to Input delay): the Windows settings that make games run smoother in one place - Game Mode, Game Bar recording, the controller button that opens Game Bar, optimizations and variable refresh rate for windowed games, the high performance power plan, USB selective suspend, PCI Express power saving, pointer precision, the Sticky Keys pop-ups, Windows tips, animation and transparency effects. Plus shortcuts to graphics settings and startup apps. Each shows whether it is best for games; Best for games sets them all, Undo puts back what you had.\n\nNew Input delay section: turn on \"Check input delay\" and GearDeck shows, live, how much delay your mouse, keyboard, controller and display add (from their real polling and refresh rates) and your ping and jitter to your router and the internet. Turn it off and nothing is measured. Network: new Test settings button tries every setting GearDeck tunes on the adapter you're using (interrupt moderation, flow control, buffers and more; power saving, checksum and large send offloads are tried as groups so it takes a couple of minutes), measures your router ping for each, and keeps the fastest, or GearDeck's pick when it's just as fast (one Windows OK, Stop any time, Undo puts it back). GameSir Buttons: it now says clearly which profile the controller is using (changes to another profile do nothing until you switch), and offers to put your buttons on that profile too. Tarantula CE: every button can now be changed, including C1-C4 and T1-T3. Fixes: GameSir profile buttons and the screen test cards no longer cut their text off, and Start with Windows only says \"Install first\" when GearDeck isn't installed. Updates: the safety check no longer gets blocked by Smart App Control, which made a new version look like \"you have the newest version\".\n\nNew Network section: GearDeck finds every Ethernet and Wi-Fi adapter in your PC and, with one click (Test settings), sets it for low ping using what that adapter's own driver offers (power saving off, bigger buffers and more), then tests the settings that change ping and keeps the fastest. Untick any setting you don't want changed (GearDeck remembers). Undo puts everything back, and Windows defaults sets them to what the adapter's driver starts with. No more pop-up windows: GearDeck asks in the bottom bar with a Confirm button instead. New Layout tab next to App: put the sidebar on the left or right, make it compact (icons only), hide sections you don't use, and pick which section GearDeck opens on. Fix: with a Razer mouse plugged in, the Keyboard section could show the mouse's name (like a Huntsman Mini showing as Viper V3 Pro): GearDeck now reads each device's name and tells keyboards from mice. More GravaStar gear: every GravaStar magnetic keyboard (Mercury V60, V60 Pro, V75, V75 Pro, V75 Lite and newer) gets polling rate, key response, the key travel test and lights; GravaStar Mercury M1, M2, X, X Air and X Pro mice get DPI and polling rate.\n\nGameSir G7 Pro 8K: Jitter/Smooth (GameSir's stick filtering) on the Sticks tab. Pick the left or right stick and set it from -10 (Jitter: adds tiny shakes that set off aim assist in some games) to +10 (Smooth), then Save to controller. Fixes: if something unexpected goes wrong, GearDeck keeps running and tells you instead of closing; monitors with an unusual settings list no longer leave the Monitor menu empty; Name settings no longer closes the app if the monitor turns off while it watches. Auto switch and Profiles have been removed (your settings save by themselves); Back up settings and Restore backup are now at the bottom of the App page.\n\nMonitor: a new Identify button shows a big number and the name on each screen, so you know which display is which (click one to pick it). Monitor menu: finds settings your monitor answers but leaves off its list (like black levels and sound on many monitors), tests each one once and only shows the ones that really change (some are locked in modes like FPS: switch to User mode and press Read again to test them again). Settings that move in steps (like sharpness in 10s) or jump to the nearest preset now show what the monitor picked instead of saying it was ignored. Undo best no longer switches some monitors to User color mode.\n\nMonitor menu: Name settings learns what your monitor's own settings are called (change one with the monitor's buttons and GearDeck finds it), more of the monitor's settings show up, the menu loads much more reliably, and Best settings now uses what the most-viewed monitor settings videos on YouTube recommend, on every monitor at once (brightness 30, factory contrast and colors, 6500 K, neutral sharpness and color, sharpest resolution and fastest refresh rate, with Undo), and tells you when an overclock setting in the monitor is off. For the 59 monitors TFTCentral has tested, an Expert guide button opens their best settings guide for it.\n\nNew Monitor menu tab: change the settings in your monitor's own menu from GearDeck, like picture mode, color temperature, input, black levels, color tuning and settings only your monitor has. GearDeck asks each monitor what it offers, so it works with any monitor that has DDC/CI on. Best settings picks accurate, neutral colors from what your monitor offers, plus the sharpest resolution and fastest refresh rate, with Undo. Changes are saved in the monitor so they stay after it turns off.\n\nNew Monitor page: Best settings puts every display at its sharpest resolution and fastest refresh rate in one click. You can also change resolution, refresh rate, orientation, main display and HDR (anything that could black out the screen goes back by itself unless you keep it), the monitor's own brightness, contrast, sharpness, volume and color, and full-screen tests for dead pixels, glow, banding, black and white levels, and sharpness.\n\nMake the window bigger (or maximize it) and everything inside grows with it: text, buttons, pictures and the sidebar.\n\nNew look: tabs with icons in one rounded bar, and green dots in the sidebar for what's connected.\n\nController test: the sticks leave a trail, a range test shows how round each stick's reach is, and stick health tiles show drift, noise, the deadzone to use, roundness and reach. Each drift check is saved so you can see if a stick gets worse.\n\nGameSir: a new Sticks tab. Pick a stick or trigger, then set its center deadzone, where full input is reached, and its lowest and highest output with sliders, exact numbers or quick picks, and watch the graph change. Use drift check sets the deadzone from your last drift test. Stick bit depth (12 down to 8 bit) is on the controller Settings tab.";
         // Where updates come from; options.txt "updateurl" overrides it.
         public const string DefaultFeed = "https://raw.githubusercontent.com/zythe27/GearDeck/main/";
         static readonly string[] Files = { "GearDeck.cs", "GearDeck.ps1", "app.ico" };
