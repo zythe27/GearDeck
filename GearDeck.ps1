@@ -2,6 +2,16 @@
 # It is built into GearDeck.exe in this folder (again only when the code changes), so Windows and Task Manager show
 # GearDeck with its own name and icon. If the .exe can't be built or started, GearDeck runs inside this PowerShell.
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+# Started as admin from Program Files: build in a temp folder only admins can change (the user's temp folder can be
+# changed by any program, which could swap the code being built).
+try {
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isAdmin -and $here.StartsWith($env:ProgramFiles, [StringComparison]::OrdinalIgnoreCase)) {
+        $safeTemp = Join-Path $here 'temp'
+        New-Item -ItemType Directory -Force $safeTemp | Out-Null
+        $env:TEMP = $safeTemp; $env:TMP = $safeTemp
+    }
+} catch { }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $code = Join-Path $here ([IO.Path]::GetFileNameWithoutExtension($MyInvocation.MyCommand.Path) + '.cs')
 $appArgs = @("--appdir=$here") + @($args | ForEach-Object { "$_" })
@@ -40,17 +50,31 @@ function Get-GearDeckExe {
     } catch { return $null }
 }
 
-$exe = Get-GearDeckExe
+# Smart App Control on: Windows turns down a GearDeck.exe built on this PC and says so in a notification every time,
+# so don't build or try it at all: run inside PowerShell straight away.
+$sacOn = $false
+try { $sacOn = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction Stop).VerifiedAndReputablePolicyState -eq 1 } catch { }
+$exe = if ($sacOn) { $null } else { Get-GearDeckExe }
 if ($exe) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo $exe
     $psi.Arguments = ($appArgs | ForEach-Object { '"' + ($_ -replace '"', '') + '"' }) -join ' '
     $psi.WorkingDirectory = $here
     $psi.UseShellExecute = $false
     # Smart App Control can turn a just-built .exe down for a few seconds while Windows checks it: try again.
-    for ($try = 0; $try -lt 6; $try++) {
-        try { [void][System.Diagnostics.Process]::Start($psi); exit 0 } catch { Start-Sleep -Seconds 2 }
+    # When this same .exe was turned down before, try it just once, so GearDeck isn't slow to open.
+    $blockedFile = "$exe.blocked"
+    $stampNow = ''; try { $stampNow = [IO.File]::ReadAllText("$exe.hash").Trim() } catch { }
+    $wasBlocked = (Test-Path $blockedFile) -and ([IO.File]::ReadAllText($blockedFile).Trim() -eq $stampNow)
+    $tries = if ($wasBlocked) { 1 } else { 6 }
+    for ($try = 0; $try -lt $tries; $try++) {
+        try {
+            [void][System.Diagnostics.Process]::Start($psi)
+            Remove-Item $blockedFile -ErrorAction SilentlyContinue
+            exit 0
+        } catch { if ($try -lt $tries - 1) { Start-Sleep -Seconds 2 } }
     }
     # Still blocked: run it here instead (Task Manager then shows Windows PowerShell).
+    try { [IO.File]::WriteAllText($blockedFile, $stampNow) } catch { }
 }
 
 try {
